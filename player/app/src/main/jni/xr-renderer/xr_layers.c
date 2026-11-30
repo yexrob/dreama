@@ -2273,6 +2273,14 @@ static void stepPanelFades(XrCtx* ctx, int64_t now) {
             ctx->panelFadingOut = 1;
         }
     }
+    // The hand lock hint is shown at most once per session; free its swapchain
+    // as soon as it finishes fading out.
+    if (ctx->hintShown && !ctx->hintOpen && ctx->panelFades[FADE_HINT].level <= 0.0f
+            && ctx->hintSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->hintSwapchain, &ctx->hintImages);
+        ctx->hintImageCount = 0;
+        ctx->hintReady = 0;
+    }
 }
 
 // What the splash is still waiting on: the panels' art, the room the picker
@@ -2361,6 +2369,15 @@ static void stepSplash(XrCtx* ctx, int64_t now) {
     }
     if (phase == SPLASH_FADING && ctx->splash.phase == SPLASH_GONE) {
         LOGI("splash gone, faded over %ld ms", (long)((now - ctx->splash.liftNs) / 1000000L));
+    }
+    if (phase != SPLASH_GONE && ctx->splash.phase == SPLASH_GONE
+            && ctx->splashSwapchain != XR_NULL_HANDLE) {
+        // The launch splash is never shown again this session; release its
+        // swapchain immediately to keep live swapchain count well below runtime caps.
+        destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
+        ctx->splashImageCount = 0;
+        ctx->splashArtReady = 0;
+        LOGEV("splash swapchain released, swapchains alive %d", ctx->swapchainsAlive);
     }
 }
 

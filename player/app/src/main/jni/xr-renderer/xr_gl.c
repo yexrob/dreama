@@ -391,11 +391,12 @@ int initGl(XrCtx* ctx) {
         return 0;
     }
 
-    if (ctx->localMedia) {
+    if (sessionHasPalette(ctx)) {
         // Pre-warm depth GL shaders, FBOs, PBOs, and shared EGL contexts during
         // startup while the splash hides initialization (~4 MB, ZERO model file
         // I/O or inference threads). Eliminates the render-thread GL hitch when
-        // 3D is first enabled mid-playback. Failure degrades gracefully to 2D.
+        // 3D is first enabled mid-playback in both local playback and Dreama Host.
+        // Failure degrades gracefully to 2D.
         if (!ensureDepthModelGl(ctx)) {
             LOGW("depth3d: depth GL pre-warm failed during startup; AI 3D unavailable");
             ctx->depthModelGlFailed = 1;

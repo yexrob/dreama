@@ -53,6 +53,7 @@
 #include "xr_controller.h"
 #include "xr_headaim.h"
 #include "xr_gamepad.h"
+#include "xr_swapchain_budget.h"
 #include "xr_screen_ctrl.h"
 #include "xr_palette.h"
 #include "xr_overlay.h"
@@ -1267,6 +1268,10 @@ typedef struct XrCtx {
     int roomPendingActive;
     int roomPendingSlot;
     int roomPendingCursorStyle;
+    int roomPendingInitialBaseLevel;
+    int roomPendingBaseLevel;
+    int roomPendingFreshRetried;
+    int roomPendingRetries;
     int roomPendingLevel;
     uint32_t roomPendingRow;
     int roomPendingParts;
@@ -2696,11 +2701,17 @@ int roomGlowOn(XrCtx* ctx, int style);
 void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded);
 void prepareRoom(XrCtx* ctx);
 void renderRoom(XrCtx* ctx);
+void releaseRoomSwapchain(XrCtx* ctx);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 
 // xr_model.c: the bundled controller model
 void updateControllerModels(XrCtx* ctx);
 void renderControllerModels(XrCtx* ctx);
+void releaseModelSwapchain(XrCtx* ctx);
+
+// xr_danmaku.c / xr_session.c: swapchain reclaim for stereo upgrade retry
+int danmakuReclaimIdleSwapchains(XrCtx* ctx);
+int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx);
 
 // xr_input.c: actions, hands, the ray and the per frame input pass
 int initXrInput(XrCtx* ctx);

@@ -72,10 +72,10 @@ void destroyArtSwapchain(XrCtx* ctx, XrSwapchain* chain, XrSwapchainImageOpenGLE
 
 // Every swapchain the furniture and the panels are shown from. Only the
 // pointer's is required: anything else that fails just leaves its layer out.
-// Kept to as few as will do, since the Pico 4 Ultra makes no more than 32 in
-// a session, and a room and the controller models want two more later: a
-// panel with several sheets shows them all from one chain, and the buttons
-// along the bar share one texture.
+// Gated strictly by session kind (xr_swapchain_budget.h) so palette sessions
+// never allocate the 11 legacy Moonlight bar/cog/picker/kb/exit/report chains,
+// Moonlight never allocates palette/ground/transport chains, and rarely-shown
+// panels (overlay, report, hand lock hint) are created lazily on first upload.
 int createPointerSwapchain(XrCtx* ctx) {
     if (!createArtSwapchain(ctx, PTR_TEX_W, PTR_TEX_H, "create pointer swapchain",
                             &ctx->pointerSwapchain, &ctx->pointerImages,
@@ -83,52 +83,50 @@ int createPointerSwapchain(XrCtx* ctx) {
         return 0;
     }
 
-    // Handles get a swapchain each rather than a corner of the atlas, so there
-    // is no image rect origin convention to guess at
-    createArtSwapchain(ctx, BAR_TEX_W, BAR_TEX_H, "create bar swapchain",
-                       &ctx->barSwapchain, &ctx->barImages, &ctx->barImageCount);
+    if (xrSwapchainWantLegacyBar(ctx->sessionKind)) {
+        // Handles get a swapchain each rather than a corner of the atlas, so there
+        // is no image rect origin convention to guess at
+        createArtSwapchain(ctx, BAR_TEX_W, BAR_TEX_H, "create bar swapchain",
+                           &ctx->barSwapchain, &ctx->barImages, &ctx->barImageCount);
 
-    createArtSwapchain(ctx, PICKER_TEX_W, PICKER_TEX_H, "create picker swapchain",
-                       &ctx->pickerSwapchain, &ctx->pickerImages, &ctx->pickerImageCount);
+        createArtSwapchain(ctx, PICKER_TEX_W, PICKER_TEX_H, "create picker swapchain",
+                           &ctx->pickerSwapchain, &ctx->pickerImages, &ctx->pickerImageCount);
 
-    createArtSwapchain(ctx, COG_TEX_W, COG_TEX_H, "create cog panel swapchain",
-                       &ctx->cogPanelSwapchain, &ctx->cogPanelImages,
-                       &ctx->cogPanelImageCount);
-    ctx->cogArtShown = -1;
+        createArtSwapchain(ctx, COG_TEX_W, COG_TEX_H, "create cog panel swapchain",
+                           &ctx->cogPanelSwapchain, &ctx->cogPanelImages,
+                           &ctx->cogPanelImageCount);
+        ctx->cogArtShown = -1;
 
-    createArtSwapchain(ctx, COG_THUMB_TEX, COG_THUMB_TEX, "create cog thumb swapchain",
-                       &ctx->cogThumbSwapchain, &ctx->cogThumbImages, &ctx->cogThumbImageCount);
-    createArtSwapchain(ctx, COG_READOUT_TEX_W, COG_READOUT_TEX_H, "create cog readout swapchain",
-                       &ctx->cogReadoutSwapchain, &ctx->cogReadoutImages,
-                       &ctx->cogReadoutImageCount);
-    createArtSwapchain(ctx, COG_MARKS_TEX_W, COG_MARKS_TEX_H, "create cog marks swapchain",
-                       &ctx->cogMarksSwapchain, &ctx->cogMarksImages, &ctx->cogMarksImageCount);
-    createArtSwapchain(ctx, COG_CLOCK_TEX_W, COG_CLOCK_TEX_H, "create cog clock swapchain",
-                       &ctx->cogClockSwapchain, &ctx->cogClockImages, &ctx->cogClockImageCount);
+        createArtSwapchain(ctx, COG_THUMB_TEX, COG_THUMB_TEX, "create cog thumb swapchain",
+                           &ctx->cogThumbSwapchain, &ctx->cogThumbImages,
+                           &ctx->cogThumbImageCount);
+        createArtSwapchain(ctx, COG_READOUT_TEX_W, COG_READOUT_TEX_H,
+                           "create cog readout swapchain",
+                           &ctx->cogReadoutSwapchain, &ctx->cogReadoutImages,
+                           &ctx->cogReadoutImageCount);
+        createArtSwapchain(ctx, COG_MARKS_TEX_W, COG_MARKS_TEX_H, "create cog marks swapchain",
+                           &ctx->cogMarksSwapchain, &ctx->cogMarksImages,
+                           &ctx->cogMarksImageCount);
+        createArtSwapchain(ctx, COG_CLOCK_TEX_W, COG_CLOCK_TEX_H, "create cog clock swapchain",
+                           &ctx->cogClockSwapchain, &ctx->cogClockImages,
+                           &ctx->cogClockImageCount);
 
-    createArtSwapchain(ctx, KB_TEX_W, KB_TEX_H, "create keyboard swapchain",
-                       &ctx->kbPanelSwapchain, &ctx->kbPanelImages, &ctx->kbPanelImageCount);
-    ctx->kbStateShown = -1;
+        createArtSwapchain(ctx, KB_TEX_W, KB_TEX_H, "create keyboard swapchain",
+                           &ctx->kbPanelSwapchain, &ctx->kbPanelImages, &ctx->kbPanelImageCount);
+        ctx->kbStateShown = -1;
 
-    createArtSwapchain(ctx, EXIT_TEX_W, EXIT_TEX_H, "create exit prompt swapchain",
-                       &ctx->exitPromptSwapchain, &ctx->exitPromptImages,
-                       &ctx->exitPromptImageCount);
-    ctx->exitArtShown = -1;
+        createArtSwapchain(ctx, EXIT_TEX_W, EXIT_TEX_H, "create exit prompt swapchain",
+                           &ctx->exitPromptSwapchain, &ctx->exitPromptImages,
+                           &ctx->exitPromptImageCount);
+        ctx->exitArtShown = -1;
 
-    // The report sheet, drawn again whenever what it shows changes
-    createArtSwapchain(ctx, REPORT_TEX_W, REPORT_TEX_H, "create report sheet swapchain",
-                       &ctx->reportSwapchain, &ctx->reportImages, &ctx->reportImageCount);
-
-    // Every button along the bar and both faces of every switch on it, the
-    // 3D switch's cells left empty where there is no stereo to switch
-    createArtSwapchain(ctx, BTN_ATLAS_W, BTN_ATLAS_H, "create bar button swapchain",
-                       &ctx->buttonSwapchain, &ctx->buttonImages, &ctx->buttonImageCount);
-
-    // The hand lock hint, only in a session that may show it
-    if (ctx->handsEnabled) {
-        createArtSwapchain(ctx, HINT_TEX_W, HINT_TEX_H, "create hand lock hint swapchain",
-                           &ctx->hintSwapchain, &ctx->hintImages, &ctx->hintImageCount);
+        // Every button along the bar and both faces of every switch on it, the
+        // 3D switch's cells left empty where there is no stereo to switch
+        createArtSwapchain(ctx, BTN_ATLAS_W, BTN_ATLAS_H, "create bar button swapchain",
+                           &ctx->buttonSwapchain, &ctx->buttonImages, &ctx->buttonImageCount);
     }
+
+    // Report sheet and hand lock hint swapchains are created lazily on first upload.
 
     createArtSwapchain(ctx, OUTLINE_TEX, OUTLINE_TEX, "create outline swapchain",
                        &ctx->outlineSwapchain, &ctx->outlineImages, &ctx->outlineImageCount);
@@ -141,18 +139,19 @@ int createPointerSwapchain(XrCtx* ctx) {
     createArtSwapchain(ctx, CORNER_TEX_W, CORNER_TEX_H, "create corner swapchain",
                        &ctx->cornerSwapchain, &ctx->cornerImages, &ctx->cornerImageCount);
 
-    // G2 VR quick palette (1024x768) & passthrough dimmer (16x16), total 25 swapchains <= 32 cap
-    createArtSwapchain(ctx, PALETTE_TEX_W, PALETTE_TEX_H, "create palette swapchain",
-                       &ctx->paletteSwapchain, &ctx->paletteImages, &ctx->paletteImageCount);
+    if (xrSwapchainWantPalette(ctx->sessionKind)) {
+        createArtSwapchain(ctx, PALETTE_TEX_W, PALETTE_TEX_H, "create palette swapchain",
+                           &ctx->paletteSwapchain, &ctx->paletteImages, &ctx->paletteImageCount);
+    }
     createArtSwapchain(ctx, DIMMER_TEX, DIMMER_TEX, "create dimmer swapchain",
                        &ctx->dimmerSwapchain, &ctx->dimmerImages, &ctx->dimmerImageCount);
     // R3: Lightweight ground-reference atlas (1024x1280, palette sessions only, 0 depth buffer)
-    if (sessionHasPalette(ctx)) {
+    if (xrSwapchainWantGround(ctx->sessionKind)) {
         createArtSwapchain(ctx, GROUND_TEX_W, GROUND_TEX_H, "create ground ref swapchain",
                            &ctx->groundSwapchain, &ctx->groundImages, &ctx->groundImageCount);
     }
 
-    LOGEV("swapchains alive %d", ctx->swapchainsAlive);
+    LOGEV("swapchains alive %d (sessionKind=%d)", ctx->swapchainsAlive, ctx->sessionKind);
     return 1;
 }
 
@@ -308,10 +307,13 @@ static void buildHandleArt(XrCtx* ctx) {
         }
     }
 
-    int ok = uploadArt(ctx, ctx->barSwapchain, ctx->barImages, bar, BAR_TEX_W, BAR_TEX_H);
+    int barOk = !xrSwapchainWantLegacyBar(ctx->sessionKind)
+            || uploadArt(ctx, ctx->barSwapchain, ctx->barImages, bar, BAR_TEX_W, BAR_TEX_H);
     if (thumb != NULL) {
-        ctx->cogThumbReady = uploadArt(ctx, ctx->cogThumbSwapchain, ctx->cogThumbImages,
-                                       thumb, COG_THUMB_TEX, COG_THUMB_TEX);
+        if (ctx->cogThumbSwapchain != XR_NULL_HANDLE) {
+            ctx->cogThumbReady = uploadArt(ctx, ctx->cogThumbSwapchain, ctx->cogThumbImages,
+                                           thumb, COG_THUMB_TEX, COG_THUMB_TEX);
+        }
         free(thumb);
     }
     if (outline != NULL) {
@@ -319,9 +321,9 @@ static void buildHandleArt(XrCtx* ctx) {
                                       outline, OUTLINE_TEX, OUTLINE_TEX);
         free(outline);
     }
-    ok &= uploadArt(ctx, ctx->cornerSwapchain, ctx->cornerImages, corner,
-                    CORNER_TEX_W, CORNER_TEX_H);
-    ctx->handleArtReady = ok;
+    int cornerOk = uploadArt(ctx, ctx->cornerSwapchain, ctx->cornerImages, corner,
+                             CORNER_TEX_W, CORNER_TEX_H);
+    ctx->handleArtReady = barOk && cornerOk;
 
     // Static premultiplied dark translucent backdrop for "调暗" passthrough dimming
     unsigned char* dimmer = calloc((size_t)DIMMER_TEX * DIMMER_TEX * 4, 1);
@@ -711,7 +713,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadCogSheet(JNIEnv* env, jo
                                                                  jlong handle, jint art,
                                                                  jobject sheet) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || sheet == NULL || art < 0 || art >= COG_ART_COUNT) {
+    if (ctx == NULL || !xrSwapchainWantLegacyBar(ctx->sessionKind)
+            || sheet == NULL || art < 0 || art >= COG_ART_COUNT) {
         return;
     }
     if (keepSheet(env, sheet, &ctx->cogPanelPixels[art], COG_TEX_W, COG_TEX_H)) {
@@ -851,7 +854,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadKeyboardSheet(JNIEnv* en
                                                                        jlong handle, jint state,
                                                                        jobject sheet) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || sheet == NULL || state < 0 || state >= KB_STATE_COUNT) {
+    if (ctx == NULL || !xrSwapchainWantLegacyBar(ctx->sessionKind)
+            || sheet == NULL || state < 0 || state >= KB_STATE_COUNT) {
         return;
     }
     if (keepSheet(env, sheet, &ctx->kbPanelPixels[state], KB_TEX_W, KB_TEX_H)) {
@@ -869,7 +873,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadExitSheet(JNIEnv* env, j
                                                                   jlong handle, jint sheet,
                                                                   jobject pixels) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || pixels == NULL || sheet < 0 || sheet >= EXIT_ART_COUNT) {
+    if (ctx == NULL || !xrSwapchainWantLegacyBar(ctx->sessionKind)
+            || pixels == NULL || sheet < 0 || sheet >= EXIT_ART_COUNT) {
         return;
     }
     if (keepSheet(env, pixels, &ctx->exitPromptPixels[sheet], EXIT_TEX_W, EXIT_TEX_H)) {
@@ -918,13 +923,21 @@ Java_com_limelight_binding_video_XrRenderer_nativePanelArtGaveUp(JNIEnv* env, jo
 }
 
 // The report sheet drawn again, with what is in its fields now. Java only
-// hands over a sheet drawn for the opening that is up.
+// hands over a sheet drawn for the opening that is up. Lazily allocates
+// reportSwapchain so sessions that never open the report form pay 0 swapchains.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadReport(JNIEnv* env, jobject thiz,
                                                                jlong handle, jobject sheet) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || sheet == NULL || !ctx->reportOpen) {
         return;
+    }
+    if (ctx->reportSwapchain == XR_NULL_HANDLE && ctx->session != XR_NULL_HANDLE) {
+        if (!createArtSwapchain(ctx, REPORT_TEX_W, REPORT_TEX_H, "create report swapchain",
+                                &ctx->reportSwapchain, &ctx->reportImages,
+                                &ctx->reportImageCount)) {
+            return;
+        }
     }
     uploadSheet(env, ctx, sheet, ctx->reportSwapchain, ctx->reportImages, REPORT_TEX_W,
                 REPORT_TEX_H, &ctx->reportReady);
@@ -1067,13 +1080,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadPadButton(JNIEnv* env, j
 
 // The hand lock hint's sheet, drawn once at the start of a session that may
 // show it. Until it is up the hint waits, since a modal nobody can see would
-// swallow every press.
+// swallow every press. Lazily creates hintSwapchain only when hand tracking is
+// enabled and the hint art is actually uploaded.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadHandHint(JNIEnv* env, jobject thiz,
                                                                  jlong handle, jobject sheet) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL) {
+    if (ctx == NULL || sheet == NULL || !ctx->handsEnabled) {
         return;
+    }
+    if (ctx->hintSwapchain == XR_NULL_HANDLE && ctx->session != XR_NULL_HANDLE) {
+        if (!createArtSwapchain(ctx, HINT_TEX_W, HINT_TEX_H, "create hand lock hint swapchain",
+                                &ctx->hintSwapchain, &ctx->hintImages, &ctx->hintImageCount)) {
+            return;
+        }
     }
     uploadSheet(env, ctx, sheet, ctx->hintSwapchain, ctx->hintImages, HINT_TEX_W, HINT_TEX_H,
                 &ctx->hintReady);
@@ -1152,16 +1172,24 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetEnvironment(JNIEnv* env, jo
 // Pixels come from a Bitmap the stats are drawn into on the Java side, which
 // is the only place Android will lay out text. Runs on the frame loop thread
 // so the GL context is current, and only when the text actually changed.
+// Lazily allocates overlaySwapchain only once the stats overlay is visible.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadOverlay(JNIEnv* env, jobject thiz,
                                                                 jlong handle, jobject buffer,
                                                                 jint width, jint height) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || ctx->overlaySwapchain == XR_NULL_HANDLE) {
+    if (ctx == NULL || buffer == NULL || width != OVERLAY_WIDTH || height != OVERLAY_HEIGHT) {
         return;
     }
-    if (buffer == NULL || width != OVERLAY_WIDTH || height != OVERLAY_HEIGHT) {
-        return;
+    if (ctx->overlaySwapchain == XR_NULL_HANDLE) {
+        if (!ctx->overlayVisible || ctx->session == XR_NULL_HANDLE) {
+            return;
+        }
+        if (!createArtSwapchain(ctx, OVERLAY_WIDTH, OVERLAY_HEIGHT, "create overlay swapchain",
+                                &ctx->overlaySwapchain, &ctx->overlayImages,
+                                &ctx->overlayImageCount)) {
+            return;
+        }
     }
     void* pixels = (*env)->GetDirectBufferAddress(env, buffer);
     if (!artBufferFits(env, buffer, pixels, width, height)) {

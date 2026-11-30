@@ -16,13 +16,62 @@
 #include "xr_renderer.h"
 #include "xr_shaders.h"
 
+static int ensureModelSwapchain(XrCtx* ctx) {
+    if (ctx->modelSwapchain != XR_NULL_HANDLE && ctx->modelFbo != 0) {
+        return 1;
+    }
+    if (ctx->session == XR_NULL_HANDLE) {
+        return 0;
+    }
+    int eyeW;
+    int eyeH;
+    worldEyeSize(ctx, &eyeW, &eyeH);
+    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create controller model swapchain",
+                            &ctx->modelSwapchain, &ctx->modelImages, &ctx->modelImageCount)) {
+        return 0;
+    }
+    LOGEV("swapchains alive %d with the controller models'", ctx->swapchainsAlive);
+    glGenRenderbuffers(1, &ctx->modelDepthBuffer);
+    glBindRenderbuffer(GL_RENDERBUFFER, ctx->modelDepthBuffer);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glGenFramebuffers(1, &ctx->modelFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
+                              ctx->modelDepthBuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    ctx->modelEyeWidth = eyeW;
+    ctx->modelEyeHeight = eyeH;
+    return 1;
+}
+
+void releaseModelSwapchain(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    destroyArtSwapchain(ctx, &ctx->modelSwapchain, &ctx->modelImages);
+    ctx->modelImageCount = 0;
+    if (ctx->modelFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->modelFbo);
+        ctx->modelFbo = 0;
+    }
+    if (ctx->modelDepthBuffer != 0) {
+        glDeleteRenderbuffers(1, &ctx->modelDepthBuffer);
+        ctx->modelDepthBuffer = 0;
+    }
+    ctx->modelEyeWidth = 0;
+    ctx->modelEyeHeight = 0;
+    ctx->modelRendered = 0;
+}
+
 // Everything the pass draws with, the first frame a model shows, so a session
 // that never shows one never makes any of it. The image is the room's size,
 // a half per eye, made mid session the way the room's is. One failure is
 // enough to stop asking.
 static int initModelPass(XrCtx* ctx) {
     if (ctx->modelPassReady) {
-        return 1;
+        return ensureModelSwapchain(ctx);
     }
     if (ctx->modelPassFailed || ctx->session == XR_NULL_HANDLE) {
         return 0;
@@ -56,32 +105,16 @@ static int initModelPass(XrCtx* ctx) {
     ctx->modelViewProjUniform = glGetUniformLocation(program, "u_viewproj");
     ctx->modelMatrixUniform = glGetUniformLocation(program, "u_model");
 
-    int eyeW;
-    int eyeH;
-    worldEyeSize(ctx, &eyeW, &eyeH);
-    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create controller model swapchain",
-                            &ctx->modelSwapchain, &ctx->modelImages, &ctx->modelImageCount)) {
+    if (!ensureModelSwapchain(ctx)) {
         return 0;
     }
-    LOGEV("swapchains alive %d with the controller models'", ctx->swapchainsAlive);
-    glGenRenderbuffers(1, &ctx->modelDepthBuffer);
-    glBindRenderbuffer(GL_RENDERBUFFER, ctx->modelDepthBuffer);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, eyeW * ROOM_EYES, eyeH);
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-    glGenFramebuffers(1, &ctx->modelFbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER,
-                              ctx->modelDepthBuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (ctx->timerSupported) {
         pfnGenQueries(2, ctx->modelTimerQueries);
     }
 
-    ctx->modelEyeWidth = eyeW;
-    ctx->modelEyeHeight = eyeH;
     ctx->modelPassReady = 1;
     ctx->modelPassFailed = 0;
-    LOGEV("controller model pass ready at %dx%d per eye", eyeW, eyeH);
+    LOGEV("controller model pass ready at %dx%d per eye", ctx->modelEyeWidth, ctx->modelEyeHeight);
     return 1;
 }
 

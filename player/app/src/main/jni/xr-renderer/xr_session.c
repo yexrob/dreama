@@ -686,16 +686,17 @@ static int initSwapchain(XrCtx* ctx) {
           chainWidth, ctx->videoHeight, (long long)ctx->swapchainFormat,
           ctx->swapchainImageCount, ctx->stereoMode, ctx->swapchainStereo);
 
-    // The stream is worth more than the stats, so carry on without it
-    createArtSwapchain(ctx, OVERLAY_WIDTH, OVERLAY_HEIGHT, "create overlay swapchain",
-                       &ctx->overlaySwapchain, &ctx->overlayImages, &ctx->overlayImageCount);
-    createArtSwapchain(ctx, TRANSPORT_WIDTH, TRANSPORT_HEIGHT, "create transport swapchain",
-                       &ctx->transportSwapchain, &ctx->transportImages,
-                       &ctx->transportImageCount);
-    // Or the splash, which is left out without it, ground and all
+    // Stats overlay swapchain is created lazily on first upload (nativeUploadOverlay).
+    // Transport bar swapchain is only used in local file playback.
+    if (xrSwapchainWantTransport(ctx->sessionKind)) {
+        createArtSwapchain(ctx, TRANSPORT_WIDTH, TRANSPORT_HEIGHT, "create transport swapchain",
+                           &ctx->transportSwapchain, &ctx->transportImages,
+                           &ctx->transportImageCount);
+    }
+    // Launch splash swapchain; released immediately once SPLASH_GONE in stepSplash.
     createArtSwapchain(ctx, SPLASH_TEX_W, SPLASH_TEX_H, "create splash swapchain",
                        &ctx->splashSwapchain, &ctx->splashImages, &ctx->splashImageCount);
-    // Or the toast
+    // Toast swapchain
     createArtSwapchain(ctx, TOAST_TEX_W, TOAST_TEX_H, "create toast swapchain",
                        &ctx->toastSwapchain, &ctx->toastImages, &ctx->toastImageCount);
 
@@ -1100,10 +1101,69 @@ int reshapeVideoSwapchain(XrCtx* ctx, int eyeW, int eyeH, int stereo, const char
     return 1;
 }
 
+// Frees every currently inactive/recreatable swapchain so a stereo video
+// swapchain upgrade that hit the runtime's swapchain cap (32 on PICO 4) can
+// succeed on retry without breaking active playback. Render thread only.
+int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    int before = ctx->swapchainsAlive;
+    if (ctx->splash.phase == SPLASH_GONE && ctx->splashSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
+        ctx->splashImageCount = 0;
+        ctx->splashArtReady = 0;
+    }
+    if (!ctx->hintOpen && ctx->hintSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->hintSwapchain, &ctx->hintImages);
+        ctx->hintImageCount = 0;
+        ctx->hintReady = 0;
+        ctx->panelFades[FADE_HINT].level = 0.0f;
+        ctx->panelFades[FADE_HINT].running = 0;
+    }
+    if (!ctx->overlayVisible && ctx->overlaySwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
+        ctx->overlayImageCount = 0;
+        ctx->overlayHasContent = 0;
+    }
+    if (!ctx->reportOpen && ctx->reportSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->reportSwapchain, &ctx->reportImages);
+        ctx->reportImageCount = 0;
+        ctx->reportReady = 0;
+        ctx->panelFades[FADE_REPORT].level = 0.0f;
+        ctx->panelFades[FADE_REPORT].running = 0;
+    }
+    if (roomEffective(ctx) == 0 && ctx->roomSwapchain != XR_NULL_HANDLE) {
+        releaseRoomSwapchain(ctx);
+    }
+    if (!ctx->stickBadgeVisible && !ctx->screenAdjustActive
+            && ctx->stickBadgeSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->stickBadgeSwapchain, &ctx->stickBadgeImages);
+        ctx->stickBadgeImageCount = 0;
+        ctx->stickBadgeArtReady = 0;
+    }
+    if ((!ctx->subtitleTrackActive || !ctx->subtitleVisible)
+            && ctx->subtitleSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);
+        ctx->subtitleImageCount = 0;
+        ctx->subtitleArtReady = 0;
+    }
+    if (!ctx->modelsShowing && ctx->modelSwapchain != XR_NULL_HANDLE) {
+        releaseModelSwapchain(ctx);
+    }
+    danmakuReclaimIdleSwapchains(ctx);
+    int freed = before - ctx->swapchainsAlive;
+    LOGW("depth3d: reclaimed %d idle swapchains before stereo upgrade retry (%d alive)",
+         freed, ctx->swapchainsAlive);
+    return freed;
+}
+
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
 // single-wide video swapchain to double-wide (videoWidth * 2) when 3D or
 // SBS/OU is turned on mid-session. Creates the replacement swapchain BEFORE
 // releasing the old one so allocation failure safely keeps 2D playback intact.
+// If creation fails, reclaims any idle/recreatable swapchains and retries once
+// before latching 2D fallback and notifying the user with a toast.
 int ensureVideoSwapchainStereo(XrCtx* ctx) {
     if (ctx == NULL || ctx->swapchainStereo) {
         return 1;
@@ -1111,15 +1171,36 @@ int ensureVideoSwapchainStereo(XrCtx* ctx) {
     if (ctx->swapchainUpgradeFailed) {
         return 0;
     }
-    if (!reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 1,
-                               "upgrade stereo swapchain")) {
+    int firstOk = reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 1,
+                                        "upgrade stereo swapchain");
+    int shouldRetry = 0;
+    int shouldLatch = 0;
+    xrStereoUpgradeDecide(0, 0, firstOk, 0, &shouldRetry, &shouldLatch);
+    if (firstOk) {
+        return 1;
+    }
+    int freed = reclaimSwapchainsForVideoUpgrade(ctx);
+    // Clear cached failure shape so the single retry is actually attempted
+    ctx->chainFailW = 0;
+    ctx->chainFailH = 0;
+    ctx->chainFailStereo = 0;
+    int retryOk = reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 1,
+                                        "upgrade stereo swapchain (retry)");
+    xrStereoUpgradeDecide(0, 0, firstOk, retryOk, &shouldRetry, &shouldLatch);
+    if (retryOk) {
+        LOGI("depth3d: stereo swapchain upgrade succeeded on retry after reclaiming %d "
+             "swapchains (%d alive)", freed, ctx->swapchainsAlive);
+        return 1;
+    }
+    if (shouldLatch) {
         // Latch failure once so we never hammer xrCreateSwapchain every frame or hit runtime limits
         ctx->swapchainUpgradeFailed = 1;
-        LOGW("depth3d: could not upgrade video swapchain to %dx%d, latching 2D fallback",
-             ctx->videoWidth * 2, ctx->videoHeight);
-        return 0;
+        LOGW("depth3d: could not upgrade video swapchain to %dx%d after retry "
+             "(%d reclaimed, %d alive), latching 2D fallback",
+             ctx->videoWidth * 2, ctx->videoHeight, freed, ctx->swapchainsAlive);
+        noticePush(&ctx->notices, TOAST_STEREO_FALLBACK_2D, 0);
     }
-    return 1;
+    return 0;
 }
 
 void syncVideoSwapchainShape(XrCtx* ctx, int imm, int wantStereoChain) {
