@@ -1320,9 +1320,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     AtlasUploadMode startMode = ATLAS_UPLOAD_BANDED;
     int retries = 0;
     if (storageErr != GL_NO_ERROR) {
-        LOGW("room atlas band refused: style %d slot %d level %d band y=0 h=%u w=%u "
+        LOGW("room atlas storage refused: style %d slot %d level %d size %ux%u mips %d "
              "fmt=0x%x err=0x%x",
-             style, slot, baseLevel, topH, topW, (unsigned)format, (unsigned)storageErr);
+             style, slot, baseLevel, topW, topH, mipCount, (unsigned)format, (unsigned)storageErr);
         glDeleteTextures(1, &texture);
         texture = 0;
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -1640,7 +1640,8 @@ JNIEXPORT jint JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeGetResidentRoomCell(JNIEnv* env, jobject thiz,
                                                                        jlong handle) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || ctx->roomBuiltStyle <= 0 || !roomAssetsReady(ctx, ctx->roomBuiltStyle)) {
+    if (ctx == NULL || ctx->roomFailed || ctx->roomBuiltStyle <= 0
+            || !roomAssetsReady(ctx, ctx->roomBuiltStyle)) {
         return -1;
     }
     return roomCellForStyle(ctx->roomBuiltStyle);

@@ -3506,17 +3506,30 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 parkedRoomCell = -1;
             }
         }
-        int residentCell = nativeCtx != 0 ? nativeGetResidentRoomCell(nativeCtx) : -1;
-        return applyRoomFailureFallback(failedCell, residentCell, reason);
+        boolean roomPassFailed = nativeCtx != 0 && nativeHasRoomFailed(nativeCtx);
+        int residentCell = (!roomPassFailed && nativeCtx != 0)
+                ? nativeGetResidentRoomCell(nativeCtx) : -1;
+        return applyRoomFailureFallback(failedCell, residentCell, roomPassFailed, reason);
     }
 
-    /** Package-private for unit tests: applies fallback given the currently resident room cell. */
+    /** Package-private for unit tests: applies fallback assuming the room pass is still drawable. */
     boolean applyRoomFailureFallback(int failedCell, int residentCell, String reason) {
+        return applyRoomFailureFallback(failedCell, residentCell, false, reason);
+    }
+
+    /**
+     * Package-private for unit tests: applies fallback given the currently resident room cell and
+     * whether native {@code roomFailed} is set. When {@code roomPassFailed} is true, {@code renderRoom}
+     * draws nothing even if a room was previously built, so we must skip keeping any resident room
+     * and fall back to the dim environment.
+     */
+    boolean applyRoomFailureFallback(int failedCell, int residentCell, boolean roomPassFailed,
+                                     String reason) {
         if (failedCell != environmentChoice || !EnvironmentIds.isRoomCell(failedCell)) {
             return false;
         }
         String roomName = environmentName(failedCell);
-        if (residentCell >= 0 && residentCell != failedCell
+        if (!roomPassFailed && residentCell >= 0 && residentCell != failedCell
                 && EnvironmentIds.isRoomCell(residentCell)) {
             String msg = "depth3d: room " + roomName + " failed (" + reason
                     + "); keeping resident room " + environmentName(residentCell);

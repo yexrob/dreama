@@ -301,6 +301,40 @@ public class XrLoaderFailureTest {
     }
 
     @Test
+    public void roomFailureWhenRoomPassFailedSkipsResidentRoomAndFallsBackToDim() throws Exception {
+        XrRenderer renderer = new XrRenderer();
+        setField(renderer, "environmentChoice", ENV_CELL_GRAND_CINEMA);
+        setField(renderer, "passthroughOn", false);
+        AtomicInteger dimFallbacks = new AtomicInteger();
+        AtomicInteger residentCellNotified = new AtomicInteger(-1);
+        renderer.setSessionListener(new XrRenderer.SessionListener() {
+            @Override
+            public void onVrUnavailable(XrStartFailure failure) {}
+
+            @Override
+            public void onVrSessionEnded(String reason) {}
+
+            @Override
+            public void onVrRoomFallbackToDim() {
+                dimFallbacks.incrementAndGet();
+            }
+
+            @Override
+            public void onVrRoomFallbackToResident(int residentCell) {
+                residentCellNotified.set(residentCell);
+            }
+        });
+
+        assertTrue(renderer.applyRoomFailureFallback(
+                ENV_CELL_GRAND_CINEMA, ENV_CELL_HOME_THEATER, true, "room pass init failed"));
+        assertEquals(ENV_CELL_PASSTHROUGH, field(renderer, "environmentChoice"));
+        assertEquals(Boolean.TRUE, field(renderer, "passthroughOn"));
+        assertEquals(1, dimFallbacks.get());
+        assertEquals(-1, residentCellNotified.get());
+        renderer.cleanup();
+    }
+
+    @Test
     public void stereoFallbackUsesOwnNotifiedFlagIndependentOfDepthUnavailable() throws Exception {
         XrRenderer renderer = new XrRenderer();
         AtomicInteger depthUnavailCalls = new AtomicInteger();
