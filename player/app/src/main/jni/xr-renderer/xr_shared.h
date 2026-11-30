@@ -252,6 +252,8 @@
 #define TOAST_SCREEN_READOUT 12
 // depth3d G5a: danmaku-zone direct-drag readout reusing the toast layer slot
 #define TOAST_DMZONE_READOUT 13
+// Shown when 3D stereo swapchain upgrade fails even after reclaiming swapchains and retrying
+#define TOAST_STEREO_FALLBACK_2D 14
 
 // Danmaku zone direct-drag axis identifiers
 #define DMZONE_AXIS_NONE 0
