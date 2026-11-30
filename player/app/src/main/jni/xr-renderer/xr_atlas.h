@@ -82,4 +82,39 @@ typedef struct {
 int atlasBand(const AtlasInfo* info, int level, uint32_t firstRow, size_t maxBytes,
               AtlasBand* out);
 
+// Whether a compressed mip level's dimensions are exact multiples of the ASTC
+// block size, which is required for partial glCompressedTexSubImage2D on strict
+// mobile drivers (e.g. Adreno rejects partial 2048x1146 ASTC 6x6 bands with
+// GL_INVALID_OPERATION because 2048 % 6 != 0).
+int atlasSubImageSafe(const AtlasInfo* info, int level);
+
+// The highest-resolution mip level (0 .. info->levels - 1) whose width and
+// height both fit within maxTexSize, or -1 if none fit or inputs are invalid.
+int atlasFirstFittingLevel(const AtlasInfo* info, int maxTexSize);
+
+// Packs complete mip levels starting at startLevel into one upload step of at
+// most maxBytes, always advancing by at least one complete level so every call
+// makes progress and uses whole-level glCompressedTexImage2D without partial
+// sub-image uploads. Writes the exclusive end level to *outEndLevel and returns
+// the number of levels in the batch (0 when startLevel is past info->levels).
+int atlasNextLevelBatch(const AtlasInfo* info, int startLevel, size_t maxBytes,
+                        int* outEndLevel);
+
+// Bounded retry policy when a compressed mip upload fails on the GPU:
+//   ATLAS_RETRY_FRESH    - retry once on a fresh texture after resetting GL state
+//   ATLAS_RETRY_HALF_RES - drop one top mip level (e.g. 2048->1024) on a fresh texture
+//   ATLAS_RETRY_NONE     - retries exhausted; caller should abandon & fall back
+typedef enum {
+    ATLAS_RETRY_NONE = 0,
+    ATLAS_RETRY_FRESH = 1,
+    ATLAS_RETRY_HALF_RES = 2
+} AtlasRetryAction;
+
+// Decides the next retry action after a GL error during upload. At most one
+// fresh-texture retry at initialBaseLevel and at most one half-res step down
+// (initialBaseLevel + 1) are attempted so failures always terminate promptly.
+AtlasRetryAction atlasPlanRetry(const AtlasInfo* info, int initialBaseLevel,
+                                int curBaseLevel, int freshRetried, int isOom,
+                                int* outNextBaseLevel);
+
 #endif

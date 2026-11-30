@@ -299,11 +299,85 @@ static void testShipped(void) {
     }
 }
 
+static void testWholeLevelUploadAndRetry(void) {
+    unsigned char* data = NULL;
+    AtlasInfo info;
+
+    // 2048x2048 ASTC 6x6 (the shipped _lo room atlas): width % 6 == 2 != 0,
+    // so partial glCompressedTexSubImage2D is NOT block-aligned (Adreno 0x502).
+    size_t size = makeAtlas(2048, 2048, 6, 6, 12, &data);
+    CHECK(atlasParse(data, size, &info) == 12);
+    CHECK(!atlasSubImageSafe(&info, 0));
+    CHECK(!atlasSubImageSafe(&info, 1));
+    CHECK(atlasFirstFittingLevel(&info, 16384) == 0);
+    CHECK(atlasFirstFittingLevel(&info, 2048) == 0);
+    CHECK(atlasFirstFittingLevel(&info, 1024) == 1);
+    CHECK(atlasFirstFittingLevel(&info, 512) == 2);
+    CHECK(atlasFirstFittingLevel(&info, 0) == -1);
+    CHECK(atlasFirstFittingLevel(NULL, 4096) == -1);
+
+    // Whole-level batching at 1 MiB cap: level 0 (~1.78 MiB) goes whole in part 1,
+    // levels 1..11 (~612 KiB) pack cleanly into part 2 -> 2 parts, all 12 levels covered.
+    int end = 0;
+    int batch1 = atlasNextLevelBatch(&info, 0, (size_t)1 << 20, &end);
+    CHECK(batch1 == 1 && end == 1);
+    int batch2 = atlasNextLevelBatch(&info, end, (size_t)1 << 20, &end);
+    CHECK(batch2 == 11 && end == 12);
+    CHECK(atlasNextLevelBatch(&info, end, (size_t)1 << 20, &end) == 0);
+
+    // Retry policy: non-OOM error at level 0 retries fresh once, then drops to half-res (level 1),
+    // then terminates (ATLAS_RETRY_NONE) so caller falls back to dim environment.
+    int nextBase = -1;
+    CHECK(atlasPlanRetry(&info, 0, 0, 0, 0, &nextBase) == ATLAS_RETRY_FRESH);
+    CHECK(nextBase == 0);
+    CHECK(atlasPlanRetry(&info, 0, 0, 1, 0, &nextBase) == ATLAS_RETRY_HALF_RES);
+    CHECK(nextBase == 1);
+    CHECK(atlasPlanRetry(&info, 0, 1, 1, 0, &nextBase) == ATLAS_RETRY_NONE);
+    CHECK(nextBase == 1);
+
+    // OOM error skips straight to half-res (level 1), then terminates if half-res fails too.
+    CHECK(atlasPlanRetry(&info, 0, 0, 0, 1, &nextBase) == ATLAS_RETRY_HALF_RES);
+    CHECK(nextBase == 1);
+    CHECK(atlasPlanRetry(&info, 0, 1, 1, 1, &nextBase) == ATLAS_RETRY_NONE);
+    free(data);
+
+    // 4096x4096 ASTC 6x6 (full-res atlas): level 0 in part 1, level 1 in part 2, levels 2..12 in part 3.
+    size = makeAtlas(4096, 4096, 6, 6, 13, &data);
+    CHECK(atlasParse(data, size, &info) == 13);
+    CHECK(!atlasSubImageSafe(&info, 0));
+    int pos = 0;
+    int parts = 0;
+    while (atlasNextLevelBatch(&info, pos, (size_t)1 << 20, &end) > 0) {
+        CHECK(end > pos);
+        pos = end;
+        parts++;
+    }
+    CHECK(pos == 13 && parts == 3);
+    free(data);
+
+    // ASTC 4x4 on 64x64 is block-aligned at level 0..4, not at level 5 (2x2).
+    size = makeAtlas(64, 64, 4, 4, 7, &data);
+    CHECK(atlasParse(data, size, &info) == 7);
+    CHECK(atlasSubImageSafe(&info, 0));
+    CHECK(atlasSubImageSafe(&info, 4));
+    CHECK(!atlasSubImageSafe(&info, 5));
+    free(data);
+
+    // Single-level atlas cannot drop to half-res: retries fresh once on non-OOM, none on OOM.
+    size = makeAtlas(64, 64, 6, 6, 1, &data);
+    CHECK(atlasParse(data, size, &info) == 1);
+    CHECK(atlasPlanRetry(&info, 0, 0, 0, 0, &nextBase) == ATLAS_RETRY_FRESH);
+    CHECK(atlasPlanRetry(&info, 0, 0, 1, 0, &nextBase) == ATLAS_RETRY_NONE);
+    CHECK(atlasPlanRetry(&info, 0, 0, 0, 1, &nextBase) == ATLAS_RETRY_NONE);
+    free(data);
+}
+
 int main(void) {
     testLevelMaths();
     testWellFormed();
     testRefused();
     testBands();
     testShipped();
+    testWholeLevelUploadAndRetry();
     return checksDone("xr_atlas");
 }
