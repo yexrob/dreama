@@ -11,7 +11,7 @@ INCLUDES := -Istubs -I$(SRC)
 OUT := build
 
 TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/test_gated_replay \
-         $(OUT)/test_atlas $(OUT)/test_roommesh \
+         $(OUT)/test_atlas $(OUT)/test_roommesh $(OUT)/test_swapchain \
          $(OUT)/test_layout $(OUT)/test_audio $(OUT)/test_rate $(OUT)/test_gate \
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
@@ -84,6 +84,12 @@ $(OUT)/test_atlas: test_atlas.c check.h $(SRC)/xr_atlas.c $(SRC)/xr_atlas.h
 $(OUT)/test_roommesh: test_roommesh.c check.h $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_roommesh.c $(SRC)/xr_roommesh.c -lm
+
+# Swapchain session-kind gating, ledger accounting, and stereo-upgrade retry
+$(OUT)/test_swapchain: test_swapchain.c check.h $(SRC)/xr_swapchain_budget.c \
+                       $(SRC)/xr_swapchain_budget.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_swapchain.c $(SRC)/xr_swapchain_budget.c -lm
 
 # The hover zones, the stand in, the Room tab's lanes and the 3D tab's track
 # and presets, with the screen maths the stand in is hit tested through

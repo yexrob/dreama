@@ -37,6 +37,7 @@ enum class PaletteSessionKind {
 /** Live depth source status displayed in Dreama Host Tab 0 (3D). */
 enum class HostDepthSourceStatus {
     MAC,
+    WAITING_MAC,
     CROSSFADE,
     DEVICE,
     DEVICE_LOADING,
@@ -345,6 +346,7 @@ data class DreamaHostPaletteStrings(
     val actionDisconnect: String = "断开连接",
     val actionDisconnectSub: String = "返回投屏页",
     val depthSrcMac: String = "Mac 深度",
+    val depthSrcWaitingMac: String = "等待 Mac 深度…",
     val depthSrcCrossfade: String = "Mac 深度 · 切换中",
     val depthSrcDevice: String = "本机模型",
     val depthSrcLoading: String = "本机模型加载中…",
@@ -581,6 +583,12 @@ class PaletteController @JvmOverloads constructor(
     // Dreama Host live state (unused in LOCAL_FILE sessions)
     var hostRoomEnvId: Int = PreferenceConfiguration.VR_ENV_HOME_THEATER
         private set
+    /**
+     * User's chosen Dreama Host room ID to persist. Runtime fallbacks via [applyFallbackRoom]
+     * update only the shown [hostRoomEnvId] and never overwrite [persistedHostRoomEnvId].
+     */
+    var persistedHostRoomEnvId: Int = PreferenceConfiguration.VR_ENV_HOME_THEATER
+        private set
     var hostConvergencePct: Int = DreamaHostPaletteStore.DEFAULT_CONVERGENCE_PCT
         private set
     var hostDefaultConvergencePct: Int = DreamaHostPaletteStore.DEFAULT_CONVERGENCE_PCT
@@ -607,8 +615,19 @@ class PaletteController @JvmOverloads constructor(
         private set
     var global: GlobalPaletteSettings = initialGlobal
         private set
+    /**
+     * User's chosen environment to persist. Runtime fallbacks (e.g. room load failure -> DIM)
+     * change only the shown [global].environment and never overwrite [persistedEnvironment].
+     */
+    var persistedEnvironment: PaletteEnvironment = initialGlobal.environment
+        private set
     var video: VideoPaletteOverrides = initialVideo
         private set
+
+    /** Snapshot of [global] with [persistedEnvironment] restored for durable saving. */
+    fun persistedGlobal(): GlobalPaletteSettings =
+        if (global.environment == persistedEnvironment) global
+        else global.copy(environment = persistedEnvironment)
 
     var activeTab: Int = XrShared.PALETTE_TAB_3D
         private set
@@ -1373,12 +1392,14 @@ class PaletteController @JvmOverloads constructor(
         defaultConvPct: Int = DreamaHostPaletteStore.DEFAULT_CONVERGENCE_PCT,
     ) {
         global = ui.toGlobalPaletteSettings()
+        persistedEnvironment = global.environment
         video = VideoPaletteOverrides()
         hostRoomEnvId = if (PreferenceConfiguration.isRoomEnvironment(ui.roomEnvId)) {
             ui.roomEnvId
         } else {
             PreferenceConfiguration.VR_ENV_HOME_THEATER
         }
+        persistedHostRoomEnvId = hostRoomEnvId
         hostDefaultConvergencePct = defaultConvPct.coerceIn(10, 90)
         hostConvergencePct = ui.convergencePct.coerceIn(10, 90)
         hostPictureBrightness = PreferenceConfiguration.clampPicture(
@@ -1412,8 +1433,8 @@ class PaletteController @JvmOverloads constructor(
 
     /** Snapshots current Dreama Host UI preferences for [DreamaHostPaletteStore.save]. */
     fun snapshotDreamaHostUiState(): DreamaHostUiState = DreamaHostUiState(
-        environment = global.environment,
-        roomEnvId = hostRoomEnvId,
+        environment = persistedEnvironment,
+        roomEnvId = persistedHostRoomEnvId,
         screenFovDeg = global.screenFovDeg,
         screenDistM = global.screenDistM,
         screenCurvaturePct = global.screenCurvaturePct,
@@ -1470,6 +1491,7 @@ class PaletteController @JvmOverloads constructor(
         val base = when {
             effectiveStrength == DepthStrength.OFF -> hostStrings.depthSrcOff
             hostDepthSourceStatus == HostDepthSourceStatus.MAC -> hostStrings.depthSrcMac
+            hostDepthSourceStatus == HostDepthSourceStatus.WAITING_MAC -> hostStrings.depthSrcWaitingMac
             hostDepthSourceStatus == HostDepthSourceStatus.CROSSFADE -> hostStrings.depthSrcCrossfade
             hostDepthSourceStatus == HostDepthSourceStatus.DEVICE -> hostStrings.depthSrcDevice
             hostDepthSourceStatus == HostDepthSourceStatus.DEVICE_LOADING -> hostStrings.depthSrcLoading
@@ -3032,11 +3054,15 @@ class PaletteController @JvmOverloads constructor(
         } else {
             PreferenceConfiguration.VR_ENV_HOME_THEATER
         }
-        if (valid == hostRoomEnvId && global.environment == PaletteEnvironment.THEATER) {
+        if (valid == hostRoomEnvId && valid == persistedHostRoomEnvId
+            && global.environment == PaletteEnvironment.THEATER
+            && persistedEnvironment == PaletteEnvironment.THEATER) {
             return PaletteActionResult()
         }
         hostRoomEnvId = valid
+        persistedHostRoomEnvId = valid
         global = global.copy(environment = PaletteEnvironment.THEATER)
+        persistedEnvironment = PaletteEnvironment.THEATER
         return PaletteActionResult(
             changed = true,
             environmentChanged = true,
@@ -3432,9 +3458,33 @@ class PaletteController @JvmOverloads constructor(
         )
     }
 
-    private fun setEnvironment(env: PaletteEnvironment): PaletteActionResult {
-        if (env == global.environment) return PaletteActionResult()
+    /** Applies a runtime fallback environment (e.g., room atlas failed -> DIM) without changing [persistedEnvironment]. */
+    fun applyFallbackEnvironment(env: PaletteEnvironment) {
+        if (global.environment == env) return
         global = global.copy(environment = env)
+    }
+
+    /** Syncs the shown room to a resident fallback room without altering [persistedEnvironment] or [persistedHostRoomEnvId]. */
+    fun applyFallbackRoom(roomEnvId: Int) {
+        if (global.environment != PaletteEnvironment.THEATER) {
+            global = global.copy(environment = PaletteEnvironment.THEATER)
+        }
+        if (PreferenceConfiguration.isRoomEnvironment(roomEnvId) && hostRoomEnvId != roomEnvId) {
+            hostRoomEnvId = roomEnvId
+        }
+    }
+
+    private fun setEnvironment(env: PaletteEnvironment): PaletteActionResult {
+        val roomNeedsSync = isDreamaHost && env == PaletteEnvironment.THEATER
+            && hostRoomEnvId != persistedHostRoomEnvId
+        if (env == global.environment && env == persistedEnvironment && !roomNeedsSync) {
+            return PaletteActionResult()
+        }
+        global = global.copy(environment = env)
+        persistedEnvironment = env
+        if (isDreamaHost && env == PaletteEnvironment.THEATER) {
+            hostRoomEnvId = persistedHostRoomEnvId
+        }
         return PaletteActionResult(
             changed = true,
             environmentChanged = true,

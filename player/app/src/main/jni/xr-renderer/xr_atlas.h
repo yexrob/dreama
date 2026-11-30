@@ -82,4 +82,48 @@ typedef struct {
 int atlasBand(const AtlasInfo* info, int level, uint32_t firstRow, size_t maxBytes,
               AtlasBand* out);
 
+// The highest-resolution mip level (0 .. info->levels - 1) whose width and
+// height both fit within maxTexSize, or -1 if none fit or inputs are invalid.
+int atlasFirstFittingLevel(const AtlasInfo* info, int maxTexSize);
+
+// Packs complete mip levels starting at startLevel into one upload step of at
+// most maxBytes, always advancing by at least one complete level so every call
+// makes progress when using the whole-level fallback path. Writes the exclusive
+// end level to *outEndLevel and returns the number of levels in the batch (0
+// when startLevel is past info->levels).
+int atlasNextLevelBatch(const AtlasInfo* info, int startLevel, size_t maxBytes,
+                        int* outEndLevel);
+
+// Upload path currently active for an atlas:
+//   ATLAS_UPLOAD_BANDED      - primary path: glTexStorage2D + 1 MiB glCompressedTexSubImage2D bands
+//   ATLAS_UPLOAD_WHOLE_LEVEL - first fallback: fresh texture + whole-mip glCompressedTexImage2D
+//   ATLAS_UPLOAD_HALF_RES    - second fallback: fresh texture + whole-mip starting at baseLevel + 1
+typedef enum {
+    ATLAS_UPLOAD_BANDED = 0,
+    ATLAS_UPLOAD_WHOLE_LEVEL = 1,
+    ATLAS_UPLOAD_HALF_RES = 2
+} AtlasUploadMode;
+
+// Human-readable name for logs ("banded", "whole-level", or "half-res").
+const char* atlasUploadModeName(AtlasUploadMode mode);
+
+// Bounded retry policy when a compressed atlas upload fails on the GPU:
+//   ATLAS_RETRY_WHOLE_LEVEL - switch from banded to a fresh whole-level texture at initialBaseLevel
+//   ATLAS_RETRY_HALF_RES    - drop one top mip level (e.g. 2048->1024) on a fresh whole-level texture
+//   ATLAS_RETRY_NONE        - retries exhausted; caller should abandon & fall back to dim
+typedef enum {
+    ATLAS_RETRY_NONE = 0,
+    ATLAS_RETRY_WHOLE_LEVEL = 1,
+    ATLAS_RETRY_HALF_RES = 2
+} AtlasRetryAction;
+
+// Decides the next upload mode and base level after a GL error during upload:
+//   BANDED      -> WHOLE_LEVEL at initialBaseLevel
+//   WHOLE_LEVEL -> HALF_RES at initialBaseLevel + 1 (when a smaller mip exists)
+//   HALF_RES    -> NONE
+AtlasRetryAction atlasPlanRetry(const AtlasInfo* info, int initialBaseLevel,
+                                AtlasUploadMode curMode,
+                                AtlasUploadMode* outNextMode,
+                                int* outNextBaseLevel);
+
 #endif

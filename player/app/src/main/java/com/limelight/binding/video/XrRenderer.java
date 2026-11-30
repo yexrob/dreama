@@ -438,15 +438,24 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
 
         @Override
-        public void finish(int cell) {
-            nativeFinishRoomAtlases(nativeCtx, cell);
+        public boolean finish(int cell) {
+            return nativeFinishRoomAtlases(nativeCtx, cell);
         }
 
         @Override
         public void abandon() {
             nativeAbandonRoomAtlases(nativeCtx);
         }
+
+        @Override
+        public void onFailed(int cell) {
+            handleRoomLoadFailure(cell, "atlas upload failed");
+        }
     });
+    // Set by the room loader when reading a room fails or throws, drained on the render thread
+    private final AtomicInteger pendingRoomFailedCell = new AtomicInteger(-1);
+    private volatile String pendingRoomFailedReason;
+    private boolean roomInitFailureHandled;
     // The controller model, read once a session off the frame loop, small
     // enough to read whether or not it is shown so the Display tab's row can
     // bring it up at once
@@ -520,8 +529,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                float belowSubtitleReserveDeg) { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) { }
         default void onVrDepthModelUnavailable() { }
+        default void onVrStereoFallbackTo2D() { onVrDepthModelUnavailable(); }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
+        default void onVrSubtitleSwapchainReclaimed() { }
         default void onVrContentDepthPhi(float phiDeg) { }
         default void onVrTransportYieldChanged(float yieldVFrac) { }
         default void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
@@ -647,6 +658,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
         default void onVrSessionBack() {
         }
+
+        /**
+         * A baked cinema room failed to load (asset read, atlas upload, or room pass init) with
+         * no resident room to stay on, so the renderer fell back to the dim passthrough environment
+         * rather than leaving a silent black void. Render thread.
+         */
+        default void onVrRoomFallbackToDim() {
+        }
+
+        /**
+         * Switching to a new baked cinema room failed while another room was already resident, so
+         * the renderer kept {@code residentCell} drawn. Render thread.
+         */
+        default void onVrRoomFallbackToResident(int residentCell) {
+        }
     }
 
     // How long a start is waited for before it counts as failed
@@ -730,8 +756,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
     private native boolean nativeBeginRoomAtlas(long ctx, ByteBuffer atlas, int cell, int slot);
     private native int nativeUploadRoomAtlasPart(long ctx, ByteBuffer atlas, int maxBytes);
-    private native void nativeFinishRoomAtlases(long ctx, int cell);
+    private native boolean nativeFinishRoomAtlases(long ctx, int cell);
     private native void nativeAbandonRoomAtlases(long ctx);
+    private native int nativeGetResidentRoomCell(long ctx);
+    private native boolean nativeHasRoomFailed(long ctx);
     // The controller model's .room file, whole
     private native void nativeUploadControllerModel(long ctx, ByteBuffer mesh, int length);
     // The skinned hand's .mesh file, whole (null/0 logs missing and uses fallback)
@@ -810,6 +838,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The depth model will make no map this session, so the splash stops
     // waiting for one. Any thread.
     private native void nativeDepthGaveUp(long ctx);
+    private native int nativeTakeReclaimedSwapchains(long ctx);
     private native void nativePanelArtGaveUp(long ctx);
     private native void nativeSetEnvironment(long ctx, int choice);
     private native void nativeUploadOverlay(long ctx, ByteBuffer pixels, int width, int height);
@@ -942,11 +971,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private int comfortDimPct = -1;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean stereoFallbackNotified =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean subtitleUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile boolean stereoRequestedThisSession;
+    private volatile String lastOverlayText;
 
     /**
      * Builds the depth source for a session, on the depth thread, for maps of
@@ -1192,6 +1224,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (p != null) {
             p.enablePerfOverlay = on;
         }
+        if (on) {
+            republishOverlayForShow();
+        }
     }
 
     /**
@@ -1327,6 +1362,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             InputListener listener = inputListener;
             if (listener != null) {
                 listener.onVrDepthModelUnavailable();
+            }
+        }
+    }
+
+    private void markStereoFallbackTo2D() {
+        long ctx = nativeCtx;
+        if (ctx != 0) {
+            nativeDepthGaveUp(ctx);
+        }
+        if (stereoFallbackNotified.compareAndSet(false, true)) {
+            InputListener listener = inputListener;
+            if (listener != null) {
+                listener.onVrStereoFallbackTo2D();
             }
         }
     }
@@ -1956,6 +2004,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 depthThreadStarted = false;
                 firstDepthCapturePending = false;
                 depthUnavailableNotified.set(false);
+                stereoFallbackNotified.set(false);
+                lastOverlayText = null;
                 stereoRequestedThisSession = initialStereoLive;
                 Activity initActivity = activityHolder[0];
                 activityHolder[0] = null;
@@ -2043,8 +2093,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 inputSurface = new Surface(surfaceTexture);
 
                 if (prefs.vrDepthMode == DEPTH_MODE_MODEL
-                        && (!localMedia || (initialStereoLive && initialSourceFormat == STEREO_SRC_AUTO))) {
-                    if (localMedia && !nativeEnsureDepthModel(nativeCtx)) {
+                        && (!hasPalette() || (initialStereoLive && initialSourceFormat == STEREO_SRC_AUTO))) {
+                    if (!nativeEnsureDepthModel(nativeCtx)) {
                         LimeLog.warning("depth3d: depth GL pre-warm unavailable at session start");
                         depthThreadStarted = true;
                         markDepthModelUnavailable();
@@ -2856,6 +2906,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (envReq >= 0 && hasPalette()) {
                 environmentChoice = envReq;
                 passthroughOn = envReq == ENV_CELL_PASSTHROUGH;
+                if (EnvironmentIds.isRoomCell(envReq)) {
+                    roomInitFailureHandled = false;
+                }
                 nativeSetPassthroughDim(nativeCtx, envDimReq && passthroughOn);
                 requestRoom(envReq);
                 nativeSetEnvironment(nativeCtx, envReq);
@@ -2867,6 +2920,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     pointer, gaze && gazeAllowed, prefs.vrPointerSleep, inputState);
             headYaw = inputState[IN_HEAD_YAW];
             dispatchInput();
+            handleReclaimedSwapchains();
             updateReport();
             updateCogReadout();
             updateCogMarks();
@@ -2880,7 +2934,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             // Back on, it wants a map of what is showing now, so the frame in
             // hand is captured at once whatever the depth rate says.
             boolean stereoOn = inputState[IN_STEREO] != 0.0f;
-            if (stereoOn && !depthThreadStarted && localMedia
+            if (stereoOn && !depthThreadStarted && hasPalette()
                     && lazyDepthSpec != null && lazyDepthRoute != null && prefsContext != null) {
                 depthThreadStarted = true;
                 if (nativeEnsureDepthModel(nativeCtx)) {
@@ -3048,6 +3102,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (roomUpload.isActive()) {
             pieces += roomUpload.run(budget);
         }
+        int failedRoomCell = pendingRoomFailedCell.getAndSet(-1);
+        if (failedRoomCell >= 0) {
+            String reason = pendingRoomFailedReason;
+            pendingRoomFailedReason = null;
+            handleRoomLoadFailure(failedRoomCell, reason != null ? reason : "asset load failed");
+        }
+        if (sessionRunning && !roomInitFailureHandled && nativeCtx != 0
+                && EnvironmentIds.isRoomCell(environmentChoice)
+                && nativeHasRoomFailed(nativeCtx)) {
+            roomInitFailureHandled = true;
+            handleRoomLoadFailure(environmentChoice, "room pass init failed");
+        }
         return pieces;
     }
 
@@ -3057,6 +3123,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 || pendingHandModelReady
                 || pendingControllerModel.get() != null
                 || pendingRoom.get() != null
+                || pendingRoomFailedCell.get() >= 0
+                || (!roomInitFailureHandled && nativeCtx != 0
+                        && EnvironmentIds.isRoomCell(environmentChoice)
+                        && nativeHasRoomFailed(nativeCtx))
                 || roomUpload.isActive()
                 || panelArtStaging.hasPending()
                 || (environmentLoaderFailed && !environmentFailureTaken);
@@ -3155,6 +3225,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         environmentChoice = cell;
         passthroughOn = cell == ENV_CELL_PASSTHROUGH;
+        pendingRoomFailedCell.set(-1);
+        pendingRoomFailedReason = null;
+        roomInitFailureHandled = false;
         nativeSetEnvironment(nativeCtx, cell);
 
         // Every room's own Room tab values at once, so the picker can move
@@ -3392,11 +3465,113 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /**
      * A room loader around its body. A room is only parked whole, so one that
-     * throws part way has parked nothing, and the cell shows the void, with the
-     * splash lifting at its ceiling, the same as for a room that fails to read.
+     * throws part way has parked nothing and records the failure so the render
+     * thread logs it and falls back cleanly instead of leaving a black void.
      */
     void runRoomLoader(Context artContext, int cell, int ticket) {
-        runLoader(ROOM_LOADER, () -> loadRoomAssets(artContext, cell, ticket), null);
+        runLoader(ROOM_LOADER, () -> loadRoomAssets(artContext, cell, ticket),
+                () -> noteRoomLoadFailure(cell, ticket, "room loader threw"));
+    }
+
+    private void noteRoomLoadFailure(int cell, int ticket, String reason) {
+        if (stopping) {
+            return;
+        }
+        synchronized (roomLock) {
+            if (stopping || ticket != roomTicket) {
+                return;
+            }
+            if (parkedRoomCell == cell) {
+                parkedRoomCell = -1;
+            }
+        }
+        pendingRoomFailedReason = reason;
+        pendingRoomFailedCell.set(cell);
+    }
+
+    /**
+     * Render thread: a baked cinema room failed to load (asset read, atlas upload, or room pass
+     * init). Never leaves a silent black void: logs the failure, keeps any resident room when
+     * switching between rooms, or falls back to the 调暗 (dim passthrough) environment and
+     * notifies the user and palette.
+     *
+     * @return true if a fallback action was applied (false when the failure was stale).
+     */
+    boolean handleRoomLoadFailure(int failedCell, String reason) {
+        if (stopping || failedCell != environmentChoice || !EnvironmentIds.isRoomCell(failedCell)) {
+            return false;
+        }
+        synchronized (roomLock) {
+            if (parkedRoomCell == failedCell) {
+                parkedRoomCell = -1;
+            }
+        }
+        boolean roomPassFailed = nativeCtx != 0 && nativeHasRoomFailed(nativeCtx);
+        int residentCell = (!roomPassFailed && nativeCtx != 0)
+                ? nativeGetResidentRoomCell(nativeCtx) : -1;
+        return applyRoomFailureFallback(failedCell, residentCell, roomPassFailed, reason);
+    }
+
+    /** Package-private for unit tests: applies fallback assuming the room pass is still drawable. */
+    boolean applyRoomFailureFallback(int failedCell, int residentCell, String reason) {
+        return applyRoomFailureFallback(failedCell, residentCell, false, reason);
+    }
+
+    /**
+     * Package-private for unit tests: applies fallback given the currently resident room cell and
+     * whether native {@code roomFailed} is set. When {@code roomPassFailed} is true, {@code renderRoom}
+     * draws nothing even if a room was previously built, so we must skip keeping any resident room
+     * and fall back to the dim environment.
+     */
+    boolean applyRoomFailureFallback(int failedCell, int residentCell, boolean roomPassFailed,
+                                     String reason) {
+        if (failedCell != environmentChoice || !EnvironmentIds.isRoomCell(failedCell)) {
+            return false;
+        }
+        String roomName = environmentName(failedCell);
+        if (!roomPassFailed && residentCell >= 0 && residentCell != failedCell
+                && EnvironmentIds.isRoomCell(residentCell)) {
+            String msg = "depth3d: room " + roomName + " failed (" + reason
+                    + "); keeping resident room " + environmentName(residentCell);
+            LimeLog.warning(msg);
+            FileLog.event(msg);
+            environmentChoice = residentCell;
+            passthroughOn = false;
+            synchronized (roomLock) {
+                parkedRoomCell = residentCell;
+            }
+            if (nativeCtx != 0) {
+                nativeSetEnvironment(nativeCtx, residentCell);
+            }
+            Context ctx = prefsContext;
+            if (ctx != null) {
+                showNotice(ctx.getString(R.string.vr_toast_room_load_failed), null);
+            }
+            SessionListener listener = sessionListener;
+            if (listener != null) {
+                listener.onVrRoomFallbackToResident(residentCell);
+            }
+            return true;
+        }
+        String msg = "depth3d: room " + roomName + " failed (" + reason
+                + "); falling back to dim environment";
+        LimeLog.warning(msg);
+        FileLog.event(msg);
+        environmentChoice = ENV_CELL_PASSTHROUGH;
+        passthroughOn = true;
+        if (nativeCtx != 0) {
+            nativeSetPassthroughDim(nativeCtx, true);
+            nativeSetEnvironment(nativeCtx, ENV_CELL_PASSTHROUGH);
+        }
+        Context ctx = prefsContext;
+        if (ctx != null) {
+            showNotice(ctx.getString(R.string.vr_toast_room_fallback_dim), null);
+        }
+        SessionListener listener = sessionListener;
+        if (listener != null) {
+            listener.onVrRoomFallbackToDim();
+        }
+        return true;
     }
 
     /** Upload sink for streamed startup panel art; overridden in tests to verify full delivery. */
@@ -3676,6 +3851,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         environmentChoice = cell;
         passthroughOn = cell == ENV_CELL_PASSTHROUGH;
+        if (EnvironmentIds.isRoomCell(cell)) {
+            roomInitFailureHandled = false;
+        }
 
         requestRoom(cell);
         nativeSetEnvironment(nativeCtx, cell);
@@ -3757,7 +3935,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         long started = System.nanoTime();
         ByteBuffer mesh = readAsset(artContext, ROOM_DIR + "/" + meshFile);
-        if (mesh == null || stopping) {
+        if (stopping) {
+            return;
+        }
+        if (mesh == null) {
+            noteRoomLoadFailure(cell, ticket, "missing mesh " + meshFile);
             return;
         }
 
@@ -3767,7 +3949,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 return;
             }
             atlases[slot] = readAsset(artContext, ROOM_DIR + "/" + atlasFiles[slot]);
-            if (atlases[slot] == null || stopping) {
+            if (stopping) {
+                return;
+            }
+            if (atlases[slot] == null) {
+                noteRoomLoadFailure(cell, ticket, "missing atlas " + atlasFiles[slot]);
                 return;
             }
         }
@@ -3964,11 +4150,6 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         inputListener.onVrContentDepthPhi(contentPhi);
                     }
                 }
-                int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
-                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0
-                        || ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession)) {
-                    markDepthModelUnavailable();
-                }
                 if (localMedia) {
                     if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
                             && danmakuUnavailableNotified.compareAndSet(false, true)) {
@@ -4049,6 +4230,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     }
                 }
             }
+        }
+
+        // Handle latched 2D swapchain fallback and depth-model unavailability in ALL
+        // session kinds (Moonlight, local playback, Dreama Host) so depth work stops
+        // immediately whenever stereo swapchain upgrade fails.
+        int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
+        if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0) {
+            markStereoFallbackTo2D();
+        } else if ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession) {
+            markDepthModelUnavailable();
         }
 
         // The report sheet's fields take the keys while it is up, and nothing
@@ -4559,6 +4750,31 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         click.release();
     }
 
+    // Render thread: clears Java-side "last uploaded" caches for any lazy swapchains
+    // reclaimed during a stereo video swapchain retry so they re-upload on next show.
+    private void handleReclaimedSwapchains() {
+        if (nativeCtx == 0) {
+            return;
+        }
+        int reclaimed = nativeTakeReclaimedSwapchains(nativeCtx);
+        if (reclaimed == 0) {
+            return;
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_STICK_BADGE) != 0 && stickBadgeRenderer != null) {
+            stickBadgeRenderer.resetCache();
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_SUBTITLE) != 0) {
+            InputListener listener = inputListener;
+            if (listener != null) {
+                listener.onVrSubtitleSwapchainReclaimed();
+            }
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_OVERLAY) != 0
+                && prefConfig != null && prefConfig.enablePerfOverlay) {
+            republishOverlayForShow();
+        }
+    }
+
     // G1: Draws & uploads the 256x256 controller stick badge in palette sessions
     // and only when quantized stick deflection or limit mask changes (zero render-thread allocs).
     private void updateStickBadge() {
@@ -4714,6 +4930,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             case TOAST_EXIT_AGAIN:
                 text = prefsContext.getString(R.string.vr_toast_exit_again);
                 break;
+            case TOAST_STEREO_FALLBACK_2D:
+                text = prefsContext.getString(R.string.vr_toast_stereo_fallback_2d);
+                break;
             case TOAST_TEXT: {
                 NoticeWords words = arg >= 0 && arg < TOAST_TEXT_SLOTS ? noticeTexts[arg] : null;
                 if (words == null) {
@@ -4771,13 +4990,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             boolean on = value != 0;
             // The decoder reads this off the same configuration object every
             // time it is about to report, so stats stop or resume at the next
-            // one second window with nothing to restart
+            // one second window with nothing to restart. Push the current text
+            // immediately so the lazy overlay swapchain draws on this frame.
             if (prefConfig != null) {
                 prefConfig.enablePerfOverlay = on;
             }
             PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
                     .putBoolean(PreferenceConfiguration.ENABLE_PERF_OVERLAY_STRING, on)
                     .apply();
+            if (on) {
+                republishOverlayForShow();
+            }
         }
         else if (setting == SETTING_AMBILIGHT) {
             boolean on = value != 0;
@@ -5266,12 +5489,29 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (stopping || nativeCtx == 0) {
             return;
         }
+        lastOverlayText = text;
         // The previous one has not been picked up yet, so skip this update
         // rather than write a buffer the frame loop may be reading
         if (pendingOverlay.get() != null) {
             return;
         }
+        renderOverlayText(text);
+    }
 
+    /**
+     * Pushes the current stats overlay text immediately when the overlay is enabled
+     * after lazy swapchain creation (or after swapchain reclaim), so Moonlight's
+     * stats layer draws on the very first enabled frame.
+     */
+    private void republishOverlayForShow() {
+        if (stopping || nativeCtx == 0 || pendingOverlay.get() != null) {
+            return;
+        }
+        String text = lastOverlayText;
+        renderOverlayText(text != null ? text : "");
+    }
+
+    private void renderOverlayText(String text) {
         synchronized (overlayLock) {
             if (stopping || overlayReleased || nativeCtx == 0) {
                 return;
@@ -5468,6 +5708,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         pendingKbSheet.set(null);
         pendingReport.set(null);
         pendingRoom.set(null);
+        pendingRoomFailedCell.set(-1);
+        pendingRoomFailedReason = null;
         pendingControllerModel.set(null);
         pendingHandModel.set(null);
         pendingHandModelReady = false;

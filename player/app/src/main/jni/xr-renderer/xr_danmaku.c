@@ -450,6 +450,53 @@ void danmakuDestroy(XrCtx* ctx) {
     }
 }
 
+// Frees idle danmaku swapchains when reclaiming slots for a stereo video
+// swapchain upgrade. Any freed swapchain is recreated lazily if needed again.
+int danmakuReclaimIdleSwapchains(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    DanmakuState* dm = &ctx->danmaku;
+    int enabled = dm->pipe.enabled;
+    int before = ctx->swapchainsAlive;
+    if ((!enabled || !dm->drawnShadow) && dm->shadowSwapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &dm->shadowSwapchain, &dm->shadowImages);
+        dm->shadowImageCount = 0;
+        dm->drawnShadow = 0;
+        dm->shadowCacheValid = 0;
+    }
+    if (!enabled || !dm->drawnSurroundProj) {
+        for (int eye = 0; eye < 2; eye++) {
+            if (dm->surroundProjSwapchain[eye] != XR_NULL_HANDLE) {
+                destroyArtSwapchain(ctx, &dm->surroundProjSwapchain[eye],
+                                    &dm->surroundProjImages[eye]);
+                dm->surroundProjImageCount[eye] = 0;
+                dm->surroundProjDrawW[eye] = 0;
+                dm->surroundProjDrawH[eye] = 0;
+            }
+        }
+        dm->surroundProjAllocW = 0;
+        dm->surroundProjAllocH = 0;
+        dm->surroundProjReady = 0;
+        dm->drawnSurroundProj = 0;
+        dm->projSwapCacheValid = 0;
+        overlayDanmakuProjPoolInit(&dm->projPool);
+    }
+    if (!enabled && dm->glReady) {
+        for (int eye = 0; eye < 2; eye++) {
+            if (dm->eyeSwapchain[eye] != XR_NULL_HANDLE) {
+                destroyArtSwapchain(ctx, &dm->eyeSwapchain[eye], &dm->eyeImages[eye]);
+                dm->eyeImageCount[eye] = 0;
+            }
+        }
+        dm->glReady = 0;
+        dm->glInitStage = 2;
+        dm->drawnEyes = 0;
+        dm->directCacheValid = 0;
+    }
+    return before - ctx->swapchainsAlive;
+}
+
 static int drainAtlasUploads(XrCtx* ctx, DanmakuState* dm, DanmakuUploadSlotEvent* events, int maxEvents) {
     if (!dm->glReady || dm->uploadScratch == NULL) {
         return 0;

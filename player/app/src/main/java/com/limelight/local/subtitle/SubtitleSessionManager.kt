@@ -263,6 +263,14 @@ class SubtitleSessionManager @JvmOverloads constructor(
         setActiveProbeJob(job, probeRootToken)
     }
 
+    /** Forces the current visible subtitle cue (if any) to re-rasterize and upload (e.g. after swapchain reclaim). */
+    fun forceReuploadCurrentCue() {
+        post {
+            if (closed.get() || glUnavailable.get()) return@post
+            evaluateAndPushOnWorker(forceUpload = true)
+        }
+    }
+
     /** Activates OFF, an embedded ExoPlayer track, an unsupported track, or an external track. */
     fun selectTrack(trackId: String?, isExternal: Boolean, isUnsupported: Boolean) {
         // S5: immediately disconnect any in-flight external fetch for the previous track

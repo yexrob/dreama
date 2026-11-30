@@ -299,11 +299,78 @@ static void testShipped(void) {
     }
 }
 
+static void testUploadFallbackAndRetryPolicy(void) {
+    unsigned char* data = NULL;
+    AtlasInfo info;
+
+    // Mode names match the diagnostic log contract ("room atlas uploaded via ...").
+    CHECK(strcmp(atlasUploadModeName(ATLAS_UPLOAD_BANDED), "banded") == 0);
+    CHECK(strcmp(atlasUploadModeName(ATLAS_UPLOAD_WHOLE_LEVEL), "whole-level") == 0);
+    CHECK(strcmp(atlasUploadModeName(ATLAS_UPLOAD_HALF_RES), "half-res") == 0);
+
+    size_t size = makeAtlas(2048, 2048, 6, 6, 12, &data);
+    CHECK(atlasParse(data, size, &info) == 12);
+    CHECK(atlasFirstFittingLevel(&info, 16384) == 0);
+    CHECK(atlasFirstFittingLevel(&info, 2048) == 0);
+    CHECK(atlasFirstFittingLevel(&info, 1024) == 1);
+    CHECK(atlasFirstFittingLevel(&info, 512) == 2);
+    CHECK(atlasFirstFittingLevel(&info, 0) == -1);
+    CHECK(atlasFirstFittingLevel(NULL, 4096) == -1);
+
+    // Whole-level batching (fallback path) at 1 MiB cap: level 0 (~1.87 MiB) goes whole
+    // in part 1, levels 1..11 pack cleanly into part 2 -> 2 parts, all 12 levels covered.
+    int end = 0;
+    int batch1 = atlasNextLevelBatch(&info, 0, (size_t)1 << 20, &end);
+    CHECK(batch1 == 1 && end == 1);
+    int batch2 = atlasNextLevelBatch(&info, end, (size_t)1 << 20, &end);
+    CHECK(batch2 == 11 && end == 12);
+    CHECK(atlasNextLevelBatch(&info, end, (size_t)1 << 20, &end) == 0);
+
+    // Retry ladder: banded -> fresh texture whole-level -> half-res (level 1) -> none.
+    AtlasUploadMode nextMode = ATLAS_UPLOAD_BANDED;
+    int nextBase = -1;
+    CHECK(atlasPlanRetry(&info, 0, ATLAS_UPLOAD_BANDED, &nextMode, &nextBase)
+          == ATLAS_RETRY_WHOLE_LEVEL);
+    CHECK(nextMode == ATLAS_UPLOAD_WHOLE_LEVEL && nextBase == 0);
+
+    CHECK(atlasPlanRetry(&info, 0, ATLAS_UPLOAD_WHOLE_LEVEL, &nextMode, &nextBase)
+          == ATLAS_RETRY_HALF_RES);
+    CHECK(nextMode == ATLAS_UPLOAD_HALF_RES && nextBase == 1);
+
+    CHECK(atlasPlanRetry(&info, 0, ATLAS_UPLOAD_HALF_RES, &nextMode, &nextBase)
+          == ATLAS_RETRY_NONE);
+    free(data);
+
+    // 4096x4096 ASTC 6x6 (full-res atlas): level 0 in part 1, level 1 in part 2, levels 2..12 in part 3.
+    size = makeAtlas(4096, 4096, 6, 6, 13, &data);
+    CHECK(atlasParse(data, size, &info) == 13);
+    int pos = 0;
+    int parts = 0;
+    while (atlasNextLevelBatch(&info, pos, (size_t)1 << 20, &end) > 0) {
+        CHECK(end > pos);
+        pos = end;
+        parts++;
+    }
+    CHECK(pos == 13 && parts == 3);
+    free(data);
+
+    // Single-level atlas: banded -> whole-level -> none (cannot step to half-res).
+    size = makeAtlas(64, 64, 6, 6, 1, &data);
+    CHECK(atlasParse(data, size, &info) == 1);
+    CHECK(atlasPlanRetry(&info, 0, ATLAS_UPLOAD_BANDED, &nextMode, &nextBase)
+          == ATLAS_RETRY_WHOLE_LEVEL);
+    CHECK(nextMode == ATLAS_UPLOAD_WHOLE_LEVEL && nextBase == 0);
+    CHECK(atlasPlanRetry(&info, 0, ATLAS_UPLOAD_WHOLE_LEVEL, &nextMode, &nextBase)
+          == ATLAS_RETRY_NONE);
+    free(data);
+}
+
 int main(void) {
     testLevelMaths();
     testWellFormed();
     testRefused();
     testBands();
     testShipped();
+    testUploadFallbackAndRetryPolicy();
     return checksDone("xr_atlas");
 }

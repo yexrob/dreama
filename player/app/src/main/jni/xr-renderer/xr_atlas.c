@@ -101,3 +101,88 @@ int atlasBand(const AtlasInfo* info, int level, uint32_t firstRow, size_t maxByt
     out->nextRow = firstRow + take;
     return 1;
 }
+
+int atlasFirstFittingLevel(const AtlasInfo* info, int maxTexSize) {
+    if (info == NULL || info->levels <= 0 || maxTexSize <= 0) {
+        return -1;
+    }
+    for (int level = 0; level < info->levels; level++) {
+        uint32_t w = atlasLevelSize(info->width, level);
+        uint32_t h = atlasLevelSize(info->height, level);
+        if (w <= (uint32_t)maxTexSize && h <= (uint32_t)maxTexSize) {
+            return level;
+        }
+    }
+    return -1;
+}
+
+int atlasNextLevelBatch(const AtlasInfo* info, int startLevel, size_t maxBytes,
+                        int* outEndLevel) {
+    if (outEndLevel != NULL) {
+        *outEndLevel = startLevel;
+    }
+    if (info == NULL || startLevel < 0 || startLevel >= info->levels) {
+        return 0;
+    }
+    int end = startLevel;
+    size_t sent = 0;
+    while (end < info->levels) {
+        size_t len = info->lengths[end];
+        if (end > startLevel && sent + len > maxBytes) {
+            break;
+        }
+        sent += len;
+        end++;
+        if (sent >= maxBytes) {
+            break;
+        }
+    }
+    if (outEndLevel != NULL) {
+        *outEndLevel = end;
+    }
+    return end - startLevel;
+}
+
+const char* atlasUploadModeName(AtlasUploadMode mode) {
+    switch (mode) {
+        case ATLAS_UPLOAD_BANDED: return "banded";
+        case ATLAS_UPLOAD_WHOLE_LEVEL: return "whole-level";
+        case ATLAS_UPLOAD_HALF_RES: return "half-res";
+    }
+    return "unknown";
+}
+
+AtlasRetryAction atlasPlanRetry(const AtlasInfo* info, int initialBaseLevel,
+                                AtlasUploadMode curMode,
+                                AtlasUploadMode* outNextMode,
+                                int* outNextBaseLevel) {
+    if (outNextMode != NULL) {
+        *outNextMode = curMode;
+    }
+    if (outNextBaseLevel != NULL) {
+        *outNextBaseLevel = initialBaseLevel;
+    }
+    if (info == NULL || info->levels <= 0
+            || initialBaseLevel < 0 || initialBaseLevel >= info->levels) {
+        return ATLAS_RETRY_NONE;
+    }
+    if (curMode == ATLAS_UPLOAD_BANDED) {
+        if (outNextMode != NULL) {
+            *outNextMode = ATLAS_UPLOAD_WHOLE_LEVEL;
+        }
+        if (outNextBaseLevel != NULL) {
+            *outNextBaseLevel = initialBaseLevel;
+        }
+        return ATLAS_RETRY_WHOLE_LEVEL;
+    }
+    if (curMode == ATLAS_UPLOAD_WHOLE_LEVEL && initialBaseLevel + 1 < info->levels) {
+        if (outNextMode != NULL) {
+            *outNextMode = ATLAS_UPLOAD_HALF_RES;
+        }
+        if (outNextBaseLevel != NULL) {
+            *outNextBaseLevel = initialBaseLevel + 1;
+        }
+        return ATLAS_RETRY_HALF_RES;
+    }
+    return ATLAS_RETRY_NONE;
+}

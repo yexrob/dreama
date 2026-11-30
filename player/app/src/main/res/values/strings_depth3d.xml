@@ -1502,11 +1502,15 @@
     <string name="vr_palette_action_disconnect">断开连接</string>
     <string name="vr_palette_action_disconnect_sub">返回投屏页</string>
     <string name="vr_palette_depth_src_mac">Mac 深度</string>
+    <string name="vr_palette_depth_src_waiting_mac">等待 Mac 深度…</string>
     <string name="vr_palette_depth_src_crossfade">Mac 深度 · 切换中</string>
     <string name="vr_palette_depth_src_device">本机模型</string>
     <string name="vr_palette_depth_src_loading">本机模型加载中…</string>
     <string name="vr_palette_depth_src_off">已关闭</string>
     <string name="vr_palette_depth_align_mac_only_toast">深度对齐已保存，使用 Mac 深度时生效</string>
+    <string name="vr_toast_room_fallback_dim">影院场景加载失败，已切换至调暗环境</string>
+    <string name="vr_toast_room_load_failed">未能切换影院场景，保持当前房间</string>
+    <string name="vr_toast_stereo_fallback_2d">3D 画面初始化失败，已切换为 2D 显示</string>
     <string name="vr_host_strip_disconnect">断开</string>
     <string name="vr_host_strip_reconnecting">正在重连…</string>
     <string name="vr_host_strip_connecting">正在连接…</string>

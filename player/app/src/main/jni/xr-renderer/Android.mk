@@ -25,6 +25,7 @@ LOCAL_SRC_FILES := xr_log.c \
                    xr_screen_ctrl.c \
                    xr_palette.c \
                    xr_overlay.c \
+                   xr_swapchain_budget.c \
                    xr_danmaku.c \
                    xr_immersive_math.c \
                    xr_immersive.c \

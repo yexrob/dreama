@@ -53,6 +53,7 @@
 #include "xr_controller.h"
 #include "xr_headaim.h"
 #include "xr_gamepad.h"
+#include "xr_swapchain_budget.h"
 #include "xr_screen_ctrl.h"
 #include "xr_palette.h"
 #include "xr_overlay.h"
@@ -649,6 +650,9 @@ typedef struct XrCtx {
     // How many swapchains the session holds, which a runtime may cap: the
     // Pico 4 Ultra refused every one past 32 with a runtime failure
     int swapchainsAlive;
+    // RECLAIM_SWAPCHAIN_* bits set when idle swapchains are reclaimed so Java
+    // resets its "last uploaded" caches before they are next shown.
+    uint32_t reclaimedSwapchainMask;
 
     // Stats overlay. The activity window is not on screen in an immersive
     // session, so the 2d TextView upstream uses is invisible here and the
@@ -1267,6 +1271,10 @@ typedef struct XrCtx {
     int roomPendingActive;
     int roomPendingSlot;
     int roomPendingCursorStyle;
+    int roomPendingInitialBaseLevel;
+    int roomPendingBaseLevel;
+    AtlasUploadMode roomPendingMode;
+    int roomPendingRetries;
     int roomPendingLevel;
     uint32_t roomPendingRow;
     int roomPendingParts;
@@ -2696,11 +2704,17 @@ int roomGlowOn(XrCtx* ctx, int style);
 void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded);
 void prepareRoom(XrCtx* ctx);
 void renderRoom(XrCtx* ctx);
+void releaseRoomSwapchain(XrCtx* ctx);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 
 // xr_model.c: the bundled controller model
 void updateControllerModels(XrCtx* ctx);
 void renderControllerModels(XrCtx* ctx);
+void releaseModelSwapchain(XrCtx* ctx);
+
+// xr_danmaku.c / xr_session.c: swapchain reclaim for stereo upgrade retry
+int danmakuReclaimIdleSwapchains(XrCtx* ctx);
+int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx);
 
 // xr_input.c: actions, hands, the ray and the per frame input pass
 int initXrInput(XrCtx* ctx);

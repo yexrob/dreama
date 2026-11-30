@@ -240,6 +240,7 @@ class PaletteRenderer {
         val dotColor = when {
             c.effectiveStrength == DepthStrength.OFF -> COLOR_TEXT3
             c.hostDepthSourceStatus == HostDepthSourceStatus.MAC -> HostSessionStrip.COLOR_QUALITY_GOOD
+            c.hostDepthSourceStatus == HostDepthSourceStatus.WAITING_MAC -> COLOR_AMBER
             c.hostDepthSourceStatus == HostDepthSourceStatus.CROSSFADE -> COLOR_AMBER
             c.hostDepthSourceStatus == HostDepthSourceStatus.DEVICE -> COLOR_AMBER
             c.hostDepthSourceStatus == HostDepthSourceStatus.DEVICE_LOADING -> COLOR_AMBER

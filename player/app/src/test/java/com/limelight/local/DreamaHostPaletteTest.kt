@@ -1,8 +1,13 @@
 package com.limelight.local
 
 import com.limelight.binding.video.XrShared
+import com.limelight.local.dreamahost.DepthShown
 import com.limelight.local.dreamahost.DreamaDepthAlign
+import com.limelight.local.dreamahost.HostDepthHealth
+import com.limelight.local.dreamahost.resolveHostDepthGating
+import com.limelight.local.dreamahost.resolveHostDepthSourceStatus
 import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.MapPrefsStore
 import com.limelight.preferences.PreferenceConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -390,5 +395,333 @@ class DreamaHostPaletteTest {
         assertTrue(res.danmakuChanged)
         assertFalse(res.pictureChanged)
         assertFalse(local.global.danmakuOn)
+    }
+
+    @Test
+    fun hostDepthSourceStatus_nullOrNoneShowsWaitingMacNeverStuckDeviceLoading() {
+        // 3D off or unavailable -> OFF
+        assertEquals(
+            HostDepthSourceStatus.OFF,
+            resolveHostDepthSourceStatus(
+                stereoLive = false,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.OFF,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = true,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+
+        // Mac depth configured, core not yet created (null) or DepthShown.NONE while targeting HOST
+        // -> WAITING_MAC ("等待 Mac 深度…"), never stuck "本机模型加载中…"
+        assertEquals(
+            HostDepthSourceStatus.WAITING_MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.WAITING_MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.NONE,
+            ),
+        )
+
+        // Once health falls back to LOCAL or reports DEVICE_LOADING -> DEVICE_LOADING
+        assertEquals(
+            HostDepthSourceStatus.DEVICE_LOADING,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.NONE,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.DEVICE_LOADING,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.DEVICE_LOADING,
+            ),
+        )
+
+        // Active Mac / Crossfade / Device states map cleanly
+        assertEquals(
+            HostDepthSourceStatus.MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.CROSSFADE,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.CROSSFADE,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.DEVICE,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+
+        // Palette label renders "等待 Mac 深度…" when WAITING_MAC and 3D is on
+        val c = newHostController(
+            ui = DreamaHostUiState(depthStrength = DepthStrength.STANDARD),
+        )
+        c.updateHostTelemetry(
+            HostDepthSourceStatus.WAITING_MAC,
+            "",
+            "1080p · 60 fps · 14 ms",
+            HostConnectionQuality.GOOD,
+        )
+        assertEquals("等待 Mac 深度…", c.formatHostDepthSourceLabel())
+    }
+
+    @Test
+    fun hostDepthGating_staysOffWhen3dOffOrUnavailable() {
+        // 3D off -> never gate even when align is EXACT and core is null
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = false,
+                depthModelUnavailable = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        // Depth unavailable -> never gate
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        // 3D on + EXACT + Mac depth + waiting for core -> gate on
+        assertTrue(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        // 3D on + EXACT + HOST/MAC -> gate on; CROSSFADE / LOCAL / LOW_LATENCY -> gate off
+        assertTrue(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.CROSSFADE,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.DEVICE,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.LOW_LATENCY,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+    }
+
+    @Test
+    fun hostRoomFallbackToDim_neverPersistsDimAfterUnrelatedSettingChange() {
+        val store = MapPrefsStore()
+        // Seed cinema room preference (Dreama Host default)
+        val initial = DreamaHostUiState(
+            environment = PaletteEnvironment.THEATER,
+            roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+        )
+        DreamaHostPaletteStore.save(store, initial)
+
+        val c = newHostController(ui = DreamaHostPaletteStore.read(store))
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        // Runtime fallback changes only what is shown, never persistedEnvironment
+        c.applyFallbackEnvironment(PaletteEnvironment.DIM)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+        assertTrue("Screen controls unlock after falling back to 调暗", c.screenSizeDisabledMessage == null)
+
+        // Change an unrelated setting (Tab 2 = Picture brightness +2 steps -> +10) and save
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.pictureChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertEquals(10, c.hostPictureBrightness)
+
+        DreamaHostPaletteStore.save(store, c.snapshotDreamaHostUiState())
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(
+            "Saved Dreama Host environment must stay THEATER after dim fallback + unrelated save",
+            PaletteEnvironment.THEATER,
+            reloaded.environment,
+        )
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, reloaded.roomEnvId)
+        assertEquals(10, reloaded.pictureBrightness)
+    }
+
+    @Test
+    fun localRoomFallbackToDim_neverPersistsDimThroughPaletteStoreSaveGlobal() {
+        val store = MapPrefsStore()
+        val initial = GlobalPaletteSettings(
+            environment = PaletteEnvironment.THEATER,
+            danmakuOn = true,
+        )
+        PaletteStore.saveGlobal(store, initial)
+
+        val c = PaletteController(initialGlobal = initial, danmakuSupported = true)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        // Apply dim fallback, then change an unrelated setting (toggle danmaku OFF) and save
+        c.applyFallbackEnvironment(PaletteEnvironment.DIM)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.danmakuChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertFalse(c.global.danmakuOn)
+
+        PaletteStore.saveGlobal(store, c)
+        val reloaded = PaletteStore.readGlobal(store)
+        assertEquals(
+            "Saved local environment must stay THEATER after dim fallback + unrelated save",
+            PaletteEnvironment.THEATER,
+            reloaded.environment,
+        )
+        assertFalse(reloaded.danmakuOn)
+    }
+
+    @Test
+    fun hostRoomFallbackToResident_syncsShownRoomToActualResidentRoom() {
+        val c = newHostController(
+            ui = DreamaHostUiState(
+                environment = PaletteEnvironment.THEATER,
+                roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            ),
+        )
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
+
+        c.applyFallbackRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
+    }
+
+    @Test
+    fun hostRoomFallbackToResident_neverOverwritesPersistedRoomAfterUnrelatedSave() {
+        val store = MapPrefsStore()
+        val initialUi = DreamaHostUiState(
+            environment = PaletteEnvironment.THEATER,
+            roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            pictureBrightness = 0,
+        )
+        DreamaHostPaletteStore.save(store, initialUi)
+        val c = newHostController(ui = initialUi)
+
+        // Switching to grand cinema failed and kept home theater resident: shown changes, persisted stays grand cinema
+        c.applyFallbackRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
+
+        // Unrelated setting edit (Tab 2 picture brightness +2 steps -> +10) and save
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.pictureChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertEquals(10, c.hostPictureBrightness)
+
+        DreamaHostPaletteStore.save(store, c.snapshotDreamaHostUiState())
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(PaletteEnvironment.THEATER, reloaded.environment)
+        assertEquals(
+            "Saved Dreama Host room must stay GRAND_CINEMA after resident fallback + unrelated save",
+            PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            reloaded.roomEnvId,
+        )
+        assertEquals(10, reloaded.pictureBrightness)
     }
 }
