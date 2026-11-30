@@ -532,6 +532,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrStereoFallbackTo2D() { onVrDepthModelUnavailable(); }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
+        default void onVrSubtitleSwapchainReclaimed() { }
         default void onVrContentDepthPhi(float phiDeg) { }
         default void onVrTransportYieldChanged(float yieldVFrac) { }
         default void onVrDanmakuZoneDrag(boolean active, int axis, float overhangDeg, float gapDeg,
@@ -664,6 +665,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
          * rather than leaving a silent black void. Render thread.
          */
         default void onVrRoomFallbackToDim() {
+        }
+
+        /**
+         * Switching to a new baked cinema room failed while another room was already resident, so
+         * the renderer kept {@code residentCell} drawn. Render thread.
+         */
+        default void onVrRoomFallbackToResident(int residentCell) {
         }
     }
 
@@ -830,6 +838,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The depth model will make no map this session, so the splash stops
     // waiting for one. Any thread.
     private native void nativeDepthGaveUp(long ctx);
+    private native int nativeTakeReclaimedSwapchains(long ctx);
     private native void nativePanelArtGaveUp(long ctx);
     private native void nativeSetEnvironment(long ctx, int choice);
     private native void nativeUploadOverlay(long ctx, ByteBuffer pixels, int width, int height);
@@ -962,11 +971,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private int comfortDimPct = -1;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean stereoFallbackNotified =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean subtitleUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile boolean stereoRequestedThisSession;
+    private volatile String lastOverlayText;
 
     /**
      * Builds the depth source for a session, on the depth thread, for maps of
@@ -1212,6 +1224,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (p != null) {
             p.enablePerfOverlay = on;
         }
+        if (on) {
+            republishOverlayForShow();
+        }
     }
 
     /**
@@ -1352,7 +1367,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     private void markStereoFallbackTo2D() {
-        if (depthUnavailableNotified.compareAndSet(false, true)) {
+        long ctx = nativeCtx;
+        if (ctx != 0) {
+            nativeDepthGaveUp(ctx);
+        }
+        if (stereoFallbackNotified.compareAndSet(false, true)) {
             InputListener listener = inputListener;
             if (listener != null) {
                 listener.onVrStereoFallbackTo2D();
@@ -1985,6 +2004,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 depthThreadStarted = false;
                 firstDepthCapturePending = false;
                 depthUnavailableNotified.set(false);
+                stereoFallbackNotified.set(false);
+                lastOverlayText = null;
                 stereoRequestedThisSession = initialStereoLive;
                 Activity initActivity = activityHolder[0];
                 activityHolder[0] = null;
@@ -2885,6 +2906,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (envReq >= 0 && hasPalette()) {
                 environmentChoice = envReq;
                 passthroughOn = envReq == ENV_CELL_PASSTHROUGH;
+                if (EnvironmentIds.isRoomCell(envReq)) {
+                    roomInitFailureHandled = false;
+                }
                 nativeSetPassthroughDim(nativeCtx, envDimReq && passthroughOn);
                 requestRoom(envReq);
                 nativeSetEnvironment(nativeCtx, envReq);
@@ -2896,6 +2920,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     pointer, gaze && gazeAllowed, prefs.vrPointerSleep, inputState);
             headYaw = inputState[IN_HEAD_YAW];
             dispatchInput();
+            handleReclaimedSwapchains();
             updateReport();
             updateCogReadout();
             updateCogMarks();
@@ -3099,6 +3124,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 || pendingControllerModel.get() != null
                 || pendingRoom.get() != null
                 || pendingRoomFailedCell.get() >= 0
+                || (!roomInitFailureHandled && nativeCtx != 0
+                        && EnvironmentIds.isRoomCell(environmentChoice)
+                        && nativeHasRoomFailed(nativeCtx))
                 || roomUpload.isActive()
                 || panelArtStaging.hasPending()
                 || (environmentLoaderFailed && !environmentFailureTaken);
@@ -3506,6 +3534,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (ctx != null) {
                 showNotice(ctx.getString(R.string.vr_toast_room_load_failed), null);
             }
+            SessionListener listener = sessionListener;
+            if (listener != null) {
+                listener.onVrRoomFallbackToResident(residentCell);
+            }
             return true;
         }
         String msg = "depth3d: room " + roomName + " failed (" + reason
@@ -3806,6 +3838,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         environmentChoice = cell;
         passthroughOn = cell == ENV_CELL_PASSTHROUGH;
+        if (EnvironmentIds.isRoomCell(cell)) {
+            roomInitFailureHandled = false;
+        }
 
         requestRoom(cell);
         nativeSetEnvironment(nativeCtx, cell);
@@ -4102,12 +4137,6 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         inputListener.onVrContentDepthPhi(contentPhi);
                     }
                 }
-                int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
-                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0) {
-                    markStereoFallbackTo2D();
-                } else if ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession) {
-                    markDepthModelUnavailable();
-                }
                 if (localMedia) {
                     if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
                             && danmakuUnavailableNotified.compareAndSet(false, true)) {
@@ -4188,6 +4217,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     }
                 }
             }
+        }
+
+        // Handle latched 2D swapchain fallback and depth-model unavailability in ALL
+        // session kinds (Moonlight, local playback, Dreama Host) so depth work stops
+        // immediately whenever stereo swapchain upgrade fails.
+        int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
+        if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0) {
+            markStereoFallbackTo2D();
+        } else if ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession) {
+            markDepthModelUnavailable();
         }
 
         // The report sheet's fields take the keys while it is up, and nothing
@@ -4698,6 +4737,31 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         click.release();
     }
 
+    // Render thread: clears Java-side "last uploaded" caches for any lazy swapchains
+    // reclaimed during a stereo video swapchain retry so they re-upload on next show.
+    private void handleReclaimedSwapchains() {
+        if (nativeCtx == 0) {
+            return;
+        }
+        int reclaimed = nativeTakeReclaimedSwapchains(nativeCtx);
+        if (reclaimed == 0) {
+            return;
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_STICK_BADGE) != 0 && stickBadgeRenderer != null) {
+            stickBadgeRenderer.resetCache();
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_SUBTITLE) != 0) {
+            InputListener listener = inputListener;
+            if (listener != null) {
+                listener.onVrSubtitleSwapchainReclaimed();
+            }
+        }
+        if ((reclaimed & RECLAIM_SWAPCHAIN_OVERLAY) != 0
+                && prefConfig != null && prefConfig.enablePerfOverlay) {
+            republishOverlayForShow();
+        }
+    }
+
     // G1: Draws & uploads the 256x256 controller stick badge in palette sessions
     // and only when quantized stick deflection or limit mask changes (zero render-thread allocs).
     private void updateStickBadge() {
@@ -4913,13 +4977,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             boolean on = value != 0;
             // The decoder reads this off the same configuration object every
             // time it is about to report, so stats stop or resume at the next
-            // one second window with nothing to restart
+            // one second window with nothing to restart. Push the current text
+            // immediately so the lazy overlay swapchain draws on this frame.
             if (prefConfig != null) {
                 prefConfig.enablePerfOverlay = on;
             }
             PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
                     .putBoolean(PreferenceConfiguration.ENABLE_PERF_OVERLAY_STRING, on)
                     .apply();
+            if (on) {
+                republishOverlayForShow();
+            }
         }
         else if (setting == SETTING_AMBILIGHT) {
             boolean on = value != 0;
@@ -5408,12 +5476,29 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (stopping || nativeCtx == 0) {
             return;
         }
+        lastOverlayText = text;
         // The previous one has not been picked up yet, so skip this update
         // rather than write a buffer the frame loop may be reading
         if (pendingOverlay.get() != null) {
             return;
         }
+        renderOverlayText(text);
+    }
 
+    /**
+     * Pushes the current stats overlay text immediately when the overlay is enabled
+     * after lazy swapchain creation (or after swapchain reclaim), so Moonlight's
+     * stats layer draws on the very first enabled frame.
+     */
+    private void republishOverlayForShow() {
+        if (stopping || nativeCtx == 0 || pendingOverlay.get() != null) {
+            return;
+        }
+        String text = lastOverlayText;
+        renderOverlayText(text != null ? text : "");
+    }
+
+    private void renderOverlayText(String text) {
         synchronized (overlayLock) {
             if (stopping || overlayReleased || nativeCtx == 0) {
                 return;

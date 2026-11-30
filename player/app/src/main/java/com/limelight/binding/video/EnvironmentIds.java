@@ -45,7 +45,7 @@ public final class EnvironmentIds {
                 || cell == ENV_CELL_SYNTHWAVE;
     }
 
-    static int idForCell(int cell) {
+    public static int idForCell(int cell) {
         switch (cell) {
             case ENV_CELL_PASSTHROUGH: return PreferenceConfiguration.VR_ENV_PASSTHROUGH;
             case ENV_CELL_VOID: return PreferenceConfiguration.VR_ENV_VOID;

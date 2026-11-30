@@ -272,6 +272,7 @@ public class XrLoaderFailureTest {
         setField(renderer, "environmentChoice", ENV_CELL_GRAND_CINEMA);
         setField(renderer, "passthroughOn", false);
         AtomicInteger dimFallbacks = new AtomicInteger();
+        AtomicInteger residentCellNotified = new AtomicInteger(-1);
         renderer.setSessionListener(new XrRenderer.SessionListener() {
             @Override
             public void onVrUnavailable(XrStartFailure failure) {}
@@ -283,6 +284,11 @@ public class XrLoaderFailureTest {
             public void onVrRoomFallbackToDim() {
                 dimFallbacks.incrementAndGet();
             }
+
+            @Override
+            public void onVrRoomFallbackToResident(int residentCell) {
+                residentCellNotified.set(residentCell);
+            }
         });
 
         assertTrue(renderer.applyRoomFailureFallback(
@@ -290,6 +296,52 @@ public class XrLoaderFailureTest {
         assertEquals(ENV_CELL_HOME_THEATER, field(renderer, "environmentChoice"));
         assertEquals(Boolean.FALSE, field(renderer, "passthroughOn"));
         assertEquals(0, dimFallbacks.get());
+        assertEquals(ENV_CELL_HOME_THEATER, residentCellNotified.get());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void stereoFallbackUsesOwnNotifiedFlagIndependentOfDepthUnavailable() throws Exception {
+        XrRenderer renderer = new XrRenderer();
+        AtomicInteger depthUnavailCalls = new AtomicInteger();
+        AtomicInteger stereoFallbackCalls = new AtomicInteger();
+        renderer.setInputListener(new XrRenderer.InputListener() {
+            @Override public void onVrPointerMove(float u, float v) {}
+            @Override public void onVrMouseMove(int dx, int dy) {}
+            @Override public void onVrButton(int button, boolean down) {}
+            @Override public void onVrScroll(int clicks) {}
+            @Override public void onVrGamepadPlugged(boolean plugged) {}
+            @Override public void onVrGamepadState(int buttons, int lt, int rt, int lx, int ly, int rx, int ry) {}
+            @Override public void onVrKey(int code, int modifiers) {}
+            @Override public void onVrModifiers(int modifiers) {}
+            @Override public void onVrExit() {}
+
+            @Override
+            public void onVrDepthModelUnavailable() {
+                depthUnavailCalls.incrementAndGet();
+            }
+
+            @Override
+            public void onVrStereoFallbackTo2D() {
+                stereoFallbackCalls.incrementAndGet();
+            }
+        });
+
+        java.lang.reflect.Method markStereo = XrRenderer.class.getDeclaredMethod("markStereoFallbackTo2D");
+        markStereo.setAccessible(true);
+        java.lang.reflect.Method markDepth = XrRenderer.class.getDeclaredMethod("markDepthModelUnavailable");
+        markDepth.setAccessible(true);
+
+        // Stereo fallback notifies once via its own flag and does NOT suppress depthUnavailableNotified.
+        markStereo.invoke(renderer);
+        markStereo.invoke(renderer);
+        assertEquals(1, stereoFallbackCalls.get());
+        assertEquals(0, depthUnavailCalls.get());
+
+        markDepth.invoke(renderer);
+        markDepth.invoke(renderer);
+        assertEquals(1, depthUnavailCalls.get());
+        assertEquals(1, stereoFallbackCalls.get());
         renderer.cleanup();
     }
 

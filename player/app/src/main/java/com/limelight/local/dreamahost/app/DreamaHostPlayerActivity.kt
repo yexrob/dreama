@@ -185,6 +185,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     @Volatile private var depthCore: HostDepthCore? = null
     @Volatile private var depthModelUnavailableUi = false
     @Volatile private var roomFallbackToDimUi = false
+    @Volatile private var roomFallbackResidentEnvIdUi = -1
     @Volatile private var hostModelAvailable = true
     @Volatile private var connected = true
     private val reconnect = ReconnectPolicy()
@@ -943,6 +944,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             }
             if (roomFallbackToDimUi) {
                 ctrl.applyFallbackEnvironment(PaletteEnvironment.DIM)
+            } else if (roomFallbackResidentEnvIdUi >= 0) {
+                ctrl.applyFallbackRoom(roomFallbackResidentEnvIdUi)
             }
             palette = ctrl
             paletteRenderer = PaletteRenderer()
@@ -1339,10 +1342,25 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     override fun onVrRoomFallbackToDim() {
         roomFallbackToDimUi = true
+        roomFallbackResidentEnvIdUi = -1
         val r = renderer
         postToPaletteWorker {
             val p = palette ?: return@postToPaletteWorker
             p.applyFallbackEnvironment(PaletteEnvironment.DIM)
+            if (r != null) {
+                redrawPaletteOnWorker(r)
+            }
+        }
+    }
+
+    override fun onVrRoomFallbackToResident(residentCell: Int) {
+        val envId = com.limelight.binding.video.EnvironmentIds.idForCell(residentCell)
+        roomFallbackToDimUi = false
+        roomFallbackResidentEnvIdUi = envId
+        val r = renderer
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.applyFallbackRoom(envId)
             if (r != null) {
                 redrawPaletteOnWorker(r)
             }

@@ -201,6 +201,7 @@ public class LocalPlayerXR extends Activity
     private volatile boolean immersiveNoticePending;
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean roomFallbackToDimUi;
+    private volatile int roomFallbackResidentEnvIdUi = -1;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
     private volatile boolean localSidecarPermissionNeededUi;
@@ -2932,6 +2933,14 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
+    public void onVrSubtitleSwapchainReclaimed() {
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.forceReuploadCurrentCue();
+        }
+    }
+
+    @Override
     public void onVrContentDepthPhi(float phiDeg) {
         latestContentPhiUi = phiDeg;
         DanmakuSessionManager dm = danmakuManager;
@@ -2992,7 +3001,7 @@ public class LocalPlayerXR extends Activity
             if (saved) {
                 palette.applyDirectZoneResult(overhangDeg, gapDeg, rows, clampMask);
                 if (globalPaletteStore != null) {
-                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                    PaletteStore.saveGlobal(globalPaletteStore, palette);
                 }
                 syncDanmakuContextOnWorker();
                 if (r != null) {
@@ -3040,7 +3049,7 @@ public class LocalPlayerXR extends Activity
             if (resetToAuto) {
                 palette.resetSurroundToAuto();
                 if (globalPaletteStore != null) {
-                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                    PaletteStore.saveGlobal(globalPaletteStore, palette);
                 }
                 syncDanmakuContextOnWorker();
                 if (r != null) {
@@ -3058,7 +3067,7 @@ public class LocalPlayerXR extends Activity
             if (saved) {
                 palette.applySurroundSphereResult(manual, azOffsetDeg, elevDeg, radiusM);
                 if (globalPaletteStore != null) {
-                    PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                    PaletteStore.saveGlobal(globalPaletteStore, palette);
                 }
                 syncDanmakuContextOnWorker();
                 if (r != null) {
@@ -3318,7 +3327,7 @@ public class LocalPlayerXR extends Activity
         handleSaveDirectiveOnWorker(saveFlags);
         palettePendingSaves.publish(
                 paletteSaveDebouncer.getGlobalDirty(),
-                palette.getGlobal(),
+                palette.persistedGlobal(),
                 paletteSaveDebouncer.getVideoDirty(),
                 currentVideoKey,
                 palette.getVideo());
@@ -3353,7 +3362,7 @@ public class LocalPlayerXR extends Activity
             if (h != null) {
                 h.removeCallbacks(paletteFlushSaveTask);
             }
-            PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+            PaletteStore.saveGlobal(globalPaletteStore, palette);
         }
         if ((flags & PaletteSaveDebouncer.FLAG_FLUSH_VIDEO) != 0
                 && videoPaletteStore != null && currentVideoKey != null) {
@@ -3371,7 +3380,7 @@ public class LocalPlayerXR extends Activity
         if (palette != null) {
             palettePendingSaves.publish(
                     paletteSaveDebouncer.getGlobalDirty(),
-                    palette.getGlobal(),
+                    palette.persistedGlobal(),
                     paletteSaveDebouncer.getVideoDirty(),
                     currentVideoKey,
                     palette.getVideo());
@@ -3678,6 +3687,8 @@ public class LocalPlayerXR extends Activity
             palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
             if (roomFallbackToDimUi) {
                 palette.applyFallbackEnvironment(PaletteEnvironment.DIM);
+            } else if (roomFallbackResidentEnvIdUi >= 0) {
+                palette.applyFallbackRoom(roomFallbackResidentEnvIdUi);
             }
             palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
             palette.setQualityRowEnabled(qualityRow);
@@ -4149,7 +4160,7 @@ public class LocalPlayerXR extends Activity
             danmakuOnUi = palette.getGlobal().getDanmakuOn();
             syncDanmakuContextOnWorker();
             if (res.getSaveGlobalSettings() && globalPaletteStore != null) {
-                PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                PaletteStore.saveGlobal(globalPaletteStore, palette);
             }
             XrRenderer r = renderer;
             if (r != null) {
@@ -4342,10 +4353,27 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrRoomFallbackToDim() {
         roomFallbackToDimUi = true;
+        roomFallbackResidentEnvIdUi = -1;
         final XrRenderer r = renderer;
         postToPaletteWorker(() -> {
             if (palette != null) {
                 palette.applyFallbackEnvironment(PaletteEnvironment.DIM);
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onVrRoomFallbackToResident(int residentCell) {
+        final int envId = com.limelight.binding.video.EnvironmentIds.idForCell(residentCell);
+        roomFallbackToDimUi = false;
+        roomFallbackResidentEnvIdUi = envId;
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.applyFallbackRoom(envId);
                 if (r != null) {
                     redrawPaletteOnWorker(r);
                 }
