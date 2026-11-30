@@ -255,6 +255,12 @@
 // Shown when 3D stereo swapchain upgrade fails even after reclaiming swapchains and retrying
 #define TOAST_STEREO_FALLBACK_2D 14
 
+// Bitmask returned by nativeTakeReclaimedSwapchains() after reclaiming idle
+// swapchains so Java clears its "last uploaded" caches before next show.
+#define RECLAIM_SWAPCHAIN_STICK_BADGE 1
+#define RECLAIM_SWAPCHAIN_SUBTITLE 2
+#define RECLAIM_SWAPCHAIN_OVERLAY 4
+
 // Danmaku zone direct-drag axis identifiers
 #define DMZONE_AXIS_NONE 0
 #define DMZONE_AXIS_WIDTH 1

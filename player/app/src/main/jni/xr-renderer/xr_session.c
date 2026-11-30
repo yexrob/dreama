@@ -1114,7 +1114,9 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
         ctx->splashImageCount = 0;
         ctx->splashArtReady = 0;
     }
-    if (!ctx->hintOpen && ctx->hintSwapchain != XR_NULL_HANDLE) {
+    // Skip reclaiming the hand lock hint if it has not been shown yet (its art is only uploaded
+    // once at startup). Once shown, it is one-shot per session and safe to release.
+    if (ctx->hintShown && !ctx->hintOpen && ctx->hintSwapchain != XR_NULL_HANDLE) {
         destroyArtSwapchain(ctx, &ctx->hintSwapchain, &ctx->hintImages);
         ctx->hintImageCount = 0;
         ctx->hintReady = 0;
@@ -1125,6 +1127,7 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
         destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
         ctx->overlayImageCount = 0;
         ctx->overlayHasContent = 0;
+        ctx->reclaimedSwapchainMask |= RECLAIM_SWAPCHAIN_OVERLAY;
     }
     if (!ctx->reportOpen && ctx->reportSwapchain != XR_NULL_HANDLE) {
         destroyArtSwapchain(ctx, &ctx->reportSwapchain, &ctx->reportImages);
@@ -1141,12 +1144,14 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
         destroyArtSwapchain(ctx, &ctx->stickBadgeSwapchain, &ctx->stickBadgeImages);
         ctx->stickBadgeImageCount = 0;
         ctx->stickBadgeArtReady = 0;
+        ctx->reclaimedSwapchainMask |= RECLAIM_SWAPCHAIN_STICK_BADGE;
     }
     if ((!ctx->subtitleTrackActive || !ctx->subtitleVisible)
             && ctx->subtitleSwapchain != XR_NULL_HANDLE) {
         destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);
         ctx->subtitleImageCount = 0;
         ctx->subtitleArtReady = 0;
+        ctx->reclaimedSwapchainMask |= RECLAIM_SWAPCHAIN_SUBTITLE;
     }
     if (!ctx->modelsShowing && ctx->modelSwapchain != XR_NULL_HANDLE) {
         releaseModelSwapchain(ctx);
@@ -1156,6 +1161,23 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
     LOGW("depth3d: reclaimed %d idle swapchains before stereo upgrade retry (%d alive)",
          freed, ctx->swapchainsAlive);
     return freed;
+}
+
+// Render-thread only: consumes and clears RECLAIM_SWAPCHAIN_* bits so Java
+// invalidates its "last uploaded" caches for any reclaimed lazy swapchains.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeTakeReclaimedSwapchains(JNIEnv* env,
+                                                                          jobject thiz,
+                                                                          jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return 0;
+    }
+    uint32_t mask = ctx->reclaimedSwapchainMask;
+    ctx->reclaimedSwapchainMask = 0;
+    return (jint)mask;
 }
 
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
@@ -1193,8 +1215,10 @@ int ensureVideoSwapchainStereo(XrCtx* ctx) {
         return 1;
     }
     if (shouldLatch) {
-        // Latch failure once so we never hammer xrCreateSwapchain every frame or hit runtime limits
+        // Latch failure once so we never hammer xrCreateSwapchain every frame or hit runtime limits.
+        // Also stop depth inference work while latched 2D in every session kind.
         ctx->swapchainUpgradeFailed = 1;
+        atomic_store_explicit(&ctx->depthGaveUp, 1, memory_order_relaxed);
         LOGW("depth3d: could not upgrade video swapchain to %dx%d after retry "
              "(%d reclaimed, %d alive), latching 2D fallback",
              ctx->videoWidth * 2, ctx->videoHeight, freed, ctx->swapchainsAlive);
@@ -1244,6 +1268,8 @@ void syncVideoSwapchainShape(XrCtx* ctx, int imm, int wantStereoChain) {
                                    "restore video swapchain") && stereo) {
             // The flat one, then, which is what a failed upgrade leaves
             ctx->swapchainUpgradeFailed = 1;
+            atomic_store_explicit(&ctx->depthGaveUp, 1, memory_order_relaxed);
+            noticePush(&ctx->notices, TOAST_STEREO_FALLBACK_2D, 0);
             reshapeVideoSwapchain(ctx, ctx->videoWidth, ctx->videoHeight, 0,
                                   "restore video swapchain");
         }
