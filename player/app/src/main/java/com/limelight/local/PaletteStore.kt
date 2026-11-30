@@ -430,6 +430,12 @@ object PaletteStore {
         return s
     }
 
+    /** Saves [controller]'s persisted global settings (excluding runtime environment fallbacks). */
+    @JvmStatic
+    fun saveGlobal(store: PrefsStore, controller: PaletteController) {
+        saveGlobal(store, controller.persistedGlobal())
+    }
+
     @JvmStatic
     fun saveGlobal(store: PrefsStore, settings: GlobalPaletteSettings) {
         // Resolve current environment/room BEFORE opening batch editor so reads see committed state

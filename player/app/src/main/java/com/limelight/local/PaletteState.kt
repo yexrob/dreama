@@ -609,8 +609,19 @@ class PaletteController @JvmOverloads constructor(
         private set
     var global: GlobalPaletteSettings = initialGlobal
         private set
+    /**
+     * User's chosen environment to persist. Runtime fallbacks (e.g. room load failure -> DIM)
+     * change only the shown [global].environment and never overwrite [persistedEnvironment].
+     */
+    var persistedEnvironment: PaletteEnvironment = initialGlobal.environment
+        private set
     var video: VideoPaletteOverrides = initialVideo
         private set
+
+    /** Snapshot of [global] with [persistedEnvironment] restored for durable saving. */
+    fun persistedGlobal(): GlobalPaletteSettings =
+        if (global.environment == persistedEnvironment) global
+        else global.copy(environment = persistedEnvironment)
 
     var activeTab: Int = XrShared.PALETTE_TAB_3D
         private set
@@ -1375,6 +1386,7 @@ class PaletteController @JvmOverloads constructor(
         defaultConvPct: Int = DreamaHostPaletteStore.DEFAULT_CONVERGENCE_PCT,
     ) {
         global = ui.toGlobalPaletteSettings()
+        persistedEnvironment = global.environment
         video = VideoPaletteOverrides()
         hostRoomEnvId = if (PreferenceConfiguration.isRoomEnvironment(ui.roomEnvId)) {
             ui.roomEnvId
@@ -1414,7 +1426,7 @@ class PaletteController @JvmOverloads constructor(
 
     /** Snapshots current Dreama Host UI preferences for [DreamaHostPaletteStore.save]. */
     fun snapshotDreamaHostUiState(): DreamaHostUiState = DreamaHostUiState(
-        environment = global.environment,
+        environment = persistedEnvironment,
         roomEnvId = hostRoomEnvId,
         screenFovDeg = global.screenFovDeg,
         screenDistM = global.screenDistM,
@@ -3035,11 +3047,13 @@ class PaletteController @JvmOverloads constructor(
         } else {
             PreferenceConfiguration.VR_ENV_HOME_THEATER
         }
-        if (valid == hostRoomEnvId && global.environment == PaletteEnvironment.THEATER) {
+        if (valid == hostRoomEnvId && global.environment == PaletteEnvironment.THEATER
+            && persistedEnvironment == PaletteEnvironment.THEATER) {
             return PaletteActionResult()
         }
         hostRoomEnvId = valid
         global = global.copy(environment = PaletteEnvironment.THEATER)
+        persistedEnvironment = PaletteEnvironment.THEATER
         return PaletteActionResult(
             changed = true,
             environmentChanged = true,
@@ -3435,15 +3449,26 @@ class PaletteController @JvmOverloads constructor(
         )
     }
 
-    /** Applies a runtime fallback environment (e.g., room atlas failed -> DIM) without persisting. */
+    /** Applies a runtime fallback environment (e.g., room atlas failed -> DIM) without changing [persistedEnvironment]. */
     fun applyFallbackEnvironment(env: PaletteEnvironment) {
         if (global.environment == env) return
         global = global.copy(environment = env)
     }
 
+    /** Syncs the shown room to a resident fallback room without altering [persistedEnvironment]. */
+    fun applyFallbackRoom(roomEnvId: Int) {
+        if (global.environment != PaletteEnvironment.THEATER) {
+            global = global.copy(environment = PaletteEnvironment.THEATER)
+        }
+        if (PreferenceConfiguration.isRoomEnvironment(roomEnvId) && hostRoomEnvId != roomEnvId) {
+            hostRoomEnvId = roomEnvId
+        }
+    }
+
     private fun setEnvironment(env: PaletteEnvironment): PaletteActionResult {
-        if (env == global.environment) return PaletteActionResult()
+        if (env == global.environment && env == persistedEnvironment) return PaletteActionResult()
         global = global.copy(environment = env)
+        persistedEnvironment = env
         return PaletteActionResult(
             changed = true,
             environmentChanged = true,

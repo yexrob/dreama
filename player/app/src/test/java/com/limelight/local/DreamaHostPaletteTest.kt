@@ -7,6 +7,7 @@ import com.limelight.local.dreamahost.HostDepthHealth
 import com.limelight.local.dreamahost.resolveHostDepthGating
 import com.limelight.local.dreamahost.resolveHostDepthSourceStatus
 import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.MapPrefsStore
 import com.limelight.preferences.PreferenceConfiguration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -589,11 +590,97 @@ class DreamaHostPaletteTest {
     }
 
     @Test
-    fun hostRoomFallbackToDim_updatesInMemoryEnvironmentToDim() {
-        val c = newHostController(ui = DreamaHostUiState(environment = PaletteEnvironment.THEATER))
+    fun hostRoomFallbackToDim_neverPersistsDimAfterUnrelatedSettingChange() {
+        val store = MapPrefsStore()
+        // Seed cinema room preference (Dreama Host default)
+        val initial = DreamaHostUiState(
+            environment = PaletteEnvironment.THEATER,
+            roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+        )
+        DreamaHostPaletteStore.save(store, initial)
+
+        val c = newHostController(ui = DreamaHostPaletteStore.read(store))
         assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        // Runtime fallback changes only what is shown, never persistedEnvironment
         c.applyFallbackEnvironment(PaletteEnvironment.DIM)
         assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
         assertTrue("Screen controls unlock after falling back to 调暗", c.screenSizeDisabledMessage == null)
+
+        // Change an unrelated setting (Tab 2 = Picture brightness +2 steps -> +10) and save
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.pictureChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertEquals(10, c.hostPictureBrightness)
+
+        DreamaHostPaletteStore.save(store, c.snapshotDreamaHostUiState())
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(
+            "Saved Dreama Host environment must stay THEATER after dim fallback + unrelated save",
+            PaletteEnvironment.THEATER,
+            reloaded.environment,
+        )
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, reloaded.roomEnvId)
+        assertEquals(10, reloaded.pictureBrightness)
+    }
+
+    @Test
+    fun localRoomFallbackToDim_neverPersistsDimThroughPaletteStoreSaveGlobal() {
+        val store = MapPrefsStore()
+        val initial = GlobalPaletteSettings(
+            environment = PaletteEnvironment.THEATER,
+            danmakuOn = true,
+        )
+        PaletteStore.saveGlobal(store, initial)
+
+        val c = PaletteController(initialGlobal = initial, danmakuSupported = true)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        // Apply dim fallback, then change an unrelated setting (toggle danmaku OFF) and save
+        c.applyFallbackEnvironment(PaletteEnvironment.DIM)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertEquals(PaletteEnvironment.THEATER, c.persistedEnvironment)
+
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.danmakuChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertFalse(c.global.danmakuOn)
+
+        PaletteStore.saveGlobal(store, c)
+        val reloaded = PaletteStore.readGlobal(store)
+        assertEquals(
+            "Saved local environment must stay THEATER after dim fallback + unrelated save",
+            PaletteEnvironment.THEATER,
+            reloaded.environment,
+        )
+        assertFalse(reloaded.danmakuOn)
+    }
+
+    @Test
+    fun hostRoomFallbackToResident_syncsShownRoomToActualResidentRoom() {
+        val c = newHostController(
+            ui = DreamaHostUiState(
+                environment = PaletteEnvironment.THEATER,
+                roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            ),
+        )
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.hostRoomEnvId)
+
+        c.applyFallbackRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.hostRoomEnvId)
     }
 }
