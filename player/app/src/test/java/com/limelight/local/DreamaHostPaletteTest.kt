@@ -678,9 +678,50 @@ class DreamaHostPaletteTest {
             ),
         )
         assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
 
         c.applyFallbackRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
         assertEquals(PaletteEnvironment.THEATER, c.global.environment)
         assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
+    }
+
+    @Test
+    fun hostRoomFallbackToResident_neverOverwritesPersistedRoomAfterUnrelatedSave() {
+        val store = MapPrefsStore()
+        val initialUi = DreamaHostUiState(
+            environment = PaletteEnvironment.THEATER,
+            roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            pictureBrightness = 0,
+        )
+        DreamaHostPaletteStore.save(store, initialUi)
+        val c = newHostController(ui = initialUi)
+
+        // Switching to grand cinema failed and kept home theater resident: shown changes, persisted stays grand cinema
+        c.applyFallbackRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.hostRoomEnvId)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.persistedHostRoomEnvId)
+
+        // Unrelated setting edit (Tab 2 picture brightness +2 steps -> +10) and save
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.pictureChanged)
+        assertTrue(res.saveGlobalSettings)
+        assertEquals(10, c.hostPictureBrightness)
+
+        DreamaHostPaletteStore.save(store, c.snapshotDreamaHostUiState())
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(PaletteEnvironment.THEATER, reloaded.environment)
+        assertEquals(
+            "Saved Dreama Host room must stay GRAND_CINEMA after resident fallback + unrelated save",
+            PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            reloaded.roomEnvId,
+        )
+        assertEquals(10, reloaded.pictureBrightness)
     }
 }

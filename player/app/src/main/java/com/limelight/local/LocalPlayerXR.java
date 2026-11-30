@@ -3252,10 +3252,14 @@ public class LocalPlayerXR extends Activity
                     g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
                     palette.getScreenNominalWidthM());
         }
-        if (res.getEnvironmentChanged() && globalPaletteStore != null) {
-            PaletteEnvironment env = palette.getGlobal().getEnvironment();
-            int envCell = PaletteStore.envCellFor(globalPaletteStore, env);
-            r.setLocalEnvironment(envCell, env == PaletteEnvironment.DIM);
+        if (res.getEnvironmentChanged()) {
+            roomFallbackToDimUi = false;
+            roomFallbackResidentEnvIdUi = -1;
+            if (globalPaletteStore != null) {
+                PaletteEnvironment env = palette.getGlobal().getEnvironment();
+                int envCell = PaletteStore.envCellFor(globalPaletteStore, env);
+                r.setLocalEnvironment(envCell, env == PaletteEnvironment.DIM);
+            }
         }
         if (res.getDanmakuRetryRequested()) {
             DanmakuSessionManager dm = danmakuManager;

@@ -1008,6 +1008,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             )
         }
         if (res.environmentChanged) {
+            roomFallbackToDimUi = false
+            roomFallbackResidentEnvIdUi = -1
             val snap = p.snapshotDreamaHostUiState()
             r.setLocalEnvironment(snap.envCell(), snap.passthroughDim)
         }
