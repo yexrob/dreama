@@ -858,10 +858,12 @@ static int locateRoomViews(XrCtx* ctx) {
 // created inside that window leaves this driver reporting garbage for every
 // sample after it, so all of it happens before the query opens.
 void prepareRoom(XrCtx* ctx) {
-    if (!initRoom(ctx)) {
+    if (ctx->roomFailed || !initRoom(ctx)) {
         return;
     }
     if (ctx->roomSwapchain == XR_NULL_HANDLE && !ensureRoomSwapchain(ctx)) {
+        ctx->roomFailed = 1;
+        LOGW("room swapchain creation failed in prepareRoom; marking room pass failed");
         return;
     }
     // The picker can move between rooms with the session running, a baked one
@@ -971,7 +973,7 @@ static void drawRoomEyes(XrCtx* ctx) {
 // is submitted in endFrame, with the very poses drawn from here. Nothing is
 // created in here: prepareRoom has already been round.
 void renderRoom(XrCtx* ctx) {
-    if (!ctx->roomReady || ctx->roomSwapchain == XR_NULL_HANDLE) {
+    if (!ctx->roomReady || ctx->roomFailed || ctx->roomSwapchain == XR_NULL_HANDLE) {
         return;
     }
     // A frame the eyes could not be located for keeps the image it already
@@ -1239,14 +1241,12 @@ static void dropPendingRoomAtlases(XrCtx* ctx) {
 
 // One of a room's atlases, a whole .atlas file from tools/atlas_astc.py, begun
 // for the slot the model's parts name it by. Every mip level is already there
-// as ASTC blocks, so nothing is decoded and no chain built. Levels are sent
-// whole via glCompressedTexImage2D (paced by maxBytes across post-frame windows)
-// rather than immutable glTexStorage2D + partial glCompressedTexSubImage2D:
-// power-of-two ASTC 6x6 atlases (2048x2048, 4096x4096) are not multiples of
-// the 6-texel block width, and Adreno rejects partial ASTC sub-images with
-// GL_INVALID_OPERATION (0x502). A plain texture rather than a swapchain, since
-// nothing composites it: the room samples it as it draws. From the frame loop,
-// which is where the GL context is current.
+// as ASTC blocks, so nothing is decoded and no chain built. The primary path
+// uses glTexStorage2D + 1 MiB banded glCompressedTexSubImage2D pacing (keeping
+// explicit GL_PIXEL_UNPACK_BUFFER = 0 unbind). If glTexStorage2D or any band
+// call returns a GL error, this atlas logs the failing band details and
+// switches to a fresh whole-level glCompressedTexImage2D texture, then half-res
+// (baseLevel + 1) if needed, before failing cleanly to the dim fallback.
 JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jobject thiz,
                                                                   jlong handle, jobject buffer,
@@ -1295,6 +1295,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     }
 
     int64_t started = nowNs();
+    GLenum format = roomAtlasFormat(info.blockWidth);
+    uint32_t topW = atlasLevelSize(info.width, baseLevel);
+    uint32_t topH = atlasLevelSize(info.height, baseLevel);
+    int mipCount = info.levels - baseLevel;
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+    }
+
     GLuint texture = 0;
     glGenTextures(1, &texture);
     if (texture == 0) {
@@ -1302,6 +1312,31 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
              info.width, info.height, style, slot);
         return JNI_FALSE;
     }
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexStorage2D(GL_TEXTURE_2D, mipCount, format, (GLsizei)topW, (GLsizei)topH);
+    GLenum storageErr = glGetError();
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    AtlasUploadMode startMode = ATLAS_UPLOAD_BANDED;
+    int retries = 0;
+    if (storageErr != GL_NO_ERROR) {
+        LOGW("room atlas band refused: style %d slot %d level %d band y=0 h=%u w=%u "
+             "fmt=0x%x err=0x%x",
+             style, slot, baseLevel, topH, topW, (unsigned)format, (unsigned)storageErr);
+        glDeleteTextures(1, &texture);
+        texture = 0;
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glGenTextures(1, &texture);
+        if (texture == 0) {
+            LOGW("room atlas %ux%u for style %d, slot %d could not allocate fresh GL texture",
+                 info.width, info.height, style, slot);
+            return JNI_FALSE;
+        }
+        startMode = ATLAS_UPLOAD_WHOLE_LEVEL;
+        retries = 1;
+    }
+
     ctx->roomPendingTextures[slot] = texture;
     ctx->roomPendingStyle[slot] = 0;
     ctx->roomPendingActive = 1;
@@ -1309,8 +1344,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     ctx->roomPendingCursorStyle = style;
     ctx->roomPendingInitialBaseLevel = baseLevel;
     ctx->roomPendingBaseLevel = baseLevel;
-    ctx->roomPendingFreshRetried = 0;
-    ctx->roomPendingRetries = 0;
+    ctx->roomPendingMode = startMode;
+    ctx->roomPendingRetries = retries;
     ctx->roomPendingLevel = baseLevel;
     ctx->roomPendingRow = 0;
     ctx->roomPendingParts = 0;
@@ -1321,11 +1356,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     return JNI_TRUE;
 }
 
-// The next part of the atlas begun above: one or more complete mip levels via
-// glCompressedTexImage2D, packed up to maxBytes (always at least one complete
-// level). On a GL error, retries once on a fresh texture with clean unpack
-// state and then once at half resolution (baseLevel + 1) before reporting
-// ROOM_PART_FAILED so the caller can fall back to the dim environment.
+// The next part of the atlas begun above. Primary path uploads 1 MiB bands via
+// glCompressedTexSubImage2D (checking glGetError after every band call). On a
+// GL error, logs the failing band once and switches through the bounded ladder:
+//   banded -> fresh texture whole-level -> fresh texture half-res -> dim fallback.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* env, jobject thiz,
                                                                        jlong handle,
@@ -1354,33 +1388,64 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ctx->roomPendingTextures[slot]);
     // Defensively unbind any pixel unpack buffer so data is always read as a
-    // client pointer rather than a buffer offset (which raises GL_INVALID_OPERATION).
+    // client pointer rather than a buffer offset.
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
     }
 
-    int endLevel = ctx->roomPendingLevel;
-    atlasNextLevelBatch(info, ctx->roomPendingLevel, cap, &endLevel);
     GLenum error = GL_NO_ERROR;
     int failedLevel = ctx->roomPendingLevel;
-    for (int level = ctx->roomPendingLevel; level < endLevel; level++) {
-        int dstLevel = level - ctx->roomPendingBaseLevel;
-        uint32_t w = atlasLevelSize(info->width, level);
-        uint32_t h = atlasLevelSize(info->height, level);
-        // Rows run from the top of the picture, the way the model's texture
-        // coordinates do, so nothing is flipped on the way in
-        glCompressedTexImage2D(GL_TEXTURE_2D, dstLevel, format,
-                               (GLsizei)w, (GLsizei)h, 0,
-                               (GLsizei)info->lengths[level], data + info->offsets[level]);
-        error = glGetError();
-        if (error != GL_NO_ERROR) {
-            failedLevel = level;
-            break;
+    int bandErrorLogged = 0;
+    if (ctx->roomPendingMode == ATLAS_UPLOAD_BANDED) {
+        size_t sent = 0;
+        while (sent < cap && ctx->roomPendingLevel < info->levels) {
+            AtlasBand band;
+            if (!atlasBand(info, ctx->roomPendingLevel, ctx->roomPendingRow, cap - sent, &band)) {
+                ctx->roomPendingLevel++;
+                ctx->roomPendingRow = 0;
+                continue;
+            }
+            int dstLevel = ctx->roomPendingLevel - ctx->roomPendingBaseLevel;
+            // Rows run from the top of the picture, the way the model's texture
+            // coordinates do, so nothing is flipped on the way in.
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, dstLevel, 0, (GLint)band.y,
+                                      (GLsizei)band.width, (GLsizei)band.height, format,
+                                      (GLsizei)band.length, data + band.offset);
+            error = glGetError();
+            if (error != GL_NO_ERROR) {
+                failedLevel = ctx->roomPendingLevel;
+                LOGW("room atlas band refused: style %d slot %d level %d band y=%u h=%u w=%u "
+                     "fmt=0x%x err=0x%x",
+                     style, slot, failedLevel, band.y, band.height, band.width,
+                     (unsigned)format, (unsigned)error);
+                bandErrorLogged = 1;
+                break;
+            }
+            sent += band.length;
+            ctx->roomPendingRow = band.nextRow;
         }
     }
-    if (error == GL_NO_ERROR) {
-        ctx->roomPendingLevel = endLevel;
+    else {
+        int endLevel = ctx->roomPendingLevel;
+        atlasNextLevelBatch(info, ctx->roomPendingLevel, cap, &endLevel);
+        for (int level = ctx->roomPendingLevel; level < endLevel; level++) {
+            int dstLevel = level - ctx->roomPendingBaseLevel;
+            uint32_t w = atlasLevelSize(info->width, level);
+            uint32_t h = atlasLevelSize(info->height, level);
+            glCompressedTexImage2D(GL_TEXTURE_2D, dstLevel, format,
+                                   (GLsizei)w, (GLsizei)h, 0,
+                                   (GLsizei)info->lengths[level], data + info->offsets[level]);
+            error = glGetError();
+            if (error != GL_NO_ERROR) {
+                failedLevel = level;
+                break;
+            }
+        }
+        if (error == GL_NO_ERROR) {
+            ctx->roomPendingLevel = endLevel;
+        }
     }
+
     int complete = (error == GL_NO_ERROR) && (ctx->roomPendingLevel >= info->levels);
     if (complete) {
         int maxLevel = (info->levels - 1) - ctx->roomPendingBaseLevel;
@@ -1404,11 +1469,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
     ctx->roomPendingCallsNs += nowNs() - started;
 
     if (error != GL_NO_ERROR) {
+        AtlasUploadMode nextMode = ctx->roomPendingMode;
         int nextBase = ctx->roomPendingBaseLevel;
         AtlasRetryAction retry = atlasPlanRetry(info, ctx->roomPendingInitialBaseLevel,
-                                                ctx->roomPendingBaseLevel,
-                                                ctx->roomPendingFreshRetried,
-                                                error == GL_OUT_OF_MEMORY, &nextBase);
+                                                ctx->roomPendingMode, &nextMode, &nextBase);
         if (retry != ATLAS_RETRY_NONE) {
             GLuint fresh = 0;
             if (ctx->roomPendingTextures[slot] != 0) {
@@ -1419,24 +1483,34 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             glGenTextures(1, &fresh);
             if (fresh != 0) {
+                const char* prevModeName = atlasUploadModeName(ctx->roomPendingMode);
                 ctx->roomPendingTextures[slot] = fresh;
+                ctx->roomPendingMode = nextMode;
                 ctx->roomPendingBaseLevel = nextBase;
                 ctx->roomPendingLevel = nextBase;
                 ctx->roomPendingRow = 0;
-                ctx->roomPendingFreshRetried = 1;
                 ctx->roomPendingRetries++;
-                LOGW("room atlas %ux%u for style %d, slot %d failed at level %d (GL error 0x%x); "
-                     "retrying (%s) at %ux%u from level %d",
-                     info->width, info->height, style, slot, failedLevel, error,
-                     retry == ATLAS_RETRY_HALF_RES ? "half-res" : "fresh texture",
-                     atlasLevelSize(info->width, nextBase),
-                     atlasLevelSize(info->height, nextBase), nextBase);
+                if (!bandErrorLogged) {
+                    LOGW("room atlas %ux%u (%s) for style %d, slot %d failed at level %d "
+                         "(GL error 0x%x); switching to %s at %ux%u",
+                         info->width, info->height, prevModeName, style, slot, failedLevel,
+                         (unsigned)error, atlasUploadModeName(nextMode),
+                         atlasLevelSize(info->width, nextBase),
+                         atlasLevelSize(info->height, nextBase));
+                }
+                else {
+                    LOGW("room atlas %ux%u for style %d, slot %d switching to %s at %ux%u",
+                         info->width, info->height, style, slot, atlasUploadModeName(nextMode),
+                         atlasLevelSize(info->width, nextBase),
+                         atlasLevelSize(info->height, nextBase));
+                }
                 return ROOM_PART_MORE;
             }
         }
-        LOGW("room atlas %ux%u for style %d, slot %d refused at level %d after %d retries, "
+        LOGW("room atlas %ux%u (%s) for style %d, slot %d refused at level %d after %d retries, "
              "GL error 0x%x",
-             info->width, info->height, style, slot, failedLevel, ctx->roomPendingRetries, error);
+             info->width, info->height, atlasUploadModeName(ctx->roomPendingMode),
+             style, slot, failedLevel, ctx->roomPendingRetries, (unsigned)error);
         dropRoomAtlasCursor(ctx);
         return ROOM_PART_FAILED;
     }
@@ -1445,8 +1519,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
     }
     ctx->roomPendingStyle[slot] = style;
     ctx->roomPendingActive = 0;
-    LOGEV("room atlas %ux%u ASTC %ux%u up, style %d, slot %d, %d levels (base %d, retries %d), "
-          "%.1f MB in %d parts over %.0f ms, upload calls %.1f ms, anisotropy %.0f",
+    LOGEV("room atlas uploaded via %s (%ux%u ASTC %ux%u, style %d, slot %d, %d levels, "
+          "base %d, retries %d, %.1f MB in %d parts over %.0f ms, upload calls %.1f ms, "
+          "anisotropy %.0f)",
+          atlasUploadModeName(ctx->roomPendingMode),
           atlasLevelSize(info->width, ctx->roomPendingBaseLevel),
           atlasLevelSize(info->height, ctx->roomPendingBaseLevel),
           info->blockWidth, info->blockHeight, style, slot,

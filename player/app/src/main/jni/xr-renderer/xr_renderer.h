@@ -650,6 +650,9 @@ typedef struct XrCtx {
     // How many swapchains the session holds, which a runtime may cap: the
     // Pico 4 Ultra refused every one past 32 with a runtime failure
     int swapchainsAlive;
+    // RECLAIM_SWAPCHAIN_* bits set when idle swapchains are reclaimed so Java
+    // resets its "last uploaded" caches before they are next shown.
+    uint32_t reclaimedSwapchainMask;
 
     // Stats overlay. The activity window is not on screen in an immersive
     // session, so the 2d TextView upstream uses is invisible here and the
@@ -1270,7 +1273,7 @@ typedef struct XrCtx {
     int roomPendingCursorStyle;
     int roomPendingInitialBaseLevel;
     int roomPendingBaseLevel;
-    int roomPendingFreshRetried;
+    AtlasUploadMode roomPendingMode;
     int roomPendingRetries;
     int roomPendingLevel;
     uint32_t roomPendingRow;
