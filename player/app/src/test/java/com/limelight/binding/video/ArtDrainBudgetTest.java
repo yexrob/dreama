@@ -296,9 +296,10 @@ public class ArtDrainBudgetTest {
         }
 
         @Override
-        public void finish(int cell) {
+        public boolean finish(int cell) {
             calls.add("finish");
             clock.nowNs += finishCostNs;
+            return true;
         }
 
         @Override

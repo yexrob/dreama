@@ -1,7 +1,11 @@
 package com.limelight.local
 
 import com.limelight.binding.video.XrShared
+import com.limelight.local.dreamahost.DepthShown
 import com.limelight.local.dreamahost.DreamaDepthAlign
+import com.limelight.local.dreamahost.HostDepthHealth
+import com.limelight.local.dreamahost.resolveHostDepthGating
+import com.limelight.local.dreamahost.resolveHostDepthSourceStatus
 import com.limelight.local.stream.DepthStrength
 import com.limelight.preferences.PreferenceConfiguration
 import org.junit.Assert.assertEquals
@@ -390,5 +394,206 @@ class DreamaHostPaletteTest {
         assertTrue(res.danmakuChanged)
         assertFalse(res.pictureChanged)
         assertFalse(local.global.danmakuOn)
+    }
+
+    @Test
+    fun hostDepthSourceStatus_nullOrNoneShowsWaitingMacNeverStuckDeviceLoading() {
+        // 3D off or unavailable -> OFF
+        assertEquals(
+            HostDepthSourceStatus.OFF,
+            resolveHostDepthSourceStatus(
+                stereoLive = false,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.OFF,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = true,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+
+        // Mac depth configured, core not yet created (null) or DepthShown.NONE while targeting HOST
+        // -> WAITING_MAC ("等待 Mac 深度…"), never stuck "本机模型加载中…"
+        assertEquals(
+            HostDepthSourceStatus.WAITING_MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.WAITING_MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.NONE,
+            ),
+        )
+
+        // Once health falls back to LOCAL or reports DEVICE_LOADING -> DEVICE_LOADING
+        assertEquals(
+            HostDepthSourceStatus.DEVICE_LOADING,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.NONE,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.DEVICE_LOADING,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.DEVICE_LOADING,
+            ),
+        )
+
+        // Active Mac / Crossfade / Device states map cleanly
+        assertEquals(
+            HostDepthSourceStatus.MAC,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.CROSSFADE,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.CROSSFADE,
+            ),
+        )
+        assertEquals(
+            HostDepthSourceStatus.DEVICE,
+            resolveHostDepthSourceStatus(
+                stereoLive = true,
+                depthModelUnavailable = false,
+                macDepthConfigured = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+
+        // Palette label renders "等待 Mac 深度…" when WAITING_MAC and 3D is on
+        val c = newHostController(
+            ui = DreamaHostUiState(depthStrength = DepthStrength.STANDARD),
+        )
+        c.updateHostTelemetry(
+            HostDepthSourceStatus.WAITING_MAC,
+            "",
+            "1080p · 60 fps · 14 ms",
+            HostConnectionQuality.GOOD,
+        )
+        assertEquals("等待 Mac 深度…", c.formatHostDepthSourceLabel())
+    }
+
+    @Test
+    fun hostDepthGating_staysOffWhen3dOffOrUnavailable() {
+        // 3D off -> never gate even when align is EXACT and core is null
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = false,
+                depthModelUnavailable = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        // Depth unavailable -> never gate
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = true,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        // 3D on + EXACT + Mac depth + waiting for core -> gate on
+        assertTrue(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = null,
+                coreShown = null,
+            ),
+        )
+        // 3D on + EXACT + HOST/MAC -> gate on; CROSSFADE / LOCAL / LOW_LATENCY -> gate off
+        assertTrue(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.CROSSFADE,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.EXACT,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.LOCAL,
+                coreShown = DepthShown.DEVICE,
+            ),
+        )
+        assertFalse(
+            resolveHostDepthGating(
+                align = DreamaDepthAlign.LOW_LATENCY,
+                streamHasDepth = true,
+                stereoLive = true,
+                depthModelUnavailable = false,
+                coreSource = HostDepthHealth.Source.HOST,
+                coreShown = DepthShown.MAC,
+            ),
+        )
+    }
+
+    @Test
+    fun hostRoomFallbackToDim_updatesInMemoryEnvironmentToDim() {
+        val c = newHostController(ui = DreamaHostUiState(environment = PaletteEnvironment.THEATER))
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        c.applyFallbackEnvironment(PaletteEnvironment.DIM)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertTrue("Screen controls unlock after falling back to 调暗", c.screenSizeDisabledMessage == null)
     }
 }

@@ -70,7 +70,8 @@ import com.limelight.local.dreamahost.StartStreamRequest
 import com.limelight.local.dreamahost.StreamInfo
 import com.limelight.local.dreamahost.VideoAccessUnit
 import com.limelight.local.dreamahost.VideoFrameLog
-import com.limelight.local.dreamahost.gatingWanted
+import com.limelight.local.dreamahost.resolveHostDepthGating
+import com.limelight.local.dreamahost.resolveHostDepthSourceStatus
 import com.limelight.local.dreamahost.toLabel
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.stream.AndroidPrefsStore
@@ -180,7 +181,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val ptsMap = FramePtsMap()
     private val frameLog = VideoFrameLog()
     private val depthRing = DepthFrameRing()
+    private val firstMacDepthLogged = AtomicBoolean(false)
     @Volatile private var depthCore: HostDepthCore? = null
+    @Volatile private var depthModelUnavailableUi = false
+    @Volatile private var roomFallbackToDimUi = false
     @Volatile private var hostModelAvailable = true
     @Volatile private var connected = true
     private val reconnect = ReconnectPolicy()
@@ -428,7 +432,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                     depthCore?.let { it.source != HostDepthHealth.Source.HOST } ?: false
             }, st.fps.toFloat())
             r.setDepthHoldBoundNs(est.boundNs)
-            val exactOn = settings.depthAlign == DreamaDepthAlign.EXACT
+            val exactOn = settings.depthAlign == DreamaDepthAlign.EXACT && stereoLiveUi
             r.setDepthGating(exactOn)
             gatingOn = exactOn
             if (exactOn) {
@@ -495,6 +499,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
 
         override fun onDepthFrame(frame: DepthFrame) {
+            if (firstMacDepthLogged.compareAndSet(false, true)) {
+                LimeLog.info("$TAG first Mac depth frame arrived: #${frame.frameId} ${frame.width}x${frame.height}")
+            }
             val c = depthCore
             if (c != null) c.onDepthFrame(frame) else depthRing.put(frame)
         }
@@ -587,6 +594,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         LimeLog.info("$TAG reconnecting (attempt ${reconnect.attempts})")
         ptsMap.newEpoch()
         frameLog.clear()
+        firstMacDepthLogged.set(false)
         depthCore?.resetStream() ?: depthRing.clear()
         synchronized(lock) {
             decoder?.reset()
@@ -641,14 +649,20 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     private fun gateStep(r: XrRenderer, est: HoldBoundEstimator) {
         val now = System.nanoTime()
-        val exactRequested = settings.depthAlign == DreamaDepthAlign.EXACT
-        if (!exactRequested) {
-            // LOW_LATENCY uses main's non-gated capture/render path: drain any previously
-            // buffered frames, drop audio hold delay back to 0, and do not poll gated ring stats.
+        val exactActive = settings.depthAlign == DreamaDepthAlign.EXACT &&
+            stream?.hasDepth == true && stereoLiveUi && !depthModelUnavailableUi
+        if (!exactActive) {
+            // LOW_LATENCY, 3D off, or depth unavailable: use the non-gated path, drain any
+            // previously buffered frames, drop audio hold delay back to 0, and skip gated ring stats.
             if (gatingOn) {
                 gatingOn = false
                 r.setDepthGating(false)
-                LimeLog.info("$TAG depth gating off (draining -> low-latency non-gated path)")
+                val reason = when {
+                    settings.depthAlign != DreamaDepthAlign.EXACT -> "low-latency non-gated path"
+                    !stereoLiveUi || depthModelUnavailableUi -> "3D off"
+                    else -> "no Mac depth"
+                }
+                LimeLog.info("$TAG depth gating off (draining -> $reason)")
                 pushHostTelemetryToPalette()
             }
             audioDelay.update(0L, now)?.let { d ->
@@ -658,17 +672,21 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             return
         }
         val core = depthCore
-        val on = if (core != null) {
-            val src = core.tickHealth(now)
-            gatingWanted(settings.depthAlign, stream?.hasDepth == true, src, core.shown)
-        } else {
-            true
-        }
+        val src = core?.tickHealth(now)
+        val shown = core?.shown
+        val on = resolveHostDepthGating(
+            align = settings.depthAlign,
+            streamHasDepth = stream?.hasDepth == true,
+            stereoLive = stereoLiveUi,
+            depthModelUnavailable = depthModelUnavailableUi,
+            coreSource = src,
+            coreShown = shown,
+        )
         if (on != gatingOn) {
             gatingOn = on
             r.setDepthGating(on)
             LimeLog.info("$TAG depth gating ${if (on) "on" else "off (draining)"}" +
-                " (source ${core?.source}, shown ${core?.shown})")
+                " (source ${src ?: "waiting"}, shown ${shown ?: "waiting"})")
             pushHostTelemetryToPalette()
         }
         val n = r.takeGatedDepthLags(gatedLags)
@@ -713,7 +731,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             settings.depthSource == DreamaDepthSource.DEVICE || !st.hasDepth -> DepthShown.DEVICE
             else -> DepthShown.NONE
         }
-        val exactActive = gatedMode && settings.depthAlign == DreamaDepthAlign.EXACT
+        val exactActive = gatedMode && settings.depthAlign == DreamaDepthAlign.EXACT &&
+            stereoLiveUi && !depthModelUnavailableUi
         val a = audio
         val text = DreamaStatsFormatter.format(DreamaStatsFormatter.Input(
             stats = s.stats.value,
@@ -827,6 +846,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     }
 
     override fun onVrDepthModelUnavailable() {
+        depthModelUnavailableUi = true
         val r = renderer
         if (r != null) {
             r.showNotice(getString(R.string.vr_depth_unavailable_toast), null)
@@ -837,6 +857,21 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             val rr = renderer ?: return@postToPaletteWorker
             applyPaletteStereoOnWorker(rr)
             redrawPaletteOnWorker(rr)
+            pushHostTelemetryToPalette()
+        }
+    }
+
+    override fun onVrStereoFallbackTo2D() {
+        // Native already displayed TOAST_STEREO_FALLBACK_2D; sync palette state to 2D
+        // without overwriting the swapchain-fallback toast.
+        depthModelUnavailableUi = true
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.depthModelUnavailable = true
+            val rr = renderer ?: return@postToPaletteWorker
+            applyPaletteStereoOnWorker(rr)
+            redrawPaletteOnWorker(rr)
+            pushHostTelemetryToPalette()
         }
     }
 
@@ -903,6 +938,12 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             )
             ctrl.hostStrings = buildHostPaletteStrings()
             ctrl.seedDreamaHostState(ui, settings.depthAlign, settings.statsOverlay, defaultConvPct)
+            if (depthModelUnavailableUi) {
+                ctrl.depthModelUnavailable = true
+            }
+            if (roomFallbackToDimUi) {
+                ctrl.applyFallbackEnvironment(PaletteEnvironment.DIM)
+            }
             palette = ctrl
             paletteRenderer = PaletteRenderer()
             sessionStrip = HostSessionStrip(getString(R.string.vr_host_strip_disconnect))
@@ -1133,17 +1174,14 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             }
             else -> getString(R.string.vr_host_strip_connecting)
         }
-        val depthStatus = when {
-            !stereoLiveUi -> HostDepthSourceStatus.OFF
-            core != null -> when (core.shown) {
-                DepthShown.MAC -> HostDepthSourceStatus.MAC
-                DepthShown.CROSSFADE -> HostDepthSourceStatus.CROSSFADE
-                DepthShown.DEVICE -> HostDepthSourceStatus.DEVICE
-                DepthShown.DEVICE_LOADING, DepthShown.NONE -> HostDepthSourceStatus.DEVICE_LOADING
-            }
-            settings.depthSource == DreamaDepthSource.DEVICE || st?.hasDepth == false -> HostDepthSourceStatus.DEVICE
-            else -> HostDepthSourceStatus.DEVICE_LOADING
-        }
+        val macDepthConfigured = settings.depthSource == DreamaDepthSource.MAC && st?.hasDepth == true
+        val depthStatus = resolveHostDepthSourceStatus(
+            stereoLive = stereoLiveUi,
+            depthModelUnavailable = depthModelUnavailableUi,
+            macDepthConfigured = macDepthConfigured,
+            coreSource = core?.source,
+            coreShown = core?.shown,
+        )
         val depthDetail = if (depthStatus == HostDepthSourceStatus.MAC && stats != null && stats.depthFps >= 1.0) {
             "${stats.depthFps.roundToInt()} fps"
         } else {
@@ -1276,6 +1314,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         actionDisconnect = getString(R.string.vr_palette_action_disconnect),
         actionDisconnectSub = getString(R.string.vr_palette_action_disconnect_sub),
         depthSrcMac = getString(R.string.vr_palette_depth_src_mac),
+        depthSrcWaitingMac = getString(R.string.vr_palette_depth_src_waiting_mac),
         depthSrcCrossfade = getString(R.string.vr_palette_depth_src_crossfade),
         depthSrcDevice = getString(R.string.vr_palette_depth_src_device),
         depthSrcLoading = getString(R.string.vr_palette_depth_src_loading),
@@ -1296,6 +1335,18 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     override fun onVrSessionEnded(reason: String) {
         LimeLog.info("$TAG VR session ended: $reason")
         main.post { finish() }
+    }
+
+    override fun onVrRoomFallbackToDim() {
+        roomFallbackToDimUi = true
+        val r = renderer
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.applyFallbackEnvironment(PaletteEnvironment.DIM)
+            if (r != null) {
+                redrawPaletteOnWorker(r)
+            }
+        }
     }
 
     // ---- lifecycle ----

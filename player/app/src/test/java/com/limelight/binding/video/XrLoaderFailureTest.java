@@ -229,8 +229,67 @@ public class XrLoaderFailureTest {
         // Nothing parked for the frame loop to pick up, and no cell said to be
         assertNull("no room parked", ((AtomicReference<?>) field(renderer, "pendingRoom")).get());
         assertEquals(-1, field(renderer, "parkedRoomCell"));
+        assertEquals(ENV_CELL_HOME_THEATER,
+                ((java.util.concurrent.atomic.AtomicInteger) field(renderer, "pendingRoomFailedCell")).get());
         assertFalse(((RoomUploadSteps) field(renderer, "roomUpload")).isActive());
         assertEquals(0L, ((RoomUploadSteps) field(renderer, "roomUpload")).heldBytes());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void roomFailureWithNoResidentRoomFallsBackToDimEnvironment() throws Exception {
+        XrRenderer renderer = new XrRenderer();
+        setField(renderer, "environmentChoice", ENV_CELL_HOME_THEATER);
+        setField(renderer, "passthroughOn", false);
+        AtomicInteger dimFallbacks = new AtomicInteger();
+        renderer.setSessionListener(new XrRenderer.SessionListener() {
+            @Override
+            public void onVrUnavailable(XrStartFailure failure) {}
+
+            @Override
+            public void onVrSessionEnded(String reason) {}
+
+            @Override
+            public void onVrRoomFallbackToDim() {
+                dimFallbacks.incrementAndGet();
+            }
+        });
+
+        assertTrue(renderer.applyRoomFailureFallback(ENV_CELL_HOME_THEATER, -1, "GL error 0x502"));
+        assertEquals(ENV_CELL_PASSTHROUGH, field(renderer, "environmentChoice"));
+        assertEquals(Boolean.TRUE, field(renderer, "passthroughOn"));
+        assertEquals(1, dimFallbacks.get());
+
+        // Stale failure for a room no longer selected is ignored
+        assertFalse(renderer.applyRoomFailureFallback(ENV_CELL_GRAND_CINEMA, -1, "stale"));
+        assertEquals(1, dimFallbacks.get());
+        renderer.cleanup();
+    }
+
+    @Test
+    public void roomFailureWhileSwitchingKeepsResidentRoomInsteadOfVoid() throws Exception {
+        XrRenderer renderer = new XrRenderer();
+        setField(renderer, "environmentChoice", ENV_CELL_GRAND_CINEMA);
+        setField(renderer, "passthroughOn", false);
+        AtomicInteger dimFallbacks = new AtomicInteger();
+        renderer.setSessionListener(new XrRenderer.SessionListener() {
+            @Override
+            public void onVrUnavailable(XrStartFailure failure) {}
+
+            @Override
+            public void onVrSessionEnded(String reason) {}
+
+            @Override
+            public void onVrRoomFallbackToDim() {
+                dimFallbacks.incrementAndGet();
+            }
+        });
+
+        assertTrue(renderer.applyRoomFailureFallback(
+                ENV_CELL_GRAND_CINEMA, ENV_CELL_HOME_THEATER, "atlas refused"));
+        assertEquals(ENV_CELL_HOME_THEATER, field(renderer, "environmentChoice"));
+        assertEquals(Boolean.FALSE, field(renderer, "passthroughOn"));
+        assertEquals(0, dimFallbacks.get());
         renderer.cleanup();
     }
 
@@ -238,5 +297,11 @@ public class XrLoaderFailureTest {
         Field f = XrRenderer.class.getDeclaredField(name);
         f.setAccessible(true);
         return f.get(renderer);
+    }
+
+    private static void setField(XrRenderer renderer, String name, Object value) throws Exception {
+        Field f = XrRenderer.class.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(renderer, value);
     }
 }

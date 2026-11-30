@@ -36,6 +36,8 @@ public class RoomUploadStepsTest {
         int partsSent;
         boolean refuseBegin;
         boolean failPart;
+        boolean failFinish;
+        final List<Integer> failedCells = new ArrayList<>();
         // Every piece's start time, to check none starts past a deadline
         final List<Long> startedAt = new ArrayList<>();
 
@@ -69,15 +71,21 @@ public class RoomUploadStepsTest {
         }
 
         @Override
-        public void finish(int cell) {
+        public boolean finish(int cell) {
             startedAt.add(nowNs);
             calls.add("finish " + cell);
             nowNs += finishCostNs;
+            return !failFinish;
         }
 
         @Override
         public void abandon() {
             calls.add("abandon");
+        }
+
+        @Override
+        public void onFailed(int cell) {
+            failedCells.add(cell);
         }
 
         int count(String prefix) {
@@ -253,6 +261,7 @@ public class RoomUploadStepsTest {
         window(steps, gl, Long.MAX_VALUE / 4);
         assertFalse(steps.isActive());
         assertEquals(Arrays.asList("model 7 64", "begin 7 0", "abandon"), gl.calls);
+        assertEquals(Arrays.asList(CELL), gl.failedCells);
     }
 
     @Test
@@ -264,8 +273,34 @@ public class RoomUploadStepsTest {
         window(steps, gl, Long.MAX_VALUE / 4);
         assertFalse(steps.isActive());
         assertEquals(Arrays.asList("model 7 64", "begin 7 0", "part", "abandon"), gl.calls);
+        assertEquals(Arrays.asList(CELL), gl.failedCells);
         // Nothing more happens on later windows
         assertEquals(0, window(steps, gl, Long.MAX_VALUE / 4));
+    }
+
+    @Test
+    public void aFailedFinishReportsFailureWithoutSpuriousAbandon() {
+        FakeGl gl = new FakeGl();
+        gl.partsPerAtlas = 1;
+        gl.failFinish = true;
+        RoomUploadSteps steps = new RoomUploadSteps(gl);
+        steps.offer(CELL, ByteBuffer.allocateDirect(64), 64, atlases(1));
+        while (steps.isActive()) {
+            window(steps, gl, Long.MAX_VALUE / 4);
+        }
+        assertEquals(Arrays.asList(CELL), gl.failedCells);
+    }
+
+    @Test
+    public void replacingOrClearingDoesNotReportFailure() {
+        FakeGl gl = new FakeGl();
+        gl.partsPerAtlas = 10;
+        RoomUploadSteps steps = new RoomUploadSteps(gl);
+        steps.offer(CELL, ByteBuffer.allocateDirect(64), 64, atlases(1));
+        window(steps, gl, 3_000_000L);
+        steps.offer(CELL + 1, ByteBuffer.allocateDirect(32), 32, atlases(1));
+        steps.clear();
+        assertTrue(gl.failedCells.isEmpty());
     }
 
     @Test

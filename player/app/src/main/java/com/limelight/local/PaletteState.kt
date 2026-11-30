@@ -37,6 +37,7 @@ enum class PaletteSessionKind {
 /** Live depth source status displayed in Dreama Host Tab 0 (3D). */
 enum class HostDepthSourceStatus {
     MAC,
+    WAITING_MAC,
     CROSSFADE,
     DEVICE,
     DEVICE_LOADING,
@@ -345,6 +346,7 @@ data class DreamaHostPaletteStrings(
     val actionDisconnect: String = "断开连接",
     val actionDisconnectSub: String = "返回投屏页",
     val depthSrcMac: String = "Mac 深度",
+    val depthSrcWaitingMac: String = "等待 Mac 深度…",
     val depthSrcCrossfade: String = "Mac 深度 · 切换中",
     val depthSrcDevice: String = "本机模型",
     val depthSrcLoading: String = "本机模型加载中…",
@@ -1470,6 +1472,7 @@ class PaletteController @JvmOverloads constructor(
         val base = when {
             effectiveStrength == DepthStrength.OFF -> hostStrings.depthSrcOff
             hostDepthSourceStatus == HostDepthSourceStatus.MAC -> hostStrings.depthSrcMac
+            hostDepthSourceStatus == HostDepthSourceStatus.WAITING_MAC -> hostStrings.depthSrcWaitingMac
             hostDepthSourceStatus == HostDepthSourceStatus.CROSSFADE -> hostStrings.depthSrcCrossfade
             hostDepthSourceStatus == HostDepthSourceStatus.DEVICE -> hostStrings.depthSrcDevice
             hostDepthSourceStatus == HostDepthSourceStatus.DEVICE_LOADING -> hostStrings.depthSrcLoading
@@ -3430,6 +3433,12 @@ class PaletteController @JvmOverloads constructor(
             hapticKind = if (q == 0) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
             saveGlobalSettings = true,
         )
+    }
+
+    /** Applies a runtime fallback environment (e.g., room atlas failed -> DIM) without persisting. */
+    fun applyFallbackEnvironment(env: PaletteEnvironment) {
+        if (global.environment == env) return
+        global = global.copy(environment = env)
     }
 
     private fun setEnvironment(env: PaletteEnvironment): PaletteActionResult {

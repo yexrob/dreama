@@ -1,5 +1,6 @@
 package com.limelight.local.dreamahost
 
+import com.limelight.local.HostDepthSourceStatus
 import java.util.Locale
 
 /**
@@ -175,6 +176,58 @@ fun gatingWanted(mode: DreamaDepthAlign, macDepth: Boolean, source: HostDepthHea
                  shown: DepthShown): Boolean =
     mode == DreamaDepthAlign.EXACT && macDepth && source == HostDepthHealth.Source.HOST &&
         shown != DepthShown.CROSSFADE
+
+/**
+ * Resolves the Dreama Host palette's depth-source display status. When 3D is on and Mac depth is
+ * configured but [HostDepthCore] has not yet produced a map (null or [DepthShown.NONE] while still
+ * targeting [HostDepthHealth.Source.HOST]), reports [HostDepthSourceStatus.WAITING_MAC] instead of
+ * a misleading on-device loading state.
+ */
+fun resolveHostDepthSourceStatus(
+    stereoLive: Boolean,
+    depthModelUnavailable: Boolean,
+    macDepthConfigured: Boolean,
+    coreSource: HostDepthHealth.Source?,
+    coreShown: DepthShown?,
+): HostDepthSourceStatus {
+    if (!stereoLive || depthModelUnavailable) {
+        return HostDepthSourceStatus.OFF
+    }
+    if (!macDepthConfigured) {
+        return HostDepthSourceStatus.DEVICE
+    }
+    return when (coreShown) {
+        DepthShown.MAC -> HostDepthSourceStatus.MAC
+        DepthShown.CROSSFADE -> HostDepthSourceStatus.CROSSFADE
+        DepthShown.DEVICE -> HostDepthSourceStatus.DEVICE
+        DepthShown.DEVICE_LOADING -> HostDepthSourceStatus.DEVICE_LOADING
+        DepthShown.NONE, null -> when (coreSource) {
+            HostDepthHealth.Source.LOCAL -> HostDepthSourceStatus.DEVICE_LOADING
+            HostDepthHealth.Source.HOST, null -> HostDepthSourceStatus.WAITING_MAC
+        }
+    }
+}
+
+/**
+ * Resolves whether live frame-exact depth gating should be enabled. Keeps gating off whenever 3D is
+ * off or depth is unavailable so 2D streaming does not hold frames waiting for unused depth maps.
+ */
+fun resolveHostDepthGating(
+    align: DreamaDepthAlign,
+    streamHasDepth: Boolean,
+    stereoLive: Boolean,
+    depthModelUnavailable: Boolean,
+    coreSource: HostDepthHealth.Source?,
+    coreShown: DepthShown?,
+): Boolean {
+    if (align != DreamaDepthAlign.EXACT || !streamHasDepth || !stereoLive || depthModelUnavailable) {
+        return false
+    }
+    if (coreSource == null || coreShown == null) {
+        return true
+    }
+    return gatingWanted(align, streamHasDepth, coreSource, coreShown)
+}
 
 /**
  * The on-device check that 逐帧 is really in place, on every gate step: the renderer's gated ring got its

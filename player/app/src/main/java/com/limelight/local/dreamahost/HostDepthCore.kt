@@ -87,7 +87,7 @@ class HostDepthCore(
         lastDepthArrivalNs = frame.receivedAtNs
     }
 
-    @Volatile private var lastDepthArrivalNs: Long = Long.MIN_VALUE
+    @Volatile private var lastDepthArrivalNs: Long = ring.newest()?.receivedAtNs ?: Long.MIN_VALUE
 
     /** Drops Mac depth from an earlier stream (reconnect); the health state carries on. */
     fun resetStream() {

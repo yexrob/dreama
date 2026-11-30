@@ -438,15 +438,24 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
 
         @Override
-        public void finish(int cell) {
-            nativeFinishRoomAtlases(nativeCtx, cell);
+        public boolean finish(int cell) {
+            return nativeFinishRoomAtlases(nativeCtx, cell);
         }
 
         @Override
         public void abandon() {
             nativeAbandonRoomAtlases(nativeCtx);
         }
+
+        @Override
+        public void onFailed(int cell) {
+            handleRoomLoadFailure(cell, "atlas upload failed");
+        }
     });
+    // Set by the room loader when reading a room fails or throws, drained on the render thread
+    private final AtomicInteger pendingRoomFailedCell = new AtomicInteger(-1);
+    private volatile String pendingRoomFailedReason;
+    private boolean roomInitFailureHandled;
     // The controller model, read once a session off the frame loop, small
     // enough to read whether or not it is shown so the Display tab's row can
     // bring it up at once
@@ -520,6 +529,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                float belowSubtitleReserveDeg) { }
         default void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) { }
         default void onVrDepthModelUnavailable() { }
+        default void onVrStereoFallbackTo2D() { onVrDepthModelUnavailable(); }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
         default void onVrContentDepthPhi(float phiDeg) { }
@@ -647,6 +657,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
         default void onVrSessionBack() {
         }
+
+        /**
+         * A baked cinema room failed to load (asset read, atlas upload, or room pass init) with
+         * no resident room to stay on, so the renderer fell back to the dim passthrough environment
+         * rather than leaving a silent black void. Render thread.
+         */
+        default void onVrRoomFallbackToDim() {
+        }
     }
 
     // How long a start is waited for before it counts as failed
@@ -730,8 +748,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeUploadRoomModel(long ctx, ByteBuffer mesh, int length, int cell);
     private native boolean nativeBeginRoomAtlas(long ctx, ByteBuffer atlas, int cell, int slot);
     private native int nativeUploadRoomAtlasPart(long ctx, ByteBuffer atlas, int maxBytes);
-    private native void nativeFinishRoomAtlases(long ctx, int cell);
+    private native boolean nativeFinishRoomAtlases(long ctx, int cell);
     private native void nativeAbandonRoomAtlases(long ctx);
+    private native int nativeGetResidentRoomCell(long ctx);
+    private native boolean nativeHasRoomFailed(long ctx);
     // The controller model's .room file, whole
     private native void nativeUploadControllerModel(long ctx, ByteBuffer mesh, int length);
     // The skinned hand's .mesh file, whole (null/0 logs missing and uses fallback)
@@ -1327,6 +1347,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             InputListener listener = inputListener;
             if (listener != null) {
                 listener.onVrDepthModelUnavailable();
+            }
+        }
+    }
+
+    private void markStereoFallbackTo2D() {
+        if (depthUnavailableNotified.compareAndSet(false, true)) {
+            InputListener listener = inputListener;
+            if (listener != null) {
+                listener.onVrStereoFallbackTo2D();
             }
         }
     }
@@ -2043,8 +2072,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 inputSurface = new Surface(surfaceTexture);
 
                 if (prefs.vrDepthMode == DEPTH_MODE_MODEL
-                        && (!localMedia || (initialStereoLive && initialSourceFormat == STEREO_SRC_AUTO))) {
-                    if (localMedia && !nativeEnsureDepthModel(nativeCtx)) {
+                        && (!hasPalette() || (initialStereoLive && initialSourceFormat == STEREO_SRC_AUTO))) {
+                    if (!nativeEnsureDepthModel(nativeCtx)) {
                         LimeLog.warning("depth3d: depth GL pre-warm unavailable at session start");
                         depthThreadStarted = true;
                         markDepthModelUnavailable();
@@ -2880,7 +2909,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             // Back on, it wants a map of what is showing now, so the frame in
             // hand is captured at once whatever the depth rate says.
             boolean stereoOn = inputState[IN_STEREO] != 0.0f;
-            if (stereoOn && !depthThreadStarted && localMedia
+            if (stereoOn && !depthThreadStarted && hasPalette()
                     && lazyDepthSpec != null && lazyDepthRoute != null && prefsContext != null) {
                 depthThreadStarted = true;
                 if (nativeEnsureDepthModel(nativeCtx)) {
@@ -3048,6 +3077,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (roomUpload.isActive()) {
             pieces += roomUpload.run(budget);
         }
+        int failedRoomCell = pendingRoomFailedCell.getAndSet(-1);
+        if (failedRoomCell >= 0) {
+            String reason = pendingRoomFailedReason;
+            pendingRoomFailedReason = null;
+            handleRoomLoadFailure(failedRoomCell, reason != null ? reason : "asset load failed");
+        }
+        if (sessionRunning && !roomInitFailureHandled && nativeCtx != 0
+                && EnvironmentIds.isRoomCell(environmentChoice)
+                && nativeHasRoomFailed(nativeCtx)) {
+            roomInitFailureHandled = true;
+            handleRoomLoadFailure(environmentChoice, "room pass init failed");
+        }
         return pieces;
     }
 
@@ -3057,6 +3098,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 || pendingHandModelReady
                 || pendingControllerModel.get() != null
                 || pendingRoom.get() != null
+                || pendingRoomFailedCell.get() >= 0
                 || roomUpload.isActive()
                 || panelArtStaging.hasPending()
                 || (environmentLoaderFailed && !environmentFailureTaken);
@@ -3155,6 +3197,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         environmentChoice = cell;
         passthroughOn = cell == ENV_CELL_PASSTHROUGH;
+        pendingRoomFailedCell.set(-1);
+        pendingRoomFailedReason = null;
+        roomInitFailureHandled = false;
         nativeSetEnvironment(nativeCtx, cell);
 
         // Every room's own Room tab values at once, so the picker can move
@@ -3392,11 +3437,96 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /**
      * A room loader around its body. A room is only parked whole, so one that
-     * throws part way has parked nothing, and the cell shows the void, with the
-     * splash lifting at its ceiling, the same as for a room that fails to read.
+     * throws part way has parked nothing and records the failure so the render
+     * thread logs it and falls back cleanly instead of leaving a black void.
      */
     void runRoomLoader(Context artContext, int cell, int ticket) {
-        runLoader(ROOM_LOADER, () -> loadRoomAssets(artContext, cell, ticket), null);
+        runLoader(ROOM_LOADER, () -> loadRoomAssets(artContext, cell, ticket),
+                () -> noteRoomLoadFailure(cell, ticket, "room loader threw"));
+    }
+
+    private void noteRoomLoadFailure(int cell, int ticket, String reason) {
+        if (stopping) {
+            return;
+        }
+        synchronized (roomLock) {
+            if (stopping || ticket != roomTicket) {
+                return;
+            }
+            if (parkedRoomCell == cell) {
+                parkedRoomCell = -1;
+            }
+        }
+        pendingRoomFailedReason = reason;
+        pendingRoomFailedCell.set(cell);
+    }
+
+    /**
+     * Render thread: a baked cinema room failed to load (asset read, atlas upload, or room pass
+     * init). Never leaves a silent black void: logs the failure, keeps any resident room when
+     * switching between rooms, or falls back to the 调暗 (dim passthrough) environment and
+     * notifies the user and palette.
+     *
+     * @return true if a fallback action was applied (false when the failure was stale).
+     */
+    boolean handleRoomLoadFailure(int failedCell, String reason) {
+        if (stopping || failedCell != environmentChoice || !EnvironmentIds.isRoomCell(failedCell)) {
+            return false;
+        }
+        synchronized (roomLock) {
+            if (parkedRoomCell == failedCell) {
+                parkedRoomCell = -1;
+            }
+        }
+        int residentCell = nativeCtx != 0 ? nativeGetResidentRoomCell(nativeCtx) : -1;
+        return applyRoomFailureFallback(failedCell, residentCell, reason);
+    }
+
+    /** Package-private for unit tests: applies fallback given the currently resident room cell. */
+    boolean applyRoomFailureFallback(int failedCell, int residentCell, String reason) {
+        if (failedCell != environmentChoice || !EnvironmentIds.isRoomCell(failedCell)) {
+            return false;
+        }
+        String roomName = environmentName(failedCell);
+        if (residentCell >= 0 && residentCell != failedCell
+                && EnvironmentIds.isRoomCell(residentCell)) {
+            String msg = "depth3d: room " + roomName + " failed (" + reason
+                    + "); keeping resident room " + environmentName(residentCell);
+            LimeLog.warning(msg);
+            FileLog.event(msg);
+            environmentChoice = residentCell;
+            passthroughOn = false;
+            synchronized (roomLock) {
+                parkedRoomCell = residentCell;
+            }
+            if (nativeCtx != 0) {
+                nativeSetEnvironment(nativeCtx, residentCell);
+            }
+            Context ctx = prefsContext;
+            if (ctx != null) {
+                showNotice(ctx.getString(R.string.vr_toast_room_load_failed), null);
+            }
+            return true;
+        }
+        String msg = "depth3d: room " + roomName + " failed (" + reason
+                + "); falling back to dim environment";
+        LimeLog.warning(msg);
+        FileLog.event(msg);
+        environmentChoice = ENV_CELL_PASSTHROUGH;
+        passthroughOn = true;
+        if (nativeCtx != 0) {
+            nativeSetPassthroughDim(nativeCtx, true);
+            nativeSetEnvironment(nativeCtx, ENV_CELL_PASSTHROUGH);
+        }
+        Context ctx = prefsContext;
+        if (ctx != null) {
+            showNotice(ctx.getString(R.string.vr_toast_room_fallback_dim), null);
+        }
+        SessionListener listener = sessionListener;
+        if (listener != null) {
+            listener.onVrRoomFallbackToDim();
+        }
+        return true;
     }
 
     /** Upload sink for streamed startup panel art; overridden in tests to verify full delivery. */
@@ -3757,7 +3887,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         long started = System.nanoTime();
         ByteBuffer mesh = readAsset(artContext, ROOM_DIR + "/" + meshFile);
-        if (mesh == null || stopping) {
+        if (stopping) {
+            return;
+        }
+        if (mesh == null) {
+            noteRoomLoadFailure(cell, ticket, "missing mesh " + meshFile);
             return;
         }
 
@@ -3767,7 +3901,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 return;
             }
             atlases[slot] = readAsset(artContext, ROOM_DIR + "/" + atlasFiles[slot]);
-            if (atlases[slot] == null || stopping) {
+            if (stopping) {
+                return;
+            }
+            if (atlases[slot] == null) {
+                noteRoomLoadFailure(cell, ticket, "missing atlas " + atlasFiles[slot]);
                 return;
             }
         }
@@ -3965,8 +4103,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     }
                 }
                 int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
-                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0
-                        || ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession)) {
+                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0) {
+                    markStereoFallbackTo2D();
+                } else if ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession) {
                     markDepthModelUnavailable();
                 }
                 if (localMedia) {
@@ -4713,6 +4852,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 break;
             case TOAST_EXIT_AGAIN:
                 text = prefsContext.getString(R.string.vr_toast_exit_again);
+                break;
+            case TOAST_STEREO_FALLBACK_2D:
+                text = prefsContext.getString(R.string.vr_toast_stereo_fallback_2d);
                 break;
             case TOAST_TEXT: {
                 NoticeWords words = arg >= 0 && arg < TOAST_TEXT_SLOTS ? noticeTexts[arg] : null;
@@ -5468,6 +5610,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         pendingKbSheet.set(null);
         pendingReport.set(null);
         pendingRoom.set(null);
+        pendingRoomFailedCell.set(-1);
+        pendingRoomFailedReason = null;
         pendingControllerModel.set(null);
         pendingHandModel.set(null);
         pendingHandModelReady = false;

@@ -200,6 +200,7 @@ public class LocalPlayerXR extends Activity
     // Said once a video, as 自动 puts it round the viewer
     private volatile boolean immersiveNoticePending;
     private volatile boolean depthModelUnavailableUi;
+    private volatile boolean roomFallbackToDimUi;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
     private volatile boolean localSidecarPermissionNeededUi;
@@ -2870,6 +2871,24 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
+    public void onVrStereoFallbackTo2D() {
+        // Native already displayed TOAST_STEREO_FALLBACK_2D; sync palette state to 2D
+        // without overwriting the swapchain-fallback toast with a model-unavailable toast.
+        depthModelUnavailableUi = true;
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setDepthModelUnavailable(true);
+                syncDanmakuContextOnWorker();
+                if (r != null) {
+                    applyPaletteStereoOnWorker(r);
+                    redrawPaletteOnWorker(r);
+                }
+            }
+        });
+    }
+
+    @Override
     public void onVrDanmakuUnavailable() {
         danmakuGlUnavailableUi = true;
         DanmakuSessionManager dm = danmakuManager;
@@ -3657,6 +3676,9 @@ public class LocalPlayerXR extends Activity
             paletteCachedNativeLayout = null;
             palette.setSubtitleGlUnavailable(subtitleGlUnavailableUi);
             palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
+            if (roomFallbackToDimUi) {
+                palette.applyFallbackEnvironment(PaletteEnvironment.DIM);
+            }
             palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
             palette.setQualityRowEnabled(qualityRow);
             if (paletteRenderer != null) {
@@ -4313,6 +4335,20 @@ public class LocalPlayerXR extends Activity
             if (playing()) {
                 setPlaying(false);
                 tickBar();
+            }
+        });
+    }
+
+    @Override
+    public void onVrRoomFallbackToDim() {
+        roomFallbackToDimUi = true;
+        final XrRenderer r = renderer;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.applyFallbackEnvironment(PaletteEnvironment.DIM);
+                if (r != null) {
+                    redrawPaletteOnWorker(r);
+                }
             }
         });
     }

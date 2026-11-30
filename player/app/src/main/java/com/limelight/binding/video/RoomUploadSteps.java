@@ -41,9 +41,13 @@ final class RoomUploadSteps {
 
         int uploadAtlasPart(ByteBuffer atlas, int maxBytes);
 
-        void finish(int cell);
+        boolean finish(int cell);
 
         void abandon();
+
+        /** Called when the room upload fails permanently (begin/part/finish refused). */
+        default void onFailed(int cell) {
+        }
     }
 
     private static final int PHASE_MODEL = 0;
@@ -194,17 +198,24 @@ final class RoomUploadSteps {
                 phase = slot < atlases.length ? PHASE_BEGIN : PHASE_FINISH;
                 break;
             }
-            case PHASE_FINISH:
-                gl.finish(cell);
+            case PHASE_FINISH: {
+                int finishCell = cell;
+                boolean committed = gl.finish(finishCell);
                 clear();
+                if (!committed) {
+                    gl.onFailed(finishCell);
+                }
                 break;
+            }
             default:
                 throw new IllegalStateException("room upload phase " + phase);
         }
     }
 
     private void stop() {
+        int failedCell = cell;
         gl.abandon();
         clear();
+        gl.onFailed(failedCell);
     }
 }
