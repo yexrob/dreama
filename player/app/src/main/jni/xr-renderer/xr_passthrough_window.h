@@ -7,11 +7,14 @@
 #define XR_PASSTHROUGH_WINDOW_H
 
 #include <stdint.h>
+#include "xr_controller.h"
 #include "xr_math.h"
 #include "xr_shared.h"
 
 // Default horizontal desk rectangle: 60 x 30 cm, 45 cm ahead of and 35 cm
 // below the head at placement time, yaw aligned with head yaw, 1.5 cm feather.
+// Extruded into a 3D volume: 3 cm below desk plane (PT_WIN_BOX_BOTTOM_EXTEND_M)
+// to 30 cm above desk plane by default (PT_WIN_BOX_HEIGHT_M, clamped 0.15-1.0 m).
 #define PT_WIN_DEFAULT_WIDTH_M      0.60f
 #define PT_WIN_DEFAULT_DEPTH_M      0.30f
 #define PT_WIN_DEFAULT_FWD_M        0.45f
@@ -23,6 +26,17 @@
 #define PT_WIN_MAX_WIDTH_M          1.80f
 #define PT_WIN_MIN_DEPTH_M          0.10f
 #define PT_WIN_MAX_DEPTH_M          1.20f
+
+// Exit hysteresis for head-inside-box full-passthrough trigger: fade-in starts
+// strictly when an eye enters the box (0 cm margin), and fade-out begins only
+// once both eyes are at least 3 cm outside the box boundary.
+#define PT_WIN_HEAD_EXIT_HYST_M     0.03f
+#define PT_WIN_HEAD_FADE_S          0.15f
+#define PT_WIN_MODEL_FADE_S         0.15f
+
+// Thumbstick up/down box height adjust deadzone and rate while editing.
+#define PT_WIN_HEIGHT_STICK_DEADZONE  0.20f
+#define PT_WIN_HEIGHT_STICK_SPEED_MPS 0.45f
 
 // Same 100 ms recentre hold xr_session.c uses for head aim when changeTime
 // arrives as 0 or ahead of when the runtime actually moves LOCAL space.
@@ -69,14 +83,17 @@ typedef enum {
     PT_EDIT_GRAB_MOVE = 5
 } PtWinEditMode;
 
-// Horizontal rounded rectangle anchored in LOCAL or STAGE reference space.
+// 3D rounded-rectangle passthrough box anchored on the desk plane in LOCAL or
+// STAGE reference space: extends PT_WIN_BOX_BOTTOM_EXTEND_M (3 cm) below
+// center.y and boxHeight (default 30 cm, clamped 0.15-1.0 m) above center.y.
 typedef struct {
     int enabled;        // 1 = passthrough cutout active when alpha-blend available
     int hasRegion;      // 1 = valid geometry exists
     int frameKind;      // PT_WIN_FRAME_LOCAL or PT_WIN_FRAME_STAGE
-    Vec3 center;        // center (cx, planeY, cz) in frameKind space
+    Vec3 center;        // center (cx, deskPlaneY, cz) in frameKind space
     float width;        // X span in rect-local coordinates (meters)
     float depth;        // Z span in rect-local coordinates (meters)
+    float boxHeight;    // Y height above deskPlaneY (meters, default 0.30f, clamped 0.15..1.0)
     float yaw;          // rotation around +Y (radians, 0 = faces -Z, right = +X)
     float cornerRadius; // rounded corner radius (meters)
     float feather;      // edge feather width (meters, default 0.015f)
@@ -123,6 +140,8 @@ typedef struct {
     float grabStartHandYaw; // hand yaw when grip grab started
     int hasBeamHit;         // 1 when edit cursor landed on desk plane
     Vec3 beamHit;           // where pointer beam should terminate during edit
+    int heightAdjusting;    // 1 while thumbstick up/down is actively changing boxHeight
+    int heightLimitHit;     // latch so limit haptic fires once when hitting min/max height
 } PtWinEditState;
 
 // Per-frame input snapshot passed to ptWinEditStep.
@@ -131,8 +150,13 @@ typedef struct {
     XrPosef headPose;
     int aimValid;           // primary edit hand (right controller or active hand)
     XrPosef aimPose;
-    int gripValid;
+    int gripValid;          // 1 when OpenXR controller grip pose is valid in LOCAL space
     XrPosef gripPose;
+    int isController;       // 1 for controller (applies controllerBottomOffset), 0 for bare hands
+    int leftHand;           // 1 for left hand, 0 for right hand
+    const ControllerMeshBounds* controllerBounds; // optional mesh bounds (NULL -> fallback constant)
+    float stickY;           // active hand thumbstick Y (-1..+1) for box height adjust
+    float dt;               // frame delta seconds for thumbstick height adjust
     int triggerDown;
     int triggerEdge;
     int gripDown;
@@ -153,8 +177,74 @@ typedef struct {
 // --- Pure geometry & feathering ---
 
 float ptWinWrapPi(float a);
+float ptWinClampHeight(float h);
 void ptWinInitDefault(PtWinRect* r);
 void ptWinClampRect(PtWinRect* r);
+
+// Computes desk surface Y when placing the window with a controller or hand:
+// for controllers, subtracts the orientation-aware distance from grip (or aim
+// fallback) origin down to the lowest vertex of the controller mesh (or
+// CONTROLLER_BOTTOM_OFFSET_FALLBACK_M if mesh bounds are missing).
+float ptWinDeskYFromPlacementPose(XrPosef aimPose, int gripValid, XrPosef gripPose,
+                                  int isController, int leftHand,
+                                  const ControllerMeshBounds* bounds);
+
+// One-time v1 -> v2 migration for saved regions captured from raw aimPose.y:
+// lowers r->center.y by PT_WIN_LEGACY_OFFSET_M once when *prefsVersion <
+// PT_WIN_PREFS_VERSION and r->hasRegion is 1, then sets *prefsVersion to
+// PT_WIN_PREFS_VERSION. Returns 1 iff migration was applied.
+int ptWinMigrateLegacyPrefs(PtWinRect* r, int* prefsVersion);
+
+// --- 3D extruded rounded-box volume, analytic ray/box feather, head-inside & hand fade ---
+
+// Returns the world-space geometric midpoint center and half-extents (halfW,
+// halfH, halfD) of the 3D box spanning [center.y - 0.03, center.y + boxHeight].
+void ptWinBoxLocalCenterAndHalfExtents(const PtWinRect* r, Vec3* outMidCenter, Vec3* outHalfExt);
+Vec3 ptWinWorldToBoxLocal(const PtWinRect* r, Vec3 worldPt);
+Vec3 ptWinWorldDirToBoxLocal(const PtWinRect* r, Vec3 worldDir);
+
+// Exact 3D Euclidean SDF to the extruded rounded-rectangle volume (< 0 inside).
+float ptWinBoxPointSdf(const PtWinRect* r, Vec3 worldPt);
+int ptWinBoxPointInside(const PtWinRect* r, Vec3 worldPt);
+
+// Minimum Euclidean distance (>= 0) from ray (rayOriginWorld + t*rayDirWorld,
+// t >= 0) to the 3D rounded box volume, using the same analytic slab + fast
+// interior + 12-step golden-section search as PT_WINDOW_CUT_FRAGMENT_SRC.
+float ptWinRayBoxDist(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld);
+
+// Combined keep-alpha in [0, 1] for a ray with head-inside fade factor in [0, 1].
+// When the ray origin (eye) is inside the box, boxKeep stays 1.0 so (1 - headFade)
+// alone drives the smooth fade instead of popping to 0 on entry.
+float ptWinRayBoxKeepAlpha(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld,
+                           float headFade);
+
+// Head-inside-box trigger with strict entry and exit hysteresis:
+// - when wasInside == 0: returns 1 iff the eye (or either stereo eye of headPose)
+//   is strictly inside the box (no outer margin).
+// - when wasInside != 0: stays 1 until all tested eye positions are at least
+//   exitHystM (3 cm) outside the box boundary.
+int ptWinHeadInBox(const PtWinRect* r, Vec3 eyePos, int wasInside, float exitHystM);
+int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM,
+                       int wasInside, float exitHystM);
+
+// Advances linear fade progress in [0, 1] toward targetOn (0 or 1) over
+// durationS seconds and returns Hermite smoothstep(progress).
+float ptWinStepFade(float* progress, int targetOn, float dtS, float durationS);
+
+// Steps the head-inside-box fade state machine for one display frame:
+// - hardReset != 0 (focus loss, splash, immersive, or unsupported alpha blend)
+//   resets *wasInside and *progress immediately to 0.
+// - cutoutOn == 0 (cutout turned off while head is inside) clears *wasInside
+//   and lets ptWinStepFade smoothly ramp back to 0 over PT_WIN_HEAD_FADE_S.
+// - cutoutOn != 0 triggers strictly inside the box with 3 cm exit hysteresis.
+float ptWinStepHeadFade(int* wasInside, float* progress, int hardReset,
+                        int cutoutOn, int headPoseValid,
+                        const PtWinRect* r, XrPosef headPose,
+                        float halfIpdM, float dtS);
+
+// Returns 1 iff a virtual hand/controller model at modelPos should fade out:
+// cutout enabled & hasRegion, NOT in edit mode, and modelPos inside the 3D box.
+int ptWinModelShouldFade(const PtWinRect* r, int editActive, Vec3 modelPos);
 
 // Extracts horizontal yaw around +Y from head orientation (0 = -Z forward).
 float ptWinHeadYaw(XrQuaternionf headOri);

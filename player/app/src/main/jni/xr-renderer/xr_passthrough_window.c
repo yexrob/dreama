@@ -34,6 +34,13 @@ float ptWinWrapPi(float a) {
     return a;
 }
 
+float ptWinClampHeight(float h) {
+    if (!isfinite(h)) {
+        return PT_WIN_BOX_HEIGHT_M;
+    }
+    return clampf(h, PT_WIN_BOX_HEIGHT_MIN_M, PT_WIN_BOX_HEIGHT_MAX_M);
+}
+
 void ptWinInitDefault(PtWinRect* r) {
     if (r == NULL) {
         return;
@@ -47,6 +54,7 @@ void ptWinInitDefault(PtWinRect* r) {
     r->center.z = -PT_WIN_DEFAULT_FWD_M;
     r->width = PT_WIN_DEFAULT_WIDTH_M;
     r->depth = PT_WIN_DEFAULT_DEPTH_M;
+    r->boxHeight = PT_WIN_BOX_HEIGHT_M;
     r->yaw = 0.0f;
     r->cornerRadius = PT_WIN_CORNER_RADIUS_M;
     r->feather = PT_WIN_FEATHER_M;
@@ -64,6 +72,7 @@ void ptWinClampRect(PtWinRect* r) {
     r->center.z = clampf(r->center.z, -20.0f, 20.0f);
     r->width = clampf(r->width, PT_WIN_MIN_WIDTH_M, PT_WIN_MAX_WIDTH_M);
     r->depth = clampf(r->depth, PT_WIN_MIN_DEPTH_M, PT_WIN_MAX_DEPTH_M);
+    r->boxHeight = ptWinClampHeight(r->boxHeight);
     r->yaw = ptWinWrapPi(r->yaw);
     float minDim = r->width < r->depth ? r->width : r->depth;
     float maxRadius = 0.45f * minDim;
@@ -71,6 +80,37 @@ void ptWinClampRect(PtWinRect* r) {
     r->cornerRadius = clampf(cr, 0.0f, maxRadius);
     float f = isfinite(r->feather) ? r->feather : PT_WIN_FEATHER_M;
     r->feather = clampf(f, 0.001f, 0.10f);
+}
+
+float ptWinDeskYFromPlacementPose(XrPosef aimPose, int gripValid, XrPosef gripPose,
+                                  int isController, int leftHand,
+                                  const ControllerMeshBounds* bounds) {
+    if (!isController) {
+        return aimPose.position.y;
+    }
+    if (gripValid) {
+        float drop = controllerBottomOffset(bounds, gripPose.orientation, leftHand);
+        return gripPose.position.y - drop;
+    }
+    float drop = controllerBottomOffset(bounds, aimPose.orientation, leftHand);
+    return aimPose.position.y - drop;
+}
+
+int ptWinMigrateLegacyPrefs(PtWinRect* r, int* prefsVersion) {
+    if (r == NULL || prefsVersion == NULL) {
+        return 0;
+    }
+    if (*prefsVersion >= PT_WIN_PREFS_VERSION) {
+        return 0;
+    }
+    if (!r->hasRegion) {
+        *prefsVersion = PT_WIN_PREFS_VERSION;
+        return 0;
+    }
+    r->center.y -= PT_WIN_LEGACY_OFFSET_M;
+    ptWinClampRect(r);
+    *prefsVersion = PT_WIN_PREFS_VERSION;
+    return 1;
 }
 
 float ptWinHeadYaw(XrQuaternionf headOri) {
@@ -105,6 +145,7 @@ void ptWinDefaultFromHead(XrPosef headPose, PtWinRect* out) {
     out->center.z = headPose.position.z + fwdZ * PT_WIN_DEFAULT_FWD_M;
     out->width = PT_WIN_DEFAULT_WIDTH_M;
     out->depth = PT_WIN_DEFAULT_DEPTH_M;
+    out->boxHeight = PT_WIN_BOX_HEIGHT_M;
     out->yaw = yaw;
     out->cornerRadius = PT_WIN_CORNER_RADIUS_M;
     out->feather = PT_WIN_FEATHER_M;
@@ -177,6 +218,290 @@ int ptWinPointInside(const PtWinRect* r, Vec3 worldPt) {
         return 0;
     }
     return ptWinPointSdf(r, worldPt) <= 0.0f ? 1 : 0;
+}
+
+void ptWinBoxLocalCenterAndHalfExtents(const PtWinRect* r, Vec3* outMidCenter, Vec3* outHalfExt) {
+    float h = r != NULL ? ptWinClampHeight(r->boxHeight) : PT_WIN_BOX_HEIGHT_M;
+    float halfW = r != NULL ? r->width * 0.5f : PT_WIN_DEFAULT_WIDTH_M * 0.5f;
+    float halfD = r != NULL ? r->depth * 0.5f : PT_WIN_DEFAULT_DEPTH_M * 0.5f;
+    float halfH = 0.5f * (h + PT_WIN_BOX_BOTTOM_EXTEND_M);
+    float yMid = (r != NULL ? r->center.y : -PT_WIN_DEFAULT_DOWN_M)
+            + 0.5f * (h - PT_WIN_BOX_BOTTOM_EXTEND_M);
+    if (outMidCenter != NULL) {
+        outMidCenter->x = r != NULL ? r->center.x : 0.0f;
+        outMidCenter->y = yMid;
+        outMidCenter->z = r != NULL ? r->center.z : -PT_WIN_DEFAULT_FWD_M;
+    }
+    if (outHalfExt != NULL) {
+        outHalfExt->x = halfW;
+        outHalfExt->y = halfH;
+        outHalfExt->z = halfD;
+    }
+}
+
+Vec3 ptWinWorldToBoxLocal(const PtWinRect* r, Vec3 worldPt) {
+    Vec3 midCenter, halfExt;
+    ptWinBoxLocalCenterAndHalfExtents(r, &midCenter, &halfExt);
+    float dx = worldPt.x - midCenter.x;
+    float dy = worldPt.y - midCenter.y;
+    float dz = worldPt.z - midCenter.z;
+    float c = cosf(r->yaw);
+    float s = sinf(r->yaw);
+    Vec3 local = {
+        dx * c - dz * s,
+        dy,
+        dx * s + dz * c
+    };
+    return local;
+}
+
+Vec3 ptWinWorldDirToBoxLocal(const PtWinRect* r, Vec3 worldDir) {
+    float c = cosf(r->yaw);
+    float s = sinf(r->yaw);
+    Vec3 local = {
+        worldDir.x * c - worldDir.z * s,
+        worldDir.y,
+        worldDir.x * s + worldDir.z * c
+    };
+    return local;
+}
+
+static float boxLocalSdf(Vec3 p, Vec3 halfExt, float rad) {
+    float dXZ = ptWinRoundedRectSdf(p.x, p.z, halfExt.x, halfExt.z, rad);
+    float dY = fabsf(p.y) - halfExt.y;
+    float ox = dXZ > 0.0f ? dXZ : 0.0f;
+    float oy = dY > 0.0f ? dY : 0.0f;
+    float outside = sqrtf(ox * ox + oy * oy);
+    float inside = fminf(fmaxf(dXZ, dY), 0.0f);
+    return outside + inside;
+}
+
+float ptWinBoxPointSdf(const PtWinRect* r, Vec3 worldPt) {
+    if (r == NULL) {
+        return 1e6f;
+    }
+    Vec3 midCenter, halfExt;
+    ptWinBoxLocalCenterAndHalfExtents(r, &midCenter, &halfExt);
+    Vec3 lp = ptWinWorldToBoxLocal(r, worldPt);
+    return boxLocalSdf(lp, halfExt, r->cornerRadius);
+}
+
+int ptWinBoxPointInside(const PtWinRect* r, Vec3 worldPt) {
+    if (r == NULL || !r->hasRegion) {
+        return 0;
+    }
+    return ptWinBoxPointSdf(r, worldPt) <= 0.0f ? 1 : 0;
+}
+
+static void boxSlabHit(Vec3 ro, Vec3 invD, Vec3 halfExt, float* outT0, float* outT1) {
+    float tAx = (-halfExt.x - ro.x) * invD.x;
+    float tBx = ( halfExt.x - ro.x) * invD.x;
+    float tAy = (-halfExt.y - ro.y) * invD.y;
+    float tBy = ( halfExt.y - ro.y) * invD.y;
+    float tAz = (-halfExt.z - ro.z) * invD.z;
+    float tBz = ( halfExt.z - ro.z) * invD.z;
+
+    float tMinX = fminf(tAx, tBx), tMaxX = fmaxf(tAx, tBx);
+    float tMinY = fminf(tAy, tBy), tMaxY = fmaxf(tAy, tBy);
+    float tMinZ = fminf(tAz, tBz), tMaxZ = fmaxf(tAz, tBz);
+
+    float tNear = fmaxf(fmaxf(tMinX, tMinY), tMinZ);
+    float tFar = fminf(fminf(tMaxX, tMaxY), tMaxZ);
+    *outT0 = tNear > 0.0f ? tNear : 0.0f;
+    *outT1 = tFar;
+}
+
+static float safeInvComp(float d) {
+    if (fabsf(d) > 1e-6f) {
+        return 1.0f / d;
+    }
+    return d >= 0.0f ? 1e6f : -1e6f;
+}
+
+float ptWinRayBoxDist(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld) {
+    if (r == NULL || !r->hasRegion) {
+        return 1e6f;
+    }
+    Vec3 midCenter, he;
+    ptWinBoxLocalCenterAndHalfExtents(r, &midCenter, &he);
+    Vec3 ro = ptWinWorldToBoxLocal(r, rayOriginWorld);
+    Vec3 rd = vecNorm(ptWinWorldDirToBoxLocal(r, rayDirWorld));
+    if (rd.x * rd.x + rd.y * rd.y + rd.z * rd.z < 1e-8f) {
+        float d0 = boxLocalSdf(ro, he, r->cornerRadius);
+        return d0 > 0.0f ? d0 : 0.0f;
+    }
+
+    float rad = r->cornerRadius;
+    float feather = r->feather > 1e-5f ? r->feather : PT_WIN_FEATHER_M;
+    Vec3 invD = { safeInvComp(rd.x), safeInvComp(rd.y), safeInvComp(rd.z) };
+
+    Vec3 outerHe = { he.x + feather, he.y + feather, he.z + feather };
+    float outerT0 = 0.0f, outerT1 = -1.0f;
+    boxSlabHit(ro, invD, outerHe, &outerT0, &outerT1);
+    if (outerT1 < outerT0) {
+        return feather + 1.0f;
+    }
+
+    // Fast interior path: midpoint of inner AABB chord handles ~98% of hits in 1 eval.
+    float innerT0 = 0.0f, innerT1 = -1.0f;
+    boxSlabHit(ro, invD, he, &innerT0, &innerT1);
+    if (innerT1 >= innerT0) {
+        float tMid = 0.5f * (innerT0 + innerT1);
+        Vec3 pMid = { ro.x + rd.x * tMid, ro.y + rd.y * tMid, ro.z + rd.z * tMid };
+        if (boxLocalSdf(pMid, he, rad) <= 0.0f) {
+            return 0.0f;
+        }
+    }
+
+    // 12-step golden-section search for convex unimodal SDF along [outerT0, outerT1].
+    float lo = outerT0;
+    float hi = outerT1;
+    const float phi = 0.61803398875f;
+    float cT = hi - phi * (hi - lo);
+    float dT = lo + phi * (hi - lo);
+    float fc = boxLocalSdf((Vec3){ ro.x + rd.x * cT, ro.y + rd.y * cT, ro.z + rd.z * cT }, he, rad);
+    float fd = boxLocalSdf((Vec3){ ro.x + rd.x * dT, ro.y + rd.y * dT, ro.z + rd.z * dT }, he, rad);
+    for (int i = 0; i < 12; i++) {
+        if (fc < fd) {
+            hi = dT;
+            dT = cT;
+            fd = fc;
+            cT = hi - phi * (hi - lo);
+            fc = boxLocalSdf((Vec3){ ro.x + rd.x * cT, ro.y + rd.y * cT, ro.z + rd.z * cT }, he, rad);
+        } else {
+            lo = cT;
+            cT = dT;
+            fc = fd;
+            dT = lo + phi * (hi - lo);
+            fd = boxLocalSdf((Vec3){ ro.x + rd.x * dT, ro.y + rd.y * dT, ro.z + rd.z * dT }, he, rad);
+        }
+    }
+    float mT = 0.5f * (lo + hi);
+    float f0 = boxLocalSdf((Vec3){ ro.x + rd.x * outerT0, ro.y + rd.y * outerT0, ro.z + rd.z * outerT0 }, he, rad);
+    float f1 = boxLocalSdf((Vec3){ ro.x + rd.x * outerT1, ro.y + rd.y * outerT1, ro.z + rd.z * outerT1 }, he, rad);
+    float fm = boxLocalSdf((Vec3){ ro.x + rd.x * mT, ro.y + rd.y * mT, ro.z + rd.z * mT }, he, rad);
+    float dMin = fminf(fminf(f0, f1), fminf(fc, fminf(fd, fm)));
+    return dMin > 0.0f ? dMin : 0.0f;
+}
+
+float ptWinRayBoxKeepAlpha(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld,
+                           float headFade) {
+    float headKeep = clampf(1.0f - headFade, 0.0f, 1.0f);
+    if (headKeep <= 0.0f) {
+        return 0.0f;
+    }
+    if (r == NULL || !r->hasRegion) {
+        return headKeep;
+    }
+    // When the ray origin (eye) is inside the box, every ray starts inside the
+    // volume; leave boxKeep = 1.0 so (1 - headFade) alone drives the smooth
+    // fade instead of popping to 0 immediately on entry.
+    if (ptWinBoxPointSdf(r, rayOriginWorld) <= 0.0f) {
+        return headKeep;
+    }
+    float dist = ptWinRayBoxDist(r, rayOriginWorld, rayDirWorld);
+    float boxKeep = ptWinFeatherKeepAlpha(dist, r->feather);
+    return boxKeep * headKeep;
+}
+
+static float ptWinHeadPoseMinEyeSdf(const PtWinRect* r, XrPosef headPose, float halfIpdM) {
+    Vec3 center = { headPose.position.x, headPose.position.y, headPose.position.z };
+    if (!isfinite(halfIpdM) || halfIpdM <= 1e-4f) {
+        return ptWinBoxPointSdf(r, center);
+    }
+    Vec3 right = quatRotate(quatNorm(headPose.orientation), (Vec3){ 1.0f, 0.0f, 0.0f });
+    Vec3 eyeL = {
+        center.x - right.x * halfIpdM,
+        center.y - right.y * halfIpdM,
+        center.z - right.z * halfIpdM
+    };
+    Vec3 eyeR = {
+        center.x + right.x * halfIpdM,
+        center.y + right.y * halfIpdM,
+        center.z + right.z * halfIpdM
+    };
+    return fminf(ptWinBoxPointSdf(r, eyeL), ptWinBoxPointSdf(r, eyeR));
+}
+
+int ptWinHeadInBox(const PtWinRect* r, Vec3 eyePos, int wasInside, float exitHystM) {
+    if (r == NULL || !r->enabled || !r->hasRegion) {
+        return 0;
+    }
+    float sdf = ptWinBoxPointSdf(r, eyePos);
+    if (wasInside && isfinite(exitHystM) && exitHystM > 0.0f) {
+        return sdf < exitHystM ? 1 : 0;
+    }
+    return sdf <= 0.0f ? 1 : 0;
+}
+
+int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM,
+                       int wasInside, float exitHystM) {
+    if (r == NULL || !r->enabled || !r->hasRegion) {
+        return 0;
+    }
+    float minSdf = ptWinHeadPoseMinEyeSdf(r, headPose, halfIpdM);
+    if (wasInside && isfinite(exitHystM) && exitHystM > 0.0f) {
+        return minSdf < exitHystM ? 1 : 0;
+    }
+    return minSdf <= 0.0f ? 1 : 0;
+}
+
+float ptWinStepFade(float* progress, int targetOn, float dtS, float durationS) {
+    if (progress == NULL) {
+        return targetOn ? 1.0f : 0.0f;
+    }
+    float p = clampf(*progress, 0.0f, 1.0f);
+    if (durationS <= 1e-5f) {
+        p = targetOn ? 1.0f : 0.0f;
+    } else if (isfinite(dtS) && dtS > 0.0f) {
+        float dtClamped = dtS > 0.1f ? 0.1f : dtS;
+        float step = dtClamped / durationS;
+        if (targetOn) {
+            p += step;
+            if (p > 1.0f) p = 1.0f;
+        } else {
+            p -= step;
+            if (p < 0.0f) p = 0.0f;
+        }
+    }
+    *progress = p;
+    return p * p * (3.0f - 2.0f * p);
+}
+
+float ptWinStepHeadFade(int* wasInside, float* progress, int hardReset,
+                        int cutoutOn, int headPoseValid,
+                        const PtWinRect* r, XrPosef headPose,
+                        float halfIpdM, float dtS) {
+    if (hardReset) {
+        if (wasInside != NULL) {
+            *wasInside = 0;
+        }
+        if (progress != NULL) {
+            *progress = 0.0f;
+        }
+        return 0.0f;
+    }
+    int prevInside = wasInside != NULL ? *wasInside : 0;
+    int targetInside = 0;
+    if (cutoutOn && r != NULL && r->hasRegion) {
+        if (headPoseValid) {
+            targetInside = ptWinHeadPoseInBox(r, headPose, halfIpdM,
+                                              prevInside, PT_WIN_HEAD_EXIT_HYST_M);
+        } else {
+            targetInside = prevInside;
+        }
+    }
+    if (wasInside != NULL) {
+        *wasInside = targetInside;
+    }
+    return ptWinStepFade(progress, targetInside, dtS, PT_WIN_HEAD_FADE_S);
+}
+
+int ptWinModelShouldFade(const PtWinRect* r, int editActive, Vec3 modelPos) {
+    if (r == NULL || !r->enabled || !r->hasRegion || editActive) {
+        return 0;
+    }
+    return ptWinBoxPointInside(r, modelPos);
 }
 
 float ptWinFeatherKeepAlpha(float sdf, float featherM) {
@@ -342,6 +667,7 @@ int ptWinRectPoseDiffers(const PtWinRect* a, const PtWinRect* b, float posEpsM, 
             || fabsf(a->center.z - b->center.z) > posEpsM
             || fabsf(a->width - b->width) > posEpsM
             || fabsf(a->depth - b->depth) > posEpsM
+            || fabsf(a->boxHeight - b->boxHeight) > posEpsM
             || fabsf(ptWinWrapPi(a->yaw - b->yaw)) > yawEpsRad) {
         return 1;
     }
@@ -460,7 +786,7 @@ int ptWinDeskPointFromAim(XrPosef aimPose, float planeY, Vec3* outPt) {
     // Controller held directly on or just above the desk surface: project its
     // position down onto the plane unless the user is deliberately tilting the
     // ray downward toward a far corner on the plane.
-    if (heightDelta <= 0.12f) {
+    if (heightDelta <= 0.14f) {
         if (hitOk && t >= 0.02f && t <= 2.5f && dir.y < -0.15f) {
             *outPt = hit;
             return 1;
@@ -505,6 +831,7 @@ void ptWinFromTwoCorners(Vec3 cornerA, Vec3 cornerB, float refYaw, PtWinRect* ou
     out->center.z = cornerA.z - midLx * s + midLz * c;
     out->width = w;
     out->depth = d;
+    out->boxHeight = PT_WIN_BOX_HEIGHT_M;
     out->yaw = yaw;
     out->cornerRadius = PT_WIN_CORNER_RADIUS_M;
     out->feather = PT_WIN_FEATHER_M;
@@ -745,6 +1072,51 @@ void ptWinEditStop(PtWinEditState* edit, PtWinRect* rect, int commit) {
     ptWinEditInit(edit);
 }
 
+static void applyEditStickHeight(PtWinEditState* edit, PtWinRect* rect,
+                                 const PtWinEditInput* in, PtWinEditResult* out) {
+    if (in->uiBlocked || !rect->hasRegion || !isfinite(in->stickY)
+            || !isfinite(in->dt) || in->dt <= 0.0f) {
+        edit->heightAdjusting = 0;
+        edit->heightLimitHit = 0;
+        return;
+    }
+    float ay = fabsf(in->stickY);
+    if (ay <= PT_WIN_HEIGHT_STICK_DEADZONE) {
+        edit->heightAdjusting = 0;
+        edit->heightLimitHit = 0;
+        return;
+    }
+    edit->heightAdjusting = 1;
+    float norm = (ay - PT_WIN_HEIGHT_STICK_DEADZONE) / (1.0f - PT_WIN_HEIGHT_STICK_DEADZONE);
+    if (norm > 1.0f) {
+        norm = 1.0f;
+    }
+    float dt = in->dt > 0.1f ? 0.1f : in->dt;
+    float prevH = ptWinClampHeight(rect->boxHeight);
+    float delta = copysignf(norm * PT_WIN_HEIGHT_STICK_SPEED_MPS * dt, in->stickY);
+    float rawNext = prevH + delta;
+    float nextH = ptWinClampHeight(rawNext);
+    int atLimit = (rawNext <= PT_WIN_BOX_HEIGHT_MIN_M && in->stickY < 0.0f)
+            || (rawNext >= PT_WIN_BOX_HEIGHT_MAX_M && in->stickY > 0.0f);
+    if (fabsf(nextH - prevH) > 1e-6f) {
+        rect->boxHeight = nextH;
+        edit->baseRect.boxHeight = nextH;
+        if (out != NULL) {
+            out->rectChanged = 1;
+        }
+    }
+    if (atLimit) {
+        if (!edit->heightLimitHit) {
+            edit->heightLimitHit = 1;
+            if (out != NULL && out->hapticKind < 1) {
+                out->hapticKind = 1;
+            }
+        }
+    } else {
+        edit->heightLimitHit = 0;
+    }
+}
+
 void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
                    const PtWinEditInput* in, PtWinEditResult* out) {
     if (out != NULL) {
@@ -757,6 +1129,7 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
     edit->hoverCorner = -1;
     edit->hoverBody = 0;
     edit->hasBeamHit = 0;
+    edit->heightAdjusting = 0;
 
     if (in->cancelEdge) {
         ptWinEditStop(edit, rect, 0);
@@ -776,7 +1149,8 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
     }
 
     // Grab-move active: translate by hand delta in 3D (so both horizontal position
-    // and desk height can be fine-tuned), and allow subtle yaw rotation with wrist.
+    // and desk height can be fine-tuned), allow subtle yaw rotation with wrist,
+    // and still permit thumbstick up/down box height adjustment.
     if (edit->mode == PT_EDIT_GRAB_MOVE) {
         if (!in->gripDown || !in->gripValid) {
             edit->mode = PT_EDIT_READY;
@@ -795,6 +1169,7 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
         rect->center.y += curPos.y - edit->grabStartHandPos.y;
         rect->center.z += curPos.z - edit->grabStartHandPos.z;
         rect->yaw = ptWinWrapPi(edit->baseRect.yaw + dYaw);
+        applyEditStickHeight(edit, rect, in, out);
         ptWinClampRect(rect);
         edit->planeY = rect->center.y;
         edit->hasBeamHit = 1;
@@ -833,6 +1208,7 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
     // Corner-1 held drag (controller-on-desk drag or start of two-corner click-click).
     if (edit->mode == PT_EDIT_PLACE_DRAG) {
         Vec3 pt = edit->cornerA;
+        float keepHeight = ptWinClampHeight(edit->baseRect.boxHeight);
         if (in->aimValid && ptWinDeskPointFromAim(in->aimPose, edit->planeY, &pt)) {
             float d = hypotf(pt.x - edit->cornerA.x, pt.z - edit->cornerA.z);
             if (d > edit->maxDragDist) {
@@ -842,6 +1218,7 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
             edit->beamHit = pt;
             if (d >= 0.02f) {
                 ptWinFromTwoCorners(edit->cornerA, pt, edit->refYaw, rect);
+                rect->boxHeight = keepHeight;
                 if (out != NULL) {
                     out->rectChanged = 1;
                 }
@@ -851,6 +1228,7 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
             if (edit->maxDragDist >= PT_WIN_DRAG_COMMIT_DIST_M) {
                 // Dragged out a rectangle on the desk plane: commit cleanly.
                 ptWinFromTwoCorners(edit->cornerA, pt, edit->refYaw, rect);
+                rect->boxHeight = keepHeight;
                 ptWinEditStop(edit, rect, 1);
                 if (out != NULL) {
                     out->rectChanged = 1;
@@ -871,10 +1249,12 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
     // Waiting for second opposite corner click.
     if (edit->mode == PT_EDIT_PLACE_CORNER2) {
         Vec3 pt;
+        float keepHeight = ptWinClampHeight(edit->baseRect.boxHeight);
         if (in->aimValid && ptWinDeskPointFromAim(in->aimPose, edit->planeY, &pt)) {
             edit->hasBeamHit = 1;
             edit->beamHit = pt;
             ptWinFromTwoCorners(edit->cornerA, pt, edit->refYaw, rect);
+            rect->boxHeight = keepHeight;
             if (out != NULL) {
                 out->rectChanged = 1;
             }
@@ -891,11 +1271,14 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
     }
 
     // PT_EDIT_READY: glowing outline + corner handles visible.
-    // Grip grabs and moves; trigger on a corner resizes; trigger elsewhere starts
-    // two-corner / controller-on-desk placement with height from aimPose.position.y.
+    // Thumbstick up/down adjusts box height (0.15-1.0 m); grip grabs and moves;
+    // trigger on a corner resizes; trigger elsewhere starts two-corner /
+    // controller-on-desk placement with height lowered to the controller bottom.
     if (in->uiBlocked) {
         return;
     }
+
+    applyEditStickHeight(edit, rect, in, out);
 
     if (in->gripEdge && in->gripValid && rect->hasRegion) {
         edit->mode = PT_EDIT_GRAB_MOVE;
@@ -935,10 +1318,13 @@ void ptWinEditStep(PtWinEditState* edit, PtWinRect* rect,
             }
             return;
         }
-        // Start two-corner / controller-on-desk placement: capture height plane
-        // from the controller's position at the first press.
+        // Start two-corner / controller-on-desk placement: capture desk plane Y
+        // lowered from controller grip/aim pose down to the controller bottom.
         edit->mode = PT_EDIT_PLACE_DRAG;
-        edit->planeY = in->aimPose.position.y;
+        edit->planeY = ptWinDeskYFromPlacementPose(in->aimPose,
+                                                   in->gripValid, in->gripPose,
+                                                   in->isController, in->leftHand,
+                                                   in->controllerBounds);
         edit->cornerA = (Vec3){
             in->aimPose.position.x, edit->planeY, in->aimPose.position.z
         };

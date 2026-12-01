@@ -951,8 +951,8 @@ public class LocalPlayerXR extends Activity
                             ? XrShared.PT_WIN_FRAME_STAGE : XrShared.PT_WIN_FRAME_LOCAL;
                     r.setPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(),
                             ptCfg.getCenterX(), ptCfg.getCenterY(), ptCfg.getCenterZ(),
-                            ptCfg.getWidth(), ptCfg.getDepth(), ptCfg.getYawRad(),
-                            frameKind);
+                            ptCfg.getWidth(), ptCfg.getDepth(), ptCfg.getBoxHeight(),
+                            ptCfg.getYawRad(), frameKind);
                 }
             }
             lastPaletteRowMask = -1;
@@ -3155,8 +3155,9 @@ public class LocalPlayerXR extends Activity
     @Override
     public void onVrPassthroughWindowChanged(boolean enabled, boolean hasRegion, boolean editing,
                                              float cx, float cy, float cz,
-                                             float width, float depth, float yawRad,
-                                             int frameKind, boolean dirty, boolean commitToast) {
+                                             float width, float depth, float boxHeight,
+                                             float yawRad, int frameKind, boolean dirty,
+                                             boolean commitToast) {
         final XrRenderer r = renderer;
         if (commitToast && r != null) {
             r.showNotice(getString(R.string.vr_palette_pt_window_committed_toast), null);
@@ -3165,7 +3166,7 @@ public class LocalPlayerXR extends Activity
                 ? PassthroughWindowConfig.FRAME_STAGE : PassthroughWindowConfig.FRAME_LOCAL;
         postToPaletteWorker(() -> {
             PassthroughWindowConfig cfg = new PassthroughWindowConfig(
-                    enabled, hasRegion, cx, cy, cz, width, depth, yawRad, refFrame);
+                    enabled, hasRegion, cx, cy, cz, width, depth, boxHeight, yawRad, refFrame);
             ptWindowConfigOnWorker = cfg;
             if (dirty && globalPaletteStore != null) {
                 PaletteStore.savePassthroughWindow(globalPaletteStore, cfg);
