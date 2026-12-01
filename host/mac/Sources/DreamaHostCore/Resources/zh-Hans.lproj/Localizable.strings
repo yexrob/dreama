@@ -39,6 +39,7 @@
 "menu.display.fallback_name" = "显示器 %u";
 "virtual_display.name.2" = "Dreama 屏幕 2";
 "virtual_display.name.3" = "Dreama 屏幕 3";
+"virtual_display.name.n" = "Dreama 屏幕 %u";
 "menu.allow_virtual_displays" = "允许头显创建虚拟屏幕";
 "menu.allow_virtual_displays_unavailable" = "允许头显创建虚拟屏幕（当前系统不支持）";
 

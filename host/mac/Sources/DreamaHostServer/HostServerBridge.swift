@@ -29,6 +29,7 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
                                                 hostCaps: service.hostCaps, stateDirectory: stateDirectory,
                                                 controlPort: port, advertise: advertise)
         configuration.hostCapsProvider = { [weak service] in service?.hostCaps ?? 0 }
+        configuration.hostMaxExtraScreensProvider = { [weak service] in service?.advertisedMaxExtraScreens ?? 0 }
         configuration.logger = DreamaLogBridge()
         if downlinkLossPct > 0 { configuration.linkConditioner = LinkConditioner(dropRate: downlinkLossPct / 100, seed: 11) }
         let server = try DreamaServer(configuration: configuration)

@@ -101,6 +101,20 @@ final class VectorTests: XCTestCase {
     }
 
     func testMultiScreenVectorsV1_1() throws {
+        // HELLO_ACK with multiScreen capability and maxExtraScreens=14
+        let helloAck = ControlMessage.helloAck(HelloAck(
+            version: 1, hostCaps: 0x0000_083f, paired: true, minorVersion: 1,
+            hostId: "h1", hostName: "Mac", hostVersion: "1.1", maxExtraScreens: 14
+        ))
+        let helloAckExpected = hex("""
+            00 00 00 1e 02
+            44 52 4d 48 00 01 00 00 08 3f 01 01
+            00 02 68 31 00 03 4d 61 63 00 03 31 2e 31
+            00 01 0e
+            """)
+        XCTAssertEqual(helloAck.encoded(), helloAckExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.helloAck, payload: helloAck.payload()), helloAck)
+
         // START_STREAM with extraScreens=2, extraScreenFps=30, extraScreenFlags=0
         let start = ControlMessage.startStream(StartStreamRequest(
             videoCodecs: 0x01, audioCodecs: 0x01, flags: 0x03,

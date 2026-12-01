@@ -234,4 +234,37 @@ final class VirtualDisplayManagerTests: XCTestCase {
         XCTAssertTrue(manager.activeDisplays.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
     }
+
+    func testCreatesManyDisplaysStopsOnFirstFailureAndArrangesWithoutOverlap() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = MockVirtualDisplayBackend()
+        backend.mainDisplayBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+
+        // Request 11 extra displays (12 total screens): all 11 created, named Dreama 屏幕 2..12, zero overlap.
+        let slots = manager.createDisplays(count: 11, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(slots.count, 11)
+        XCTAssertEqual(slots[0].name, "Dreama 屏幕 2")
+        XCTAssertEqual(slots[1].name, "Dreama 屏幕 3")
+        XCTAssertEqual(slots[2].name, "Dreama 屏幕 4")
+        XCTAssertEqual(slots[10].name, "Dreama 屏幕 12")
+        let allRects = [backend.mainDisplayBounds] + slots.map(\.bounds)
+        for i in 0..<allRects.count {
+            for j in (i + 1)..<allRects.count {
+                XCTAssertFalse(allRects[i].intersects(allRects[j]),
+                               "rects \(i) (\(allRects[i])) and \(j) (\(allRects[j])) overlap")
+            }
+        }
+
+        // If display #4 fails during creation of 8 displays, stop immediately at 3 created (do not create #5..#8).
+        backend.failScreenIndices = [4]
+        let partial = manager.createDisplays(count: 8, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(partial.map(\.screenIndex), [1, 2, 3])
+        XCTAssertEqual(backend.liveIDs.count, 3)
+
+        manager.destroyAllDisplays()
+        XCTAssertTrue(backend.liveIDs.isEmpty)
+    }
 }

@@ -135,7 +135,7 @@ final class HostMediaSession: @unchecked Sendable {
         queue.async { [self] in
             guard !stopped else { return }
             let screen = f.screenIndex
-            guard Int(screen) < DreamaConstants.maxTotalScreens else { return }
+            guard activeScreens.contains(screen) else { return }
             let now = clock.nowNs()
             if f.isKeyframe {
                 var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
@@ -243,7 +243,7 @@ final class HostMediaSession: @unchecked Sendable {
 
     private func forwardKeyframeRequest(_ r: KeyframeRequest, nowNs: UInt64) {
         let screen = r.screenIndex
-        guard Int(screen) < DreamaConstants.maxTotalScreens else { return }
+        guard activeScreens.contains(screen) else { return }
         var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
         let should = kf.shouldForward(r, nowNs: nowNs)
         keyframeFilters[screen] = kf
@@ -383,7 +383,7 @@ final class HostMediaSession: @unchecked Sendable {
     private func handleNack(_ nack: NackPacket, rxNs: UInt64) {
         updateStats { $0.nacksReceived += 1 }
         guard nack.stream == 1 || (nack.stream == 2 && nack.screenIndex == 0) else { return }
-        guard Int(nack.screenIndex) < DreamaConstants.maxTotalScreens else { return }
+        guard activeScreens.contains(nack.screenIndex) else { return }
         let resend = retransmit.retransmits(for: nack, rttNs: 0, nowNs: rxNs,
                                             minFrameId: nack.stream == 2 ? latestDepthFrameId : nil)
         let type = nack.stream == 1 ? MediaType.video : MediaType.depth

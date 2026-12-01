@@ -38,6 +38,7 @@ public enum L10n {
         case displayFallbackName = "menu.display.fallback_name" // "显示器 %u"
         case virtualDisplayName2 = "virtual_display.name.2"     // "Dreama 屏幕 2"
         case virtualDisplayName3 = "virtual_display.name.3"     // "Dreama 屏幕 3"
+        case virtualDisplayNameN = "virtual_display.name.n"     // "Dreama 屏幕 %u"
         case allowVirtualDisplays = "menu.allow_virtual_displays"
         case allowVirtualDisplaysUnavailable = "menu.allow_virtual_displays_unavailable"
         case permissionScreen = "permission.screen"

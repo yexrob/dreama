@@ -8,8 +8,8 @@ public enum DreamaConstants {
     public static let magic: UInt32 = 0x4452_4D48 // "DRMH"
     public static let protocolVersion: UInt16 = 1
     public static let protocolMinorVersion: UInt8 = 1
-    public static let maxTotalScreens = 3
-    public static let maxExtraScreens = 2
+    /// Wire limit of `extraScreens` (`u8`); runtime limits are discovered on Mac and headset.
+    public static let maxExtraScreensWire: UInt8 = 255
 
     public static let mediaVersion: UInt8 = 1
     public static let directionHostToClient: UInt32 = 1

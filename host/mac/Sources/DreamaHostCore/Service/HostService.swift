@@ -30,6 +30,8 @@ public final class HostService {
         public var maxPendingDepth = 1
         /// Directory for recovery markers (virtual displays). Nil disables marker persistence.
         public var stateDirectory: URL? = nil
+        /// Mac-reported upper bound on extra virtual displays advertised in HELLO_ACK.
+        public var maxExtraScreensLimit: UInt8 = VirtualDisplayManager.defaultAdvertisedMaxExtraScreens
         public init() {}
     }
 
@@ -97,6 +99,11 @@ public final class HostService {
     public var hostCaps: UInt32 {
         HostCapabilities.compute(videoCodecs: videoCodecs, audioCodecs: audioCodecs,
                                  multiScreen: allowVirtualDisplays && virtualDisplayManager.isAvailable)
+    }
+
+    /// Advertised max extra screens for `HELLO_ACK` (`0` when disabled or unavailable).
+    public var advertisedMaxExtraScreens: UInt8 {
+        (allowVirtualDisplays && virtualDisplayManager.isAvailable) ? options.maxExtraScreensLimit : 0
     }
 
     /// UI refresh hook; called on an arbitrary queue.
@@ -312,8 +319,8 @@ public final class HostService {
         let fps = min(max(1, request.fps), 120)
         let primaryInitial = InitialBitrate.kbps(width: size.width, height: size.height, fps: fps, maxKbps: request.maxBitrateKbps)
 
-        // Create requested virtual secondary displays (if allowed & available).
-        let requestedExtras = allowVirtualDisplays ? max(0, min(request.extraScreens, VirtualDisplayManager.maxVirtualDisplays)) : 0
+        // Create as many virtual secondary displays as requested (stopping at the first failure).
+        let requestedExtras = allowVirtualDisplays ? max(0, min(request.extraScreens, Int(UInt8.max))) : 0
         let extraPreset: VirtualDisplayPreset = request.wantsNormalExtraResolution ? .normal1080 : .hidpi1440
         let extraFps = request.extraScreenFps == 60 ? 60 : 30
         var createdSlots: [VirtualDisplaySlot] = []
@@ -329,12 +336,13 @@ public final class HostService {
         }
 
         // When extra screens are active, size the initial aggregate bitrate so primary keeps its
-        // target share (60 %) up to maxBitrateKbps; AIMD adapts the aggregate from there.
+        // target share (60 % up to 3 screens, 40 % beyond) up to maxBitrateKbps; AIMD adapts from there.
         let totalBitrate: UInt32
         if createdSlots.isEmpty {
             totalBitrate = primaryInitial
         } else {
-            let expanded = UInt32((Double(primaryInitial) / BitrateAllocator.primaryShare).rounded())
+            let primaryShare = BitrateAllocator.primaryShare(forTotalScreens: 1 + createdSlots.count)
+            let expanded = UInt32((Double(primaryInitial) / primaryShare).rounded())
             let ceiling = request.maxBitrateKbps > 0 ? request.maxBitrateKbps : expanded
             totalBitrate = max(BitrateAllocator.minTotalKbps, min(ceiling, expanded))
         }
@@ -399,8 +407,17 @@ public final class HostService {
 
         let slotByIndex = Dictionary(uniqueKeysWithValues: createdSlots.map { ($0.screenIndex, $0) })
         if requestedExtras > 0 {
+            var stoppedDueToFailure = false
             for idx in 1...UInt8(requestedExtras) {
+                if stoppedDueToFailure {
+                    if slotByIndex[idx] != nil {
+                        virtualDisplayManager.destroyDisplay(screenIndex: idx)
+                    }
+                    extraSetupInfos.append(ExtraScreenSetupInfo(screenIndex: idx, created: false, videoCodec: 0, fps: 0))
+                    continue
+                }
                 guard let slot = slotByIndex[idx] else {
+                    stoppedDueToFailure = true
                     extraSetupInfos.append(ExtraScreenSetupInfo(screenIndex: idx, created: false, videoCodec: 0, fps: 0))
                     continue
                 }
@@ -452,9 +469,10 @@ public final class HostService {
                         fps: extraFps, displayID: slot.displayID
                     ))
                 } catch {
-                    DreamaLog.warning("depth3d: secondary screen \(idx) encoder unavailable (\(error)), dropping screen",
+                    DreamaLog.warning("depth3d: secondary screen \(idx) encoder unavailable (\(error)); stopping at \(secPipelines.count)/\(requestedExtras)",
                                       category: "service")
                     virtualDisplayManager.destroyDisplay(screenIndex: idx)
+                    stoppedDueToFailure = true
                     extraSetupInfos.append(ExtraScreenSetupInfo(screenIndex: idx, created: false, videoCodec: 0, fps: 0))
                 }
             }
@@ -462,8 +480,17 @@ public final class HostService {
 
         // Re-split bitrate across the actually active screens if any secondary failed to start.
         let activeSecIndices = secPipelines.keys.sorted()
-        split = BitrateAllocator.allocate(totalKbps: totalBitrate, secondaryScreens: activeSecIndices)
-        pipeline.setBitrate(kbps: split[0] ?? totalBitrate)
+        let effectiveTotalBitrate: UInt32
+        if activeSecIndices.isEmpty {
+            effectiveTotalBitrate = primaryInitial
+        } else {
+            let share = BitrateAllocator.primaryShare(forTotalScreens: 1 + activeSecIndices.count)
+            let expanded = UInt32((Double(primaryInitial) / share).rounded())
+            let ceiling = request.maxBitrateKbps > 0 ? request.maxBitrateKbps : expanded
+            effectiveTotalBitrate = max(BitrateAllocator.minTotalKbps, min(ceiling, expanded))
+        }
+        split = BitrateAllocator.allocate(totalKbps: effectiveTotalBitrate, secondaryScreens: activeSecIndices)
+        pipeline.setBitrate(kbps: split[0] ?? effectiveTotalBitrate)
         for idx in activeSecIndices {
             secPipelines[idx]?.setBitrate(kbps: split[idx] ?? BitrateAllocator.minSecondaryKbps)
         }
@@ -476,7 +503,7 @@ public final class HostService {
             self.secondaryPipelines = secPipelines
             self.secondarySources = secSources
             self.screenDisplayMap = displayMap
-            self.totalTargetBitrateKbps = totalBitrate
+            self.totalTargetBitrateKbps = effectiveTotalBitrate
             self.pipelineGeneration = generation
             self.source = source
             self.streamInfoValue = info
@@ -491,7 +518,7 @@ public final class HostService {
             secPipelines[idx]?.start()
         }
         if model == nil, depth != nil { loadModel() }
-        DreamaLog.info("depth3d: stream started: \(size.width)x\(size.height)@\(fps) \(pipeline.videoCodec) \(totalBitrate) kbps, "
+        DreamaLog.info("depth3d: stream started: \(size.width)x\(size.height)@\(fps) \(pipeline.videoCodec) \(effectiveTotalBitrate) kbps, "
                        + "extraScreens=\(activeSecIndices.count)/\(requestedExtras)@\(extraFps)fps, "
                        + "depth \(depth.map { "\($0.width)x\($0.height)" } ?? "off"), "
                        + "audio \(audio?.description ?? "off"), aligned \(request.aligned)", category: "service")
@@ -501,7 +528,7 @@ public final class HostService {
         let encoder = pipeline.audioEncoder
         return .success(StreamSetupInfo(
             videoCodec: pipeline.videoCodec.rawValue, audioCodec: audio?.rawValue ?? 0,
-            width: size.width, height: size.height, fps: fps, initialBitrateKbps: totalBitrate,
+            width: size.width, height: size.height, fps: fps, initialBitrateKbps: effectiveTotalBitrate,
             displayWidth: display.width, displayHeight: display.height,
             audioSampleRate: encoder?.sampleRate ?? 48_000, audioChannels: encoder?.channels ?? 2,
             audioFrameSamples: encoder?.frameSamples ?? 0,

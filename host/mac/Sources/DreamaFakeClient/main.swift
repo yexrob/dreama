@@ -242,7 +242,7 @@ func run() async throws -> Int32 {
     let width = try args.int("--width", 1920), height = try args.int("--height", 1080), fps = try args.int("--fps", 60)
     let (depthW, depthH) = try args.size("--depth-size", (512, 288))
     let depthOn = args.string("--depth", "on") != "off"
-    let extraScreens = max(0, min(2, try args.int("--extra-screens", 0)))
+    let extraScreens = max(0, min(Int(UInt8.max), try args.int("--extra-screens", 0)))
     let extraFps = try args.int("--extra-fps", 30)
     let extraNormal = args.flags.contains("--extra-normal")
     let aligned = args.flags.contains("--aligned")

@@ -9,6 +9,10 @@ public struct ServerConfiguration {
     public var hostCaps: UInt32
     /// Optional dynamic capability provider (evaluated on every HELLO so runtime toggles take effect).
     public var hostCapsProvider: (@Sendable () -> UInt32)?
+    /// Mac-reported max extra virtual screens advertised in `HELLO_ACK` (`0` = no fixed Mac-side cap).
+    public var maxExtraScreens: UInt8 = 0
+    /// Optional dynamic provider for `maxExtraScreens` (evaluated on every HELLO).
+    public var hostMaxExtraScreensProvider: (@Sendable () -> UInt8)?
     public var stateDirectory: URL
     public var advertise: Bool = true
 

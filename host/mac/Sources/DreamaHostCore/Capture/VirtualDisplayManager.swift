@@ -288,10 +288,12 @@ public struct VirtualDisplayRecoveryMarker: Codable, Equatable, Sendable {
 }
 
 /// Manages lifecycle, macOS display arrangement, and crash-recovery markers for Dreama's virtual screens
-/// (`Dreama 屏幕 2` to the right of the streamed display, `Dreama 屏幕 3` to the left).
+/// (`Dreama 屏幕 2`, `Dreama 屏幕 3`, `Dreama 屏幕 4`, …).
 public final class VirtualDisplayManager: @unchecked Sendable {
     public static let dreamaVendorID: UInt32 = 0xD3D0
-    public static let maxVirtualDisplays = 2
+    /// Practical advertised ceiling on macOS; actual creation tries up to the requested `u8` count
+    /// and stops cleanly at the first runtime failure.
+    public static let defaultAdvertisedMaxExtraScreens: UInt8 = 15
     public static let recoveryFileName = "virtual-displays-recovery.json"
 
     private struct ManagedDisplay {
@@ -345,49 +347,92 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         lock.withLock { managed[screenIndex]?.slot.displayID }
     }
 
-    /// Localized display name for a virtual screen index (1 -> 「Dreama 屏幕 2」, 2 -> 「Dreama 屏幕 3」).
+    /// Localized display name for a virtual screen index (1 -> 「Dreama 屏幕 2」, 2 -> 「Dreama 屏幕 3」, …).
     public static func displayName(for screenIndex: UInt8) -> String {
         switch screenIndex {
         case 1: return L10n.text(.virtualDisplayName2)
         case 2: return L10n.text(.virtualDisplayName3)
-        default: return L10n.format(.displayFallbackName, UInt32(screenIndex + 1))
+        default: return L10n.format(.virtualDisplayNameN, UInt32(screenIndex) + 1)
         }
     }
 
-    /// Pure geometry helper: places screen 2 (`screenIndex = 1`) immediately to the right of `mainBounds`
-    /// and screen 3 (`screenIndex = 2`) immediately to the left, vertically centered on `mainBounds`.
+    /// Pure geometry helper: arranges any number of virtual displays around `mainBounds` with zero
+    /// overlap and touching edges, matching the VR multi-screen layout:
+    /// - Screen 1 right of primary, Screen 2 left of primary (row 0)
+    /// - Screens 3, 4, 5 above primary (row +1: center, right, left; macOS negative Y)
+    /// - Screens 6, 7, 8 below primary (row -1: center, right, left; macOS positive Y)
+    /// - Additional screens extend rows 0, +1, -1 outward alternating right / left.
     public static func computeArrangement(mainBounds: CGRect,
                                           displays: [(screenIndex: UInt8, displayID: CGDirectDisplayID, size: CGSize)])
         -> [(displayID: CGDirectDisplayID, origin: CGPoint)] {
+        let sorted = displays.sorted(by: { $0.screenIndex < $1.screenIndex })
         var origins: [(displayID: CGDirectDisplayID, origin: CGPoint)] = []
-        for item in displays.sorted(by: { $0.screenIndex < $1.screenIndex }) {
-            let y = (mainBounds.minY + (mainBounds.height - item.size.height) * 0.5).rounded()
-            let x: CGFloat
-            switch item.screenIndex {
-            case 1:
-                // Screen 2: right of primary display
-                x = mainBounds.maxX.rounded()
-            case 2:
-                // Screen 3: left of primary display
-                x = (mainBounds.minX - item.size.width).rounded()
-            default:
-                continue
+        var rowRightX: [Int: CGFloat] = [0: mainBounds.maxX]
+        var rowLeftX: [Int: CGFloat] = [0: mainBounds.minX]
+        var rowCount: [Int: Int] = [0: 1] // primary occupies slot 0 of row 0
+        // Base row order: main row (0) up to 3 displays, then above (+1) up to 3, then below (-1) up to 3,
+        // then extend outward alternating across rows 0, +1, -1.
+        let primaryRowOrder = [0, 1, -1]
+        var overflowCycle = 0
+
+        for item in sorted where item.screenIndex > 0 {
+            let row: Int
+            if (rowCount[0] ?? 0) < 3 {
+                row = 0
+            } else if (rowCount[1] ?? 0) < 3 {
+                row = 1
+            } else if (rowCount[-1] ?? 0) < 3 {
+                row = -1
+            } else {
+                row = primaryRowOrder[overflowCycle % primaryRowOrder.count]
+                overflowCycle += 1
             }
+
+            let countInRow = rowCount[row] ?? 0
+            let y: CGFloat
+            switch row {
+            case 0:
+                y = (mainBounds.minY + (mainBounds.height - item.size.height) * 0.5).rounded()
+            case 1:
+                y = (mainBounds.minY - item.size.height).rounded()
+            default:
+                y = mainBounds.maxY.rounded()
+            }
+
+            let x: CGFloat
+            if countInRow == 0 {
+                // First display in an upper/lower row sits centered directly above/below primary.
+                let cx = (mainBounds.minX + (mainBounds.width - item.size.width) * 0.5).rounded()
+                x = cx
+                rowLeftX[row] = cx
+                rowRightX[row] = cx + item.size.width
+            } else if countInRow % 2 == 1 {
+                // Odd index in row -> right side
+                let rx = (rowRightX[row] ?? mainBounds.maxX).rounded()
+                x = rx
+                rowRightX[row] = rx + item.size.width
+            } else {
+                // Even index in row -> left side
+                let lx = ((rowLeftX[row] ?? mainBounds.minX) - item.size.width).rounded()
+                x = lx
+                rowLeftX[row] = lx
+            }
+            rowCount[row] = countInRow + 1
             origins.append((displayID: item.displayID, origin: CGPoint(x: x, y: y)))
         }
         return origins
     }
 
-    /// Creates `count` (0..2) virtual displays arranged left/right of `mainDisplayID`.
+    /// Creates up to `count` (`u8`) virtual displays arranged around `mainDisplayID`.
     /// Existing virtual displays are destroyed first. If the API is unavailable or creation fails for a
-    /// screen, that screen is omitted without throwing so primary streaming continues unaffected.
+    /// screen, stops immediately and keeps the displays that succeeded so primary streaming is unaffected.
     @discardableResult
     public func createDisplays(count: Int,
                                preset: VirtualDisplayPreset = .hidpi1440,
                                relativeTo mainDisplayID: CGDirectDisplayID,
                                onTerminated: @escaping @Sendable (UInt8) -> Void = { _ in }) -> [VirtualDisplaySlot] {
         destroyAllDisplays()
-        let wanted = max(0, min(count, Self.maxVirtualDisplays))
+        let wanted = max(0, min(count, Int(UInt8.max)))
         guard wanted > 0 else { return [] }
         guard backend.isAvailable else {
             DreamaLog.warning("depth3d: CGVirtualDisplay API unavailable on this macOS runtime", category: "display")
@@ -405,8 +450,11 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             guard let handle = backend.createDisplay(config: config, onTerminated: { [weak self] in
                 self?.handleDisplayTerminated(screenIndex: idx, forward: onTerminated)
             }) else {
-                DreamaLog.warning("depth3d: failed to create virtual display screen=\(idx) name=\(name)", category: "display")
-                continue
+                DreamaLog.warning(
+                    "depth3d: failed to create virtual display screen=\(idx) name=\(name); stopping at \(created.count)/\(wanted)",
+                    category: "display"
+                )
+                break
             }
             let rawBounds = backend.displayBounds(handle.displayID)
             let effectiveSize = (rawBounds.width > 0 && rawBounds.height > 0) ? rawBounds.size : preset.fallbackLogicalSize

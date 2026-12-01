@@ -112,7 +112,7 @@ public enum ClientCaps {
     public static let depthKind1: UInt32 = 1 << 6
     public static let sendsInput: UInt32 = 1 << 7
     public static let sbs: UInt32 = 1 << 8
-    /// Protocol v1.1: supports up to 2 extra virtual screens alongside the primary display.
+    /// Protocol v1.1: supports extra virtual screens alongside the primary display.
     public static let multiScreen: UInt32 = 1 << 9
 }
 
@@ -146,23 +146,43 @@ public struct HelloAck: Equatable, Sendable {
     public var hostId: String
     public var hostName: String
     public var hostVersion: String
+    /// Protocol v1.1: Mac-reported max extra virtual screens (`0` = no Mac-side upper cap / unavailable).
+    /// Encoded in a trailing length-checked block (`u16 extLen`, `u8 maxExtraScreens`) whenever
+    /// `minorVersion >= 1 && (hostCaps & HostCaps.multiScreen) != 0`.
+    public var maxExtraScreens: UInt8
 
     public init(magic: UInt32 = DreamaConstants.magic, version: UInt16, hostCaps: UInt32, paired: Bool,
-                minorVersion: UInt8 = 0, hostId: String, hostName: String, hostVersion: String) {
+                minorVersion: UInt8 = 0, hostId: String, hostName: String, hostVersion: String,
+                maxExtraScreens: UInt8 = 0) {
         self.magic = magic; self.version = version; self.hostCaps = hostCaps; self.paired = paired
         self.minorVersion = minorVersion; self.hostId = hostId; self.hostName = hostName; self.hostVersion = hostVersion
+        self.maxExtraScreens = maxExtraScreens
     }
 
     func encode(_ w: inout ByteWriter) {
         w.u32(magic); w.u16(version); w.u32(hostCaps); w.u8(paired ? 1 : 0); w.u8(minorVersion)
         w.string(hostId); w.string(hostName); w.string(hostVersion)
+        if minorVersion >= 1 && (hostCaps & HostCaps.multiScreen) != 0 {
+            w.u16(1)
+            w.u8(maxExtraScreens)
+        }
     }
 
     static func decode(_ r: inout ByteReader) throws -> HelloAck {
         let magic = try r.u32(), version = try r.u16(), caps = try r.u32(), paired = try r.u8()
         let minor = try r.u8()
+        let hostId = try r.string(), hostName = try r.string(), hostVersion = try r.string()
+        var maxExtra: UInt8 = 0
+        if minor >= 1 && (caps & HostCaps.multiScreen) != 0 {
+            let extLen = Int(try r.u16())
+            guard extLen >= 1, r.remaining >= extLen else {
+                throw WireError.invalidField("HELLO_ACK multiScreen extLen \(extLen)")
+            }
+            maxExtra = try r.u8()
+            if extLen > 1 { _ = try r.raw(extLen - 1) }
+        }
         return HelloAck(magic: magic, version: version, hostCaps: caps, paired: paired == 1, minorVersion: minor,
-                        hostId: try r.string(), hostName: try r.string(), hostVersion: try r.string())
+                        hostId: hostId, hostName: hostName, hostVersion: hostVersion, maxExtraScreens: maxExtra)
     }
 }
 
@@ -226,7 +246,7 @@ public struct StartStreamRequest: Equatable, Sendable {
     public var depthFps: UInt16
     public var depthKind: UInt8
     public var depthCodec: UInt8
-    /// Protocol v1.1: requested extra virtual displays (0..2; byte 26).
+    /// Protocol v1.1: requested extra virtual displays (`u8`, 0..255; byte 26).
     public var extraScreens: UInt8
     /// Protocol v1.1: requested secondary screen fps (0 = default 30, or 30/60; byte 27).
     public var extraScreenFps: UInt8

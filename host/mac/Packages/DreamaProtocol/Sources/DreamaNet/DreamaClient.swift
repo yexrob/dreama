@@ -211,7 +211,7 @@ public final class DreamaClient: @unchecked Sendable {
         init(started: StreamStarted, cipher: MediaCipher, socket: UDPSocket, target: SocketAddress, tuning: ReceiverTuning, now: UInt64) {
             self.started = started; self.cipher = cipher; self.socket = socket; self.target = target; self.tuning = tuning
             var v: [UInt8: VideoReceiver] = [0: VideoReceiver(screenIndex: 0, tuning: tuning)]
-            for s in started.setup.extraScreens where s.created && Int(s.screenIndex) < DreamaConstants.maxTotalScreens {
+            for s in started.setup.extraScreens where s.created && s.screenIndex > 0 {
                 v[s.screenIndex] = VideoReceiver(screenIndex: s.screenIndex, tuning: tuning)
             }
             videos = v
@@ -221,7 +221,6 @@ public final class DreamaClient: @unchecked Sendable {
         }
 
         func videoReceiver(for screenIndex: UInt8) -> VideoReceiver? {
-            guard Int(screenIndex) < DreamaConstants.maxTotalScreens else { return nil }
             if let existing = videos[screenIndex] { return existing }
             let created = VideoReceiver(screenIndex: screenIndex, tuning: tuning)
             videos[screenIndex] = created

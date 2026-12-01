@@ -1,6 +1,6 @@
 # Dreama Host 串流约定（v1.1）
 
-Dreama Host 是 Dreama 自己的 Mac 串流主机：截取 Mac 的主屏幕（v1.1 起可选外加 1–2 块虚拟副屏）和系统声音，用 VideoToolbox 实时编码成 HEVC（不支持时用 H.264），主屏画面送进 Core ML 上的 Depth Anything V2 Small（Apache-2.0，只用 Small）算深度，视频、深度、声音一起发给头显；头显把手柄或手势射线变成 Mac 上的鼠标和键盘输入发回去。Mac 端不依赖任何第三方串流服务。
+Dreama Host 是 Dreama 自己的 Mac 串流主机：截取 Mac 的主屏幕（v1.1 起可选外加多块虚拟副屏）和系统声音，用 VideoToolbox 实时编码成 HEVC（不支持时用 H.264），主屏画面送进 Core ML 上的 Depth Anything V2 Small（Apache-2.0，只用 Small）算深度，视频、深度、声音一起发给头显；头显把手柄或手势射线变成 Mac 上的鼠标和键盘输入发回去。Mac 端不依赖任何第三方串流服务。
 
 头显上原有的电脑串流（GameStream 协议，给 Windows / Linux 电脑用）保持不变，与本约定无关。Mac 伴侣应用 Dreama Host（`host/`，原名 depth3d Host；`docs/specs/host-protocol.md`，目前内置第三方串流引擎）也不受影响。本约定的 Mac 端参考实现（`host/mac/`）目前是独立应用，对外叫「Dreama Host 串流预览版」，在头显上验证通过后会并入伴侣应用 Dreama Host，替换它的串流引擎；协议名、mDNS 服务类型和 bundle id 都不随预览版改名。在那之前两者是不同的程序，用不同的 mDNS 服务类型和端口，可以并存。
 
@@ -57,7 +57,7 @@ Mac：ScreenCaptureKit（屏幕 + 系统声音）
 | 阶段 | 内容 | 本约定中的位置 |
 |---|---|---|
 | 1（v1.0） | 视频、声音、输入；Mac 出原始相对深度（kind 0），头显照旧做归一化、时间平滑、台标保护、自动会聚、切镜检测 | 全文 |
-| 1.1（本版，向后兼容 v1.0） | 多虚拟副屏（`multiScreen` 能力位，最多 3 屏）：副屏创建/配置、按屏分片/NACK/关键帧路由、跨屏指针输入、会话中副屏失效通知 | `HELLO` / `HELLO_ACK` 能力位、`START_STREAM` / `STREAM_STARTED`、`SCREEN_STATUS`（0x16）、`REQUEST_KEYFRAME_SCREEN`（0x17）、`POINTER_MOVE_SCREEN`（0x47）、媒体包 `NACK_SCREEN`（0x15）/`KEYFRAME_REQUEST_SCREEN`（0x16）与分片头字节 13 |
+| 1.1（本版，向后兼容 v1.0） | 多虚拟副屏（`multiScreen` 能力位，无固定 3 屏上限，按 Mac 与头显实际运行时上限决定）：副屏创建/配置、按屏分片/NACK/关键帧路由、跨屏指针输入、会话中副屏失效通知 | `HELLO` / `HELLO_ACK` 能力位与 `maxExtraScreens`、`START_STREAM` / `STREAM_STARTED`、`SCREEN_STATUS`（0x16）、`REQUEST_KEYFRAME_SCREEN`（0x17）、`POINTER_MOVE_SCREEN`（0x47）、媒体包 `NACK_SCREEN`（0x15）/`KEYFRAME_REQUEST_SCREEN`（0x16）与分片头字节 13 |
 | 2 | 深度后处理挪到 Mac，Mac 出已后处理的深度（kind 1），头显只做每只眼的形变；会聚、强度滑杆传给 Mac | `kind=1`、Mac 能力位 8–10、`SET_STREAM_PARAMS` 的 `convergence` / `strength`、控制消息 `0x50–0x5F` |
 | 3 | Mac 端插帧；Mac 直接渲染左右并排（SBS）画面 | Mac 能力位 16–17、`START_STREAM` 标志位 4–5、控制消息 `0x60–0x6F`、媒体包类型 `0x30–0x3F` |
 
@@ -163,8 +163,10 @@ TCP 连接，TLS 1.3 优先（最低 1.2），双方都必须出示证书（Mac 
 | `hostId` | string | 同 TXT 的 `id` |
 | `hostName` | string | 电脑名 |
 | `hostVersion` | string | Dreama Host 版本号 |
+| `multiScreenExtLength` | u16（仅 `minorVersion ≥ 1` 且 `hostCaps.bit11 = 1` 时存在） | 紧随其后的多屏能力扩展字节数（≥ 1），接收方须校验剩余字节 ≥ 该长度并忽略块内多余字节 |
+| `maxExtraScreens` | u8（块内第 0 字节） | Mac 报告的最大额外虚拟屏数量（`0` 表示 Mac 不设固定上限，由头显与运行时决定；`1..255` 表示上限），头显实际可选上限为 `min(1 + maxExtraScreens, 头显 swapchain 预算上限)` |
 
-Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = kind 0 深度，6 = 接受输入（且已有辅助功能权限时 `STATUS` 会报告），7 = 多屏选择（已有物理屏）；8 = kind 1 深度（阶段 2），9 = 接受 `convergence` / `strength`（阶段 2），10 = 深度帧标志里给出切镜（阶段 2），11 = 支持创建多虚拟副屏且用户已允许（`multiScreen`，v1.1）；16 = 插帧（阶段 3），17 = SBS 画面（阶段 3）。仅当双方都置位 `multiScreen` 时启用多屏扩展，否则双方严格保持 v1.0 行为。
+Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = kind 0 深度，6 = 接受输入（且已有辅助功能权限时 `STATUS` 会报告），7 = 多屏选择（已有物理屏）；8 = kind 1 深度（阶段 2），9 = 接受 `convergence` / `strength`（阶段 2），10 = 深度帧标志里给出切镜（阶段 2），11 = 支持创建多虚拟副屏且用户已允许（`multiScreen`，v1.1）；16 = 插帧（阶段 3），17 = SBS 画面（阶段 3）。仅当双方都置位 `multiScreen` 时启用多屏扩展，否则双方严格保持 v1.0 行为。v1.0 头显收到 v1.1 `HELLO_ACK` 时忽略末尾扩展字节。
 
 ## 配对
 
@@ -235,7 +237,7 @@ Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 =
 | `depthFps` | u16 | 深度帧率上限，0 = 尽量每帧都算 |
 | `depthKind` | u8 | 0 或 1（阶段 2） |
 | `depthCodec` | u8 | 0 = `NONE`，1 = `DEFLATE_UP` |
-| `extraScreens` | u8 | v1.1（原 `reserved2` 第 0 字节）：请求的额外虚拟副屏数 `0..2`；未协商 `multiScreen` 时必须视为 0 |
+| `extraScreens` | u8 | v1.1（原 `reserved2` 第 0 字节）：请求的额外虚拟副屏数（u8，无固定 3 屏上限，按需创建并在首个失败处停止）；未协商 `multiScreen` 时必须视为 0 |
 | `extraScreenFps` | u8 | v1.1（原 `reserved2` 第 1 字节）：副屏目标帧率，`0` = 默认 30，可选 `30` 或 `60` |
 | `extraScreenFlags` | u8 | v1.1（原 `reserved2` 第 2 字节）：bit0 = 普通分辨率（1920×1080 @ 1x，默认 0 为 2560×1440 HiDPI），其余为 0 |
 | `reserved3` | u8 | 0（原 `reserved2` 第 3 字节） |
@@ -266,7 +268,7 @@ Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 =
 | `depthCodec` | u8 | |
 | `audioConfig` | bytes | 解码器配置：Opus 为 `OpusHead`（RFC 7845 §5.1，注意其中的多字节字段按 RFC 是**小端**），AAC 为 AudioSpecificConfig；无声音时长度 0 |
 | `extraBlockLength` | u16（仅 `flags.bit0 = 1` 时存在） | 紧随其后的多屏描述块字节数，接收方必须校验剩余字节 ≥ `extraBlockLength` 且 `extraBlockLength ≥ 1 + screenCount × 16` |
-| `extraScreens` | 块内容（仅 `flags.bit0 = 1` 时存在） | u8 `screenCount`，后接 `screenCount` 条 16 字节记录：u8 `screenIndex`（1 = 屏幕 2 右侧，2 = 屏幕 3 左侧）、u8 `screenFlags`（bit0 = `created`，1 表示创建并启动成功，0 表示失败/不可用）、u8 `videoCodec`（1 HEVC，2 H.264，0 无）、u8 `fps`、u16 `width`、u16 `height`、u32 `displayWidth`、u32 `displayHeight` |
+| `extraScreens` | 块内容（仅 `flags.bit0 = 1` 时存在） | u8 `screenCount`（任意长度 0..255），后接 `screenCount` 条 16 字节记录：u8 `screenIndex`（1 = 屏幕 2，2 = 屏幕 3，依此类推）、u8 `screenFlags`（bit0 = `created`，1 表示创建并启动成功，0 表示失败/停止创建）、u8 `videoCodec`（1 HEVC，2 H.264，0 无）、u8 `fps`、u16 `width`、u16 `height`、u32 `displayWidth`、u32 `displayHeight` |
 
 单屏或未协商 `multiScreen` 时 `flags = 0` 且不追加任何字节，与 v1.0 逐字节一致。Mac 发出 `STREAM_STARTED` 后开始等头显的 UDP 包（见「媒体通道」）。
 
@@ -276,7 +278,7 @@ Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 =
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `screenIndex` | u8 | 副屏编号（1 或 2） |
+| `screenIndex` | u8 | 副屏编号（1..255） |
 | `state` | u8 | 0 = 不可用/已移除，1 = 活跃 |
 | `reason` | u8 | 0 = 显示器已移除，1 = 截屏失败，2 = 编码失败 |
 
@@ -367,7 +369,7 @@ Mac 状态变化时发，串流中至少每 1 s 一条。
 | 8 | `fragIndex` | u16 | 本帧第几片，从 0 开始 |
 | 10 | `fragCount` | u16 | 本帧共几片 |
 | 12 | `frameFlags` | u8 | bit0 关键帧（IDR），bit1 这是重传，bit2 本帧带参数集，bit3 这一帧会有对应的深度（只在主屏 `VIDEO` 里），其余为 0 |
-| 13 | `screenIndex` | u8 | v1.1（原 `reserved`）：`0` = 主屏，`1` = 虚拟屏幕 2（右侧），`2` = 虚拟屏幕 3（左侧）；`DEPTH` 恒为 `0` |
+| 13 | `screenIndex` | u8 | v1.1（原 `reserved`）：`0` = 主屏，`1..255` = 虚拟屏幕 2、3、…；`DEPTH` 恒为 `0` |
 | 14 | `reserved2` | u16 | 0 |
 | 16 | `captureTimeNs` | u64 | 这一帧画面被截下的时刻，Mac 时钟；取截屏帧时间戳与它到达 Mac 程序的时刻中较早的一个（截屏时间戳有时是未来的显示时刻） |
 | 24 | `hostDelayUs` | u32 | `VIDEO`：从截屏到本帧第一片交给网络的微秒数；`DEPTH`：从截屏到深度算完的微秒数 |
@@ -387,7 +389,7 @@ Mac 状态变化时发，串流中至少每 1 s 一条。
 
 - `UDP_HELLO`（4 字节，u32 `sessionId`）：收到 `STREAM_STARTED` 后每 100 ms 发一次，直到收到第一个媒体包；它让 Mac 知道往哪里发。
 - `NACK`（0x11，主屏 `screenIndex = 0`）：u8 `stream`（1 视频，2 深度），u8 `count`（1–64），然后 `count` 个（u32 `firstSeq`，u16 `n`）表示缺 `firstSeq .. firstSeq+n−1`。
-- `NACK_SCREEN`（0x15，v1.1 按屏重传请求）：u8 `stream`（1 视频；2 深度仅允许 `screenIndex = 0`），u8 `screenIndex`（0..2），u8 `count`（1–64），后接 `count` 个（u32 `firstSeq`，u16 `n`）。
+- `NACK_SCREEN`（0x15，v1.1 按屏重传请求）：u8 `stream`（1 视频；2 深度仅允许 `screenIndex = 0`），u8 `screenIndex`（0..255），u8 `count`（1–64），后接 `count` 个（u32 `firstSeq`，u16 `n`）。
 - `FEEDBACK`（每 100 ms 一个，最小 32 字节）：
 
   | 字段 | 类型 | 说明 |
@@ -471,7 +473,7 @@ Mac 状态变化时发，串流中至少每 1 s 一条。
 | `0x44` | `KEY` | u16 `vk`（Windows 虚拟键码，例如 `0x0D` 回车、`0x25` 左方向键、`0x41` A），u8 `down`，u8 `modifiers`（同下） |
 | `0x45` | `TEXT` | string：直接输入的文字（输入法在头显上完成，Mac 按 Unicode 注入） |
 | `0x46` | `MODIFIERS` | u8 `modifiers`：此后一直按住的修饰键（bit0 Ctrl，bit1 Shift，bit2 Alt，bit3 Win），不在其中的一律抬起 |
-| `0x47` | `POINTER_MOVE_SCREEN`（v1.1，最小 5 字节） | u8 `screen`（0 主屏，1 副屏 2，2 副屏 3），u16 `x`，u16 `y`：在对应屏幕全局矩形上的绝对位置，0..65535 映射到该屏幕左上到右下 |
+| `0x47` | `POINTER_MOVE_SCREEN`（v1.1，最小 5 字节） | u8 `screen`（0 主屏，1..255 虚拟副屏 2、3、…），u16 `x`，u16 `y`：在对应屏幕全局矩形上的绝对位置，0..65535 映射到该屏幕左上到右下 |
 
 - 键码选 Windows 虚拟键码，是因为头显的虚拟键盘本来就产生它；Mac 映射到自己的键码，Alt 对应 Option，Win 对应 Command。没有对应键的直接丢弃。
 - 头显把指针移动合并到最多 120 次/秒。
@@ -633,6 +635,15 @@ DEFLATE   = 63 e0 e2 e2 62 05 82 5f 1f d3 65 01   （zlib 级别 6 的输出；�
 ```
 
 ### 多屏扩展（v1.1）
+
+`HELLO_ACK`（v1.1，`hostCaps=0x0000083f` 置位 `multiScreen`，`paired=1`，`minorVersion=1`，`hostId="h1"`，`hostName="Mac"`，`hostVersion="1.1"`，尾部扩展块 `extLen=1`、`maxExtraScreens=14`）：
+
+```
+00 00 00 1e 02
+44 52 4d 48 00 01 00 00 08 3f 01 01
+00 02 68 31 00 03 4d 61 63 00 03 31 2e 31
+00 01 0e
+```
 
 `START_STREAM`（HEVC + Opus，`flags=0x03`，1920×1080@60，40000 kbps，512×288@30 深度，`extraScreens=2`，`extraScreenFps=30`，`extraScreenFlags=0`）：
 

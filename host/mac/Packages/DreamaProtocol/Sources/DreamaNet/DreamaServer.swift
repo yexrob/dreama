@@ -598,9 +598,13 @@ public final class DreamaServer: @unchecked Sendable {
         p.clientCaps = h.clientCaps
         let hostCaps = configuration.hostCapsProvider?() ?? configuration.hostCaps
         p.advertisedHostCaps = hostCaps
+        let maxExtra: UInt8 = (hostCaps & HostCaps.multiScreen) != 0
+            ? (configuration.hostMaxExtraScreensProvider?() ?? configuration.maxExtraScreens)
+            : 0
         let ack = HelloAck(version: DreamaConstants.protocolVersion, hostCaps: hostCaps, paired: isPaired(p),
                            minorVersion: DreamaConstants.protocolMinorVersion,
-                           hostId: identity.hostId, hostName: configuration.hostName, hostVersion: configuration.hostVersion)
+                           hostId: identity.hostId, hostName: configuration.hostName, hostVersion: configuration.hostVersion,
+                           maxExtraScreens: maxExtra)
         p.conn.send(.helloAck(ack))
         if isPaired(p) { p.conn.send(.status(status)) }
     }
@@ -741,8 +745,6 @@ public final class DreamaServer: @unchecked Sendable {
             effectiveReq.extraScreens = 0
             effectiveReq.extraScreenFps = 0
             effectiveReq.extraScreenFlags = 0
-        } else if effectiveReq.extraScreens > UInt8(DreamaConstants.maxExtraScreens) {
-            effectiveReq.extraScreens = UInt8(DreamaConstants.maxExtraScreens)
         }
         let generation = nextGeneration
         nextGeneration += 1

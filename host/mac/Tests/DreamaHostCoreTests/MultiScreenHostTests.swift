@@ -125,6 +125,22 @@ final class MultiScreenHostTests: XCTestCase {
         XCTAssertEqual(BitrateAllocator.allocate(totalKbps: 20_000, secondaryScreens: [1, 2]),
                        [0: 12_000, 1: 4_000, 2: 4_000])
 
+        // 4 screens (beyond 3) -> primary keeps 40 %, remaining 60 % split evenly across 3 secondaries (20 % each)
+        XCTAssertEqual(BitrateAllocator.allocate(totalKbps: 40_000, secondaryScreens: [1, 2, 3]),
+                       [0: 16_000, 1: 8_000, 2: 8_000, 3: 8_000])
+
+        // 6 screens -> primary keeps 40 % (16_000), 5 secondaries split 24_000 evenly (4_800 each)
+        XCTAssertEqual(BitrateAllocator.allocate(totalKbps: 40_000, secondaryScreens: [1, 2, 3, 4, 5]),
+                       [0: 16_000, 1: 4_800, 2: 4_800, 3: 4_800, 4: 4_800, 5: 4_800])
+
+        // 12 screens -> primary keeps 40 % (16_000), 11 secondaries split 24_000 evenly (2_181 each)
+        let twelve = BitrateAllocator.allocate(totalKbps: 40_000, secondaryScreens: Array(1...11))
+        XCTAssertEqual(twelve[0], 16_000)
+        XCTAssertGreaterThanOrEqual(Double(twelve[0]!) / 40_000.0, 0.40)
+        for s: UInt8 in 1...11 {
+            XCTAssertEqual(twelve[s], 2_181)
+        }
+
         // Low floor clamping never drops below per-screen floors
         let low = BitrateAllocator.allocate(totalKbps: 2_000, secondaryScreens: [1, 2])
         XCTAssertGreaterThanOrEqual(low[0] ?? 0, BitrateAllocator.minPrimaryKbps)

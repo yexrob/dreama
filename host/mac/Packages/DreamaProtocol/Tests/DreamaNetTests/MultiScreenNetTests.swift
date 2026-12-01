@@ -152,6 +152,50 @@ final class MultiScreenNetTests: XCTestCase {
         XCTAssertFalse(log.video.filter { $0.screenIndex == 1 }.isEmpty)
     }
 
+    func testManyScreensBeyondThreeAndAdvertisedMaxExtraScreens() async throws {
+        // Request 5 extra screens (6 total screens) with partial failure on screen 5 (created=false).
+        let extras: [ExtraScreenInfo] = [
+            ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 2, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 3, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 4, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 5, created: false, videoCodec: 0, fps: 0,
+                            width: 0, height: 0, displayWidth: 0, displayHeight: 0),
+        ]
+        let (server, delegate, client, _, dir) = try await pairAndConnect(
+            hostCaps: HostCaps.hevc | HostCaps.multiScreen,
+            clientCaps: ClientCaps.hevc | ClientCaps.multiScreen,
+            extraSetup: extras
+        )
+        defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+
+        let started = try await client.startStream(StartStreamRequest(extraScreens: 5, extraScreenFps: 30))
+        XCTAssertEqual(delegate.startRequests.last?.extraScreens, 5)
+        XCTAssertEqual(started.setup.extraScreens.count, 5)
+        XCTAssertEqual(started.setup.extraScreens.filter(\.created).map(\.screenIndex), [1, 2, 3, 4])
+
+        assertTrue(await eventually(3) {
+            (0...4).allSatisfy { (delegate.keyframeRequestsByScreen[UInt8($0)] ?? 0) >= 1 }
+        })
+        XCTAssertNil(delegate.keyframeRequestsByScreen[5], "uncreated screen 5 must not get keyframe requests")
+
+        for screen: UInt8 in 0...4 {
+            let bytes = frameBytes(frameId: 1, size: 2200, salt: UInt32(screen) * 700)
+            server.submitVideo(VideoFrameOut(screenIndex: screen, frameId: 1,
+                                             captureTimeNs: UptimeRawClock.shared.nowNs(),
+                                             isKeyframe: true, hasDepth: false,
+                                             hasParameterSets: true, data: bytes))
+        }
+        assertTrue(await eventually(4) {
+            let s = client.statistics().videoFramesDeliveredPerScreen
+            return (0...4).allSatisfy { (s[UInt8($0)] ?? 0) >= 1 }
+        })
+    }
+
     func testCapabilityGatingFallsBackToV1WhenEitherSideLacksMultiScreen() async throws {
         let extras = [
             ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
