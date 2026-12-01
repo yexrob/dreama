@@ -10,7 +10,7 @@ let usage = """
 usage: dreama-fake-client [--host 127.0.0.1] [--port 48100] [--pin 123456 | --pin-file PATH]
                           [--duration 30] [--warmup 2] [--width 1920] [--height 1080] [--fps 60]
                           [--codec hevc|h264|any] [--depth on|off] [--depth-size 512x288] [--depth-fps 0]
-                          [--extra-screens 0..2] [--extra-fps 30|60] [--extra-normal]
+                          [--extra-screens N] [--extra-fps 30|60] [--extra-normal]
                           [--aligned] [--max-bitrate 40000] [--loss PCT] [--state-dir PATH] [--json PATH]
                           [--verbose]
   --pin-file  wait for the file (written by `dreama-host-bench serve --pin-file`) and read the PIN
