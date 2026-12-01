@@ -24,7 +24,9 @@
 // Hard per-axis texture/swapchain pixel limit for extra virtual screens (M2).
 #define XR_MAX_EXTRA_SCREEN_DIM       4096
 // Capacity of persisted/in-session per-screen placement overrides (keyed by screenIndex 1..255).
+#ifndef XR_MAX_STORED_EXTRA_PLACEMENTS
 #define XR_MAX_STORED_EXTRA_PLACEMENTS 32
+#endif
 
 // Clamps an extra screen width or height into [0, XR_MAX_EXTRA_SCREEN_DIM] (<= 0 -> 0).
 int xrMultiScreenClampDim(int dim);

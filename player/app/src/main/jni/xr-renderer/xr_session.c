@@ -1222,8 +1222,22 @@ void destroyExtraScreen(XrCtx* ctx, int slot) {
         glDeleteTextures(1, &ctx->extraScreens[slot].oesTexture);
         ctx->extraScreens[slot].oesTexture = 0;
     }
-    if (ctx->hoverScreenIndex == ctx->extraScreens[slot].screenIndex && ctx->hoverScreenIndex > 0) {
+    int destroyedIdx = ctx->extraScreens[slot].screenIndex;
+    if (ctx->hoverScreenIndex == destroyedIdx && ctx->hoverScreenIndex > 0) {
         ctx->hoverScreenIndex = -1;
+    }
+    if (destroyedIdx > 0) {
+        if (ctx->activeScreenId == destroyedIdx) {
+            ctx->grabMode = GRAB_NONE;
+            ctx->screenLevel.active = 0;
+            ctx->activeScreenId = 0;
+        }
+        if (ctx->hoverHandleScreen == destroyedIdx) {
+            ctx->hoverHandleScreen = 0;
+        }
+        if (ctx->barScreenShown == destroyedIdx) {
+            ctx->barScreenShown = -1;
+        }
     }
     ctx->extraScreens[slot].active = 0;
     ctx->extraScreens[slot].screenIndex = 0;
@@ -1322,6 +1336,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeCreateExtraScreen(JNIEnv* env,
     ctx->extraScreens[slot].images = images;
     ctx->extraScreens[slot].imageCount = imageCount;
     ctx->extraScreens[slot].hasFrame = 0;
+    ctx->arrangeDirty = 1;
     LOGI("depth3d: created extra screen slot=%d index=%d %dx%d (swapchains alive=%d)",
          (int)slot, (int)screenIndex, (int)width, (int)height, ctx->swapchainsAlive);
     return (jint)tex;
@@ -1413,6 +1428,208 @@ Java_com_limelight_binding_video_XrRenderer_nativeBlitExtraScreen(JNIEnv* env,
     float mat[16];
     (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, mat);
     blitExtraScreenFrame(ctx, slot, mat);
+}
+
+// Render-thread only: restores or updates a single placed extra screen override in the
+// same reference frame as primary (POSE_VALUES = 10 floats + optional faceRef[3]).
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetExtraScreenPlacement(
+        JNIEnv* env, jobject thiz, jlong handle, jint screenIndex,
+        jfloatArray poseArr, jboolean hasExplicitPitch,
+        jfloatArray faceRefArr, jfloat nominalWidthM) {
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || poseArr == NULL || screenIndex <= 0 || screenIndex > 255) {
+        return;
+    }
+    if ((*env)->GetArrayLength(env, poseArr) < POSE_VALUES) {
+        return;
+    }
+    float p[POSE_VALUES];
+    (*env)->GetFloatArrayRegion(env, poseArr, 0, POSE_VALUES, p);
+    for (int i = 0; i < POSE_VALUES; i++) {
+        if (!isfinite(p[i])) {
+            return;
+        }
+    }
+    if (p[7] < SCREEN_MIN_WIDTH || p[7] > SCREEN_LOCAL_MAX_WIDTH) {
+        return;
+    }
+    XrMultiScreenOverride ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.screenIndex = screenIndex;
+    ov.placed = 1;
+    ov.pose.position.x = p[0];
+    ov.pose.position.y = p[1];
+    ov.pose.position.z = p[2];
+    ov.pose.orientation.x = p[3];
+    ov.pose.orientation.y = p[4];
+    ov.pose.orientation.z = p[5];
+    ov.pose.orientation.w = p[6];
+    ov.pose.orientation = quatNorm(ov.pose.orientation);
+    ov.width = p[7];
+    ov.radius = p[8];
+    ov.panelCurve = screenQuantizeCurve(p[9]);
+    ov.placedDistM = screenPlacedDistanceFromOrigin(ov.pose);
+    float d = ov.placedDistM >= 0.25f ? ov.placedDistM : SCREEN_DIST_DEFAULT_M;
+    int oldCurved = ov.panelCurve > SCREEN_CURVE_EPS && ov.radius > 1e-4f;
+    float fov = screenFovFromPlacement(ov.width, d, ov.radius, oldCurved);
+    ov.nominalWidthM = screenNominalWidthFor(nominalWidthM, fov, d);
+    ov.hasExplicitPitch = hasExplicitPitch ? 1 : 0;
+
+    Vec3 savedFaceRef = screenPlacementOrigin();
+    int hasFaceRef = 0;
+    if (faceRefArr != NULL && (*env)->GetArrayLength(env, faceRefArr) >= FACE_REF_VALUES) {
+        float fr[FACE_REF_VALUES];
+        (*env)->GetFloatArrayRegion(env, faceRefArr, 0, FACE_REF_VALUES, fr);
+        if (isfinite(fr[0]) && isfinite(fr[1]) && isfinite(fr[2])) {
+            savedFaceRef.x = fr[0];
+            savedFaceRef.y = fr[1];
+            savedFaceRef.z = fr[2];
+            hasFaceRef = 1;
+        }
+    }
+    int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), 0, ctx->screenFaceViewer);
+    screenRestoreSavedPose(&ov.pose, faceActive, ov.hasExplicitPitch, hasFaceRef, savedFaceRef,
+                           COG_TILT_MAX, NULL, &ov.faceRef);
+    xrMultiScreenStoreSetPlaced(&ctx->extraPlacements, screenIndex, &ov);
+    ctx->arrangeDirty = 1;
+}
+
+// Render-thread only: resets all extra screens back to the automatic arc layout (「重新排列」).
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeResetExtraScreenPlacements(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->activeScreenId > 0) {
+        ctx->grabMode = GRAB_NONE;
+        ctx->screenLevel.active = 0;
+        ctx->activeScreenId = 0;
+        screenInputStopGlideSaveNext(&ctx->screenCtrl);
+    }
+    xrMultiScreenStoreClearAll(&ctx->extraPlacements);
+    ctx->arrangeDirty = 1;
+}
+
+// Render-thread only: copies all placed extra screen overrides into outArr
+// (EXTRA_POSE_FLOATS floats per entry). Returns number of entries written.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetExtraScreenPlacements(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray outArr) {
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || outArr == NULL) {
+        return 0;
+    }
+    jsize cap = (*env)->GetArrayLength(env, outArr);
+    int maxEntries = cap / EXTRA_POSE_FLOATS;
+    if (maxEntries <= 0) {
+        return 0;
+    }
+    float buf[XR_MAX_STORED_EXTRA_PLACEMENTS * EXTRA_POSE_FLOATS];
+    int n = 0;
+    Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    for (int i = 0; i < ctx->extraPlacements.count && n < maxEntries
+            && n < XR_MAX_STORED_EXTRA_PLACEMENTS; i++) {
+        const XrMultiScreenOverride* ov = &ctx->extraPlacements.items[i];
+        if (!ov->placed) {
+            continue;
+        }
+        XrPosef saved = (ctx->activeScreenId == ov->screenIndex)
+                ? screenLevelLandedPose(&ctx->screenLevel, ov->pose, head)
+                : ov->pose;
+        float* dst = buf + n * EXTRA_POSE_FLOATS;
+        dst[0] = (float)ov->screenIndex;
+        dst[1] = ov->hasExplicitPitch ? 1.0f : 0.0f;
+        dst[2] = saved.position.x;
+        dst[3] = saved.position.y;
+        dst[4] = saved.position.z;
+        dst[5] = saved.orientation.x;
+        dst[6] = saved.orientation.y;
+        dst[7] = saved.orientation.z;
+        dst[8] = saved.orientation.w;
+        dst[9] = ov->width;
+        dst[10] = ov->radius;
+        dst[11] = ov->panelCurve;
+        dst[12] = ov->faceRef.x;
+        dst[13] = ov->faceRef.y;
+        dst[14] = ov->faceRef.z;
+        dst[15] = ov->nominalWidthM;
+        n++;
+    }
+    if (n > 0) {
+        (*env)->SetFloatArrayRegion(env, outArr, 0, n * EXTRA_POSE_FLOATS, buf);
+    }
+    return (jint)n;
+}
+
+// Render-thread only: computes live azimuth/elevation (degrees * 100 as i16) of every
+// active extra screen relative to primary, for protocol v1.2 SCREEN_ARRANGE.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetScreenDirections(
+        JNIEnv* env, jobject thiz, jlong handle, jfloatArray outArr) {
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || outArr == NULL || ctx->sessionKind != SESSION_KIND_DREAMA_HOST
+            || !ctx->placementValid) {
+        return 0;
+    }
+    jsize cap = (*env)->GetArrayLength(env, outArr);
+    int maxEntries = cap / SCREEN_DIR_FLOATS;
+    if (maxEntries <= 0) {
+        return 0;
+    }
+    XrMultiScreenDesc descs[XR_MAX_EXTRA_SCREENS];
+    int nDesc = 0;
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        if (ctx->extraScreens[i].active && ctx->extraScreens[i].screenIndex > 0
+                && ctx->extraScreens[i].width > 0 && ctx->extraScreens[i].height > 0) {
+            descs[nDesc].screenIndex = ctx->extraScreens[i].screenIndex;
+            descs[nDesc].aspect = (float)ctx->extraScreens[i].width
+                    / (float)ctx->extraScreens[i].height;
+            nDesc++;
+        }
+    }
+    if (nDesc <= 0) {
+        return 0;
+    }
+    int inRoom = ctx->roomHoldingScreen;
+    XrPosef primaryPose = inRoom ? ctx->savedScreenPose : ctx->screenPose;
+    float primaryW = inRoom ? ctx->savedScreenWidth : ctx->screenWidth;
+    float primaryR = inRoom ? ctx->savedScreenRadius : ctx->screenRadius;
+    float primaryH = primaryW * screenHOverW(ctx);
+    float arcR = ctx->screenPlacedDistM >= 0.5f
+            ? ctx->screenPlacedDistM : screenPlacedDistanceFromOrigin(primaryPose);
+    if (arcR < 0.5f) arcR = 3.0f;
+    float curve = effectiveCurvature(ctx);
+    int curved = (curve > SCREEN_CURVE_EPS && ctx->cylinderSupported) ? 1 : 0;
+    Vec3 viewer = ctx->headLockedPref ? (Vec3){ 0.0f, 0.0f, 0.0f }
+            : (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+
+    XrMultiScreenPlacement placements[XR_MAX_EXTRA_SCREENS];
+    int placed = xrMultiScreenComputeLayoutWithOverrides(
+            primaryPose, primaryW, primaryH, arcR, primaryR, curved,
+            curve, ctx->cylinderSupported, viewer,
+            descs, nDesc, &ctx->extraPlacements, placements, XR_MAX_EXTRA_SCREENS);
+    if (placed <= 0) {
+        return 0;
+    }
+    float buf[XR_MAX_EXTRA_SCREENS * SCREEN_DIR_FLOATS];
+    int outN = placed < maxEntries ? placed : maxEntries;
+    for (int i = 0; i < outN; i++) {
+        int16_t azC = 0, elC = 0;
+        xrMultiScreenAnglesToCentiDeg(placements[i].azDeg, placements[i].elDeg, &azC, &elC);
+        buf[i * SCREEN_DIR_FLOATS + 0] = (float)placements[i].screenIndex;
+        buf[i * SCREEN_DIR_FLOATS + 1] = (float)azC;
+        buf[i * SCREEN_DIR_FLOATS + 2] = (float)elC;
+    }
+    (*env)->SetFloatArrayRegion(env, outArr, 0, outN * SCREEN_DIR_FLOATS, buf);
+    return (jint)outN;
 }
 
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
@@ -1756,6 +1973,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->kbHoverKey = -1;
     ctx->hoverScreenIndex = -1;
     ctx->lastHitScreen = -1;
+    xrMultiScreenStoreInit(&ctx->extraPlacements);
+    ctx->activeScreenId = 0;
+    ctx->hoverHandleScreen = 0;
+    ctx->barScreenShown = -1;
+    ctx->barStateShown = HOST_BAR_STATE_REST;
     ctx->pointerMinCutoff = POINTER_MIN_CUTOFF;
     ctx->pointerBeta = POINTER_BETA;
     ctx->aimMinCutoff = AIM_MIN_CUTOFF;

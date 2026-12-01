@@ -239,6 +239,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     private final ExtraScreenSlot[] extraSlots = new ExtraScreenSlot[XR_MAX_EXTRA_SCREENS];
     private final ConcurrentLinkedQueue<ExtraScreenCmd> extraScreenCmds = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Runnable> extraPlacementCmds = new ConcurrentLinkedQueue<>();
+    private int lastHostBarScreen = -1;
+    private int lastHostBarState = -1;
+    private float[] extraPlacementReadBuf;
+    private float[] screenDirReadBuf;
     // L4: Render thread is the sole writer of ptWin* state; UI/worker threads only
     // enqueue native commands with monotonic ptWinCmdSeq, and handlePassthroughWindowInput()
     // ignores stale pre-command native echoes until IN_PT_WIN_APPLIED_SEQ catches up.
@@ -646,6 +651,24 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                   float width, float depth, float boxHeight,
                                                   float yawRad, int frameKind, boolean dirty,
                                                   boolean commitToast) { }
+        /**
+         * Dreama Host per-screen placement overrides changed (screen moved, resized, or recentred).
+         * {@code rawEntries} holds {@code count * EXTRA_POSE_FLOATS} floats in the exact same
+         * reference frame as primary's saved pose. Render thread.
+         */
+        default void onVrExtraScreenPlacementsDirty(float[] rawEntries, int count) { }
+        /**
+         * Dreama Host relative screen directions changed (for protocol v1.2 {@code SCREEN_ARRANGE}).
+         * {@code rawDirections} holds {@code count * SCREEN_DIR_FLOATS} floats:
+         * {@code [screenIndex, azCentiDeg, elCentiDeg]}. Render thread.
+         */
+        default void onVrScreenDirectionsDirty(float[] rawDirections, int count) { }
+        /**
+         * Dreama Host move bar target screen or visual state changed; caller should rasterize the
+         * move bar label for {@code screenIndex} (0 = primary, >= 1 = extra) in {@code barState}
+         * and post it via {@link #postHostMoveBar(ByteBuffer)}. Render thread.
+         */
+        default void onVrHostMoveBarChanged(int screenIndex, int barState) { }
     }
 
     public void setInputListener(InputListener listener) {
@@ -949,6 +972,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetExtraScreenSize(long ctx, int slot, int width, int height);
     private native void nativeDestroyExtraScreen(long ctx, int slot);
     private native void nativeBlitExtraScreen(long ctx, int slot, float[] texMatrix);
+    private native void nativeUploadHostMoveBar(long ctx, ByteBuffer sheet);
+    private native void nativeSetExtraScreenPlacement(long ctx, int screenIndex, float[] pose,
+                                                      boolean hasExplicitPitch, float[] faceRef,
+                                                      float nominalWidthM);
+    private native void nativeResetExtraScreenPlacements(long ctx);
+    private native int nativeGetExtraScreenPlacements(long ctx, float[] out);
+    private native int nativeGetScreenDirections(long ctx, float[] out);
     private native void nativeSetPassthroughWindow(long ctx, boolean enabled, boolean hasRegion,
                                                    float cx, float cy, float cz,
                                                    float width, float depth, float boxHeight,
@@ -1045,6 +1075,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final TransportBufferQueue dockQueue =
             new TransportBufferQueue(DOCK_TEX_W * DOCK_TEX_H * 4);
     private final int[] polledDockScrub = new int[1];
+    // Dreama Host dynamic move-bar pill (512x96 RGBA8, shows screen name + hover/drag state).
+    private final TransportBufferQueue hostMoveBarQueue =
+            new TransportBufferQueue(HOST_BAR_TEX_W * HOST_BAR_TEX_H * 4);
     // IN_IMMERSIVE_DOCK / IN_PALETTE_DOCK of the last frame, written by the render thread on a change
     private volatile boolean immersiveDock;
     private volatile boolean paletteDock;
@@ -1501,6 +1534,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     public boolean postPalette(ByteBuffer pixels) {
         return paletteQueue.post(pixels);
+    }
+
+    /**
+     * Posts a rasterized {@code HOST_BAR_TEX_W x HOST_BAR_TEX_H} RGBA8 move bar texture for
+     * Dreama Host's active screen name pill. Copied so caller may reuse {@code pixels} immediately.
+     */
+    public boolean postHostMoveBar(ByteBuffer pixels) {
+        return hostMoveBarQueue.post(pixels);
     }
 
     /**
@@ -2213,6 +2254,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 nativeSetDepthRate(nativeCtx, prefs.vrDepthRate);
                 nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
                 restoreScreenPose();
+                if (sessionKind == SESSION_KIND_DREAMA_HOST) {
+                    drainExtraPlacementCmds();
+                }
                 startEnvironment(prefs);
                 // A few milliseconds here, and the first frame has it
                 long splashStartNs = System.nanoTime();
@@ -3173,6 +3217,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 nativeUploadDock(nativeCtx, dockSheet, polledDockScrub[0] != 0);
             }
             if (sessionKind == SESSION_KIND_DREAMA_HOST) {
+                ByteBuffer hostBarSheet = hostMoveBarQueue.pollForUpload();
+                if (hostBarSheet != null) {
+                    nativeUploadHostMoveBar(nativeCtx, hostBarSheet);
+                }
                 drainExtraScreenCmds();
                 blitPendingExtraScreens();
             }
@@ -4415,6 +4463,32 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         // would lose where they had the screen in every other environment.
         if (inputState[IN_POSE_DIRTY] != 0.0f && !EnvironmentIds.isRoomCell(environmentChoice)) {
             saveScreenPose();
+        }
+        if (isDreamaHost() && inputListener != null) {
+            if (inputState[IN_EXTRA_POSE_DIRTY] != 0.0f
+                    && !EnvironmentIds.isRoomCell(environmentChoice) && nativeCtx != 0) {
+                if (extraPlacementReadBuf == null) {
+                    extraPlacementReadBuf = new float[XR_MAX_STORED_EXTRA_PLACEMENTS * EXTRA_POSE_FLOATS];
+                }
+                int count = nativeGetExtraScreenPlacements(nativeCtx, extraPlacementReadBuf);
+                inputListener.onVrExtraScreenPlacementsDirty(
+                        Arrays.copyOf(extraPlacementReadBuf, count * EXTRA_POSE_FLOATS), count);
+            }
+            if (inputState[IN_ARRANGE_DIRTY] != 0.0f && nativeCtx != 0) {
+                if (screenDirReadBuf == null) {
+                    screenDirReadBuf = new float[XR_MAX_EXTRA_SCREENS * SCREEN_DIR_FLOATS];
+                }
+                int count = nativeGetScreenDirections(nativeCtx, screenDirReadBuf);
+                inputListener.onVrScreenDirectionsDirty(
+                        Arrays.copyOf(screenDirReadBuf, count * SCREEN_DIR_FLOATS), count);
+            }
+            int barScreen = Math.round(inputState[IN_BAR_SCREEN]);
+            int barState = Math.round(inputState[IN_BAR_STATE]);
+            if (barScreen >= 0 && (barScreen != lastHostBarScreen || barState != lastHostBarState)) {
+                lastHostBarScreen = barScreen;
+                lastHostBarState = barState;
+                inputListener.onVrHostMoveBarChanged(barScreen, barState);
+            }
         }
         if (adjustSavedThisFrame()) {
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
@@ -6264,7 +6338,49 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    /**
+     * Restores or updates a world-locked placement override for a Dreama Host extra screen
+     * ({@code screenIndex >= 1}) in the same reference frame as primary's saved pose. Any thread;
+     * applied on the render thread.
+     */
+    public void setExtraScreenPlacement(int screenIndex, float[] pose, boolean hasExplicitPitch,
+                                        float[] faceRef, float nominalWidthM) {
+        if (screenIndex <= 0 || screenIndex > 255 || pose == null || pose.length < POSE_VALUES) {
+            return;
+        }
+        final float[] poseCopy = Arrays.copyOf(pose, POSE_VALUES);
+        final float[] faceRefCopy = (faceRef != null && faceRef.length >= FACE_REF_VALUES)
+                ? Arrays.copyOf(faceRef, FACE_REF_VALUES) : null;
+        extraPlacementCmds.add(() -> {
+            if (!stopping && nativeCtx != 0 && sessionKind == SESSION_KIND_DREAMA_HOST) {
+                nativeSetExtraScreenPlacement(nativeCtx, screenIndex, poseCopy, hasExplicitPitch,
+                        faceRefCopy, nominalWidthM);
+            }
+        });
+    }
+
+    /**
+     * Returns all Dreama Host extra screens to the automatic arc layout (「重新排列」).
+     * Any thread; applied on the render thread.
+     */
+    public void resetAllExtraScreenPlacements() {
+        extraPlacementCmds.add(() -> {
+            if (!stopping && nativeCtx != 0 && sessionKind == SESSION_KIND_DREAMA_HOST) {
+                nativeResetExtraScreenPlacements(nativeCtx);
+            }
+        });
+    }
+
+    // Render thread only.
+    private void drainExtraPlacementCmds() {
+        Runnable cmd;
+        while ((cmd = extraPlacementCmds.poll()) != null) {
+            cmd.run();
+        }
+    }
+
     private void cancelPendingExtraScreenCmds() {
+        extraPlacementCmds.clear();
         ExtraScreenCmd cmd;
         while ((cmd = extraScreenCmds.poll()) != null) {
             cmd.cancelled.set(true);
@@ -6298,6 +6414,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     // Render thread only.
     private void drainExtraScreenCmds() {
+        drainExtraPlacementCmds();
         ExtraScreenCmd cmd;
         while ((cmd = extraScreenCmds.poll()) != null) {
             switch (cmd.kind) {
@@ -6432,6 +6549,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         paletteQueue.release();
         subtitleQueue.release();
         dockQueue.release();
+        hostMoveBarQueue.release();
+        lastHostBarScreen = -1;
+        lastHostBarState = -1;
+        extraPlacementCmds.clear();
         immersiveDock = false;
         paletteDock = false;
 

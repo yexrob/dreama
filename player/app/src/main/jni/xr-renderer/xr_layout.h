@@ -84,10 +84,7 @@
 // Dreama Host per-screen move bar & thin hover outline atlas (packed side-by-side
 // into ctx->outlineSwapchain at full height so offset.y == 0 on every OpenXR runtime,
 // costing zero extra swapchains so all 15 extra screens still fit under PICO's 32 cap).
-#define HOST_OUTLINE_TEX_W 512
-#define HOST_OUTLINE_TEX_H 288
-#define HOST_BAR_TEX_W     512
-#define HOST_BAR_TEX_H     96
+// HOST_OUTLINE_TEX_W/H and HOST_BAR_TEX_W/H are defined in xr_shared.h.
 #define HOST_ATLAS_W       (HOST_OUTLINE_TEX_W + HOST_BAR_TEX_W)
 #define HOST_ATLAS_H       HOST_OUTLINE_TEX_H
 // Visible Dreama Host move-bar capsule proportions (as fractions of screen width)
