@@ -537,17 +537,21 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
     }
 }
 
-// The 3d room, drawn per eye into the one projection layer
+// The 3d room (or world-locked passthrough-window backdrop/outline for void/dim),
+// drawn per eye into the one projection layer with zero extra swapchains.
 static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    // The environment, when it is a room. Passthrough wants the real room
-    // instead, so the two never go up together.
-    if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid,
-                             ctx->passthrough)) {
+    int ptBackdrop = ptWinNeedsBackdropPass(ctx);
+    int showRoom = ptBackdrop
+            ? (ctx->roomRendered && ctx->roomViewsValid && ctx->roomSwapchain != XR_NULL_HANDLE)
+            : overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid,
+                                   ctx->passthrough);
+    if (showRoom) {
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));
         memset(layers->roomViews, 0, sizeof(layers->roomViews));
         room->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-        room->layerFlags = 0;
+        room->layerFlags = ptBackdrop
+                ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
         // World locked, even when the screen is head locked, or the room would
         // swing about with the viewer
         room->space = ctx->localSpace;
@@ -633,6 +637,11 @@ static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
 // the 3D room layer and gated on palette sessions so Moonlight streaming is unaffected.
 static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    // When the passthrough window is active in Dim mode, roomSwapchain renders the
+    // dimmed backdrop with the world-space desk cutout directly, so skip the flat quad.
+    if (ptWinNeedsBackdropPass(ctx) && ctx->roomRendered && ctx->roomViewsValid) {
+        return;
+    }
     if (paletteShowDimmerLayer(sessionHasPalette(ctx), view->roomOn, ctx->passthrough,
                                ctx->passthroughDim, ctx->dimmerArtReady)
             && ctx->dimmerSwapchain != XR_NULL_HANDLE) {
@@ -3271,7 +3280,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // switches from the picker are long past this point.
     // The splash is opaque for as long as it is fully up, so the cameras
     // wait for it to start going, which is also after the first focused frame
-    int wantPassthrough = ctx->passthrough && ctx->alphaBlendSupported;
+    int wantPassthrough = (ctx->passthrough || ptWinNeedsAlphaBlend(ctx))
+            && ctx->alphaBlendSupported;
     int blendNow = wantPassthrough && ctx->focusedFrames > 0 && !splashUp;
     endInfo.environmentBlendMode = blendNow
             ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -3294,6 +3304,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Behind the splash while it is fully up there is nothing to see, so
     // nothing else goes up with it
     if (!splashUp && !imm) {
+        renderPassthroughWindowBackdropIfNeeded(ctx);
         addRoomLayer(ctx, &view, &layers);
         addDimmerLayer(ctx, &view, &layers);
         addGroundRefLayer(ctx, &view, &layers);
@@ -3402,6 +3413,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     int64_t xrEndStartNs = nowNs();
     XrResult endRes = xrEndFrame(ctx->session, &endInfo);
     checkXr(endRes, "xrEndFrame");
+    ctx->roomRenderedThisFrame = 0;
     immersiveFrameEnded(ctx, endRes);
     int64_t xrEndDoneNs = nowNs();
 

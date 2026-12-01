@@ -969,6 +969,186 @@ static void drawRoomEyes(XrCtx* ctx) {
     glActiveTexture(GL_TEXTURE0);
 }
 
+int ptWinShowsCutout(const XrCtx* ctx) {
+    return ctx != NULL && ctx->alphaBlendSupported && !immersiveActive(ctx)
+            && ctx->ptWin.enabled && ctx->ptWin.hasRegion;
+}
+
+int ptWinShowsOutline(const XrCtx* ctx) {
+    return ctx != NULL && ctx->alphaBlendSupported && !immersiveActive(ctx)
+            && ctx->ptWinEdit.mode != PT_EDIT_OFF && ctx->ptWin.hasRegion;
+}
+
+int ptWinNeedsAlphaBlend(const XrCtx* ctx) {
+    return ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx);
+}
+
+int ptWinNeedsBackdropPass(const XrCtx* ctx) {
+    if (ctx == NULL || !ctx->alphaBlendSupported || immersiveActive(ctx)) {
+        return 0;
+    }
+    if (ptWinShowsOutline(ctx)) {
+        return 1;
+    }
+    if (ptWinShowsCutout(ctx)) {
+        // Full un-dimmed passthrough already shows the real world everywhere;
+        // rooms, dimmed passthrough, and pure-black void all need the world-space cut.
+        if (ctx->passthrough && !ctx->passthroughDim) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static GLuint linkPtWinProgram(const char* fragSrc, const char* what) {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, PT_WINDOW_VERTEX_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragSrc);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) glDeleteShader(vs);
+        if (fs != 0) glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "a_localXZ");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+        LOGE("ptwin %s program link failed: %s", what, log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+static int ensurePtWinPrograms(XrCtx* ctx) {
+    if (ctx->ptWinCutProgram != 0 && ctx->ptWinOutlineProgram != 0) {
+        return 1;
+    }
+    if (ctx->ptWinGlFailed) {
+        return 0;
+    }
+    ctx->ptWinCutProgram = linkPtWinProgram(PT_WINDOW_CUT_FRAGMENT_SRC, "cut");
+    ctx->ptWinOutlineProgram = linkPtWinProgram(PT_WINDOW_OUTLINE_FRAGMENT_SRC, "outline");
+    if (ctx->ptWinCutProgram == 0 || ctx->ptWinOutlineProgram == 0) {
+        destroyPassthroughWindowGl(ctx);
+        ctx->ptWinGlFailed = 1;
+        return 0;
+    }
+    ctx->ptWinCutViewProjUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_viewProj");
+    ctx->ptWinCutCenterUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_center");
+    ctx->ptWinCutCosSinUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_cosSin");
+    ctx->ptWinCutRectUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_rectParams");
+
+    ctx->ptWinOutlineViewProjUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_viewProj");
+    ctx->ptWinOutlineCenterUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_center");
+    ctx->ptWinOutlineCosSinUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_cosSin");
+    ctx->ptWinOutlineRectUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_rectParams");
+    ctx->ptWinOutlineHoverCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_hoverCorner");
+    ctx->ptWinOutlineActiveCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_activeCorner");
+    ctx->ptWinOutlinePulseUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_pulse");
+    return 1;
+}
+
+void destroyPassthroughWindowGl(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->ptWinCutProgram != 0) {
+        glDeleteProgram(ctx->ptWinCutProgram);
+        ctx->ptWinCutProgram = 0;
+    }
+    if (ctx->ptWinOutlineProgram != 0) {
+        glDeleteProgram(ctx->ptWinOutlineProgram);
+        ctx->ptWinOutlineProgram = 0;
+    }
+}
+
+// Renders either the world-space alpha cutout (isOutline == 0, multiplying dst.rgba
+// by keepAlpha via GL_ZERO/GL_SRC_ALPHA) or the edit-mode glowing outline + corner
+// handles (isOutline == 1, premultiplied GL_ONE/GL_ONE_MINUS_SRC_ALPHA) into the
+// currently bound roomFbo for both eyes.
+static void drawPtWinQuadEyes(XrCtx* ctx, int isOutline) {
+    if (!ensurePtWinPrograms(ctx) || !ctx->ptWin.hasRegion) {
+        return;
+    }
+    float halfW = ctx->ptWin.width * 0.5f;
+    float halfD = ctx->ptWin.depth * 0.5f;
+    float qx = halfW + PT_WIN_QUAD_MARGIN_M;
+    float qz = halfD + PT_WIN_QUAD_MARGIN_M;
+    const float quadVerts[8] = {
+        -qx, -qz,
+         qx, -qz,
+        -qx,  qz,
+         qx,  qz
+    };
+    float cosY = cosf(ctx->ptWin.yaw);
+    float sinY = sinf(ctx->ptWin.yaw);
+    float farZ = ctx->roomFarZ > 1.0f ? ctx->roomFarZ : ROOM_FAR_MIN_M;
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quadVerts);
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+
+    GLint uViewProj;
+    if (!isOutline) {
+        glBlendFunc(GL_ZERO, GL_SRC_ALPHA);
+        glUseProgram(ctx->ptWinCutProgram);
+        glUniform3f(ctx->ptWinCutCenterUniform,
+                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+        glUniform2f(ctx->ptWinCutCosSinUniform, cosY, sinY);
+        glUniform4f(ctx->ptWinCutRectUniform,
+                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
+        uViewProj = ctx->ptWinCutViewProjUniform;
+    } else {
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(ctx->ptWinOutlineProgram);
+        glUniform3f(ctx->ptWinOutlineCenterUniform,
+                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+        glUniform2f(ctx->ptWinOutlineCosSinUniform, cosY, sinY);
+        glUniform4f(ctx->ptWinOutlineRectUniform,
+                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
+        glUniform1i(ctx->ptWinOutlineHoverCornerUniform, ctx->ptWinEdit.hoverCorner);
+        glUniform1i(ctx->ptWinOutlineActiveCornerUniform, ctx->ptWinEdit.activeCorner);
+        double sec = (double)(nowNs() % 10000000000LL) * 1e-9;
+        float pulse = 0.88f + 0.12f * sinf((float)(sec * 4.5));
+        glUniform1f(ctx->ptWinOutlinePulseUniform, pulse);
+        uViewProj = ctx->ptWinOutlineViewProjUniform;
+    }
+
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * ctx->roomEyeWidth, 0, ctx->roomEyeWidth, ctx->roomEyeHeight);
+        float proj[16];
+        float view[16];
+        float viewProj[16];
+        projectionFromFov(proj, ctx->roomViews[eye].fov, ROOM_NEAR_M, farZ);
+        viewFromPose(view, ctx->roomViews[eye].pose);
+        matMul(viewProj, proj, view);
+        glUniformMatrix4fv(uViewProj, 1, GL_FALSE, viewProj);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+}
+
 // Draws the room into its own image, one half per eye. The layer that shows it
 // is submitted in endFrame, with the very poses drawn from here. Nothing is
 // created in here: prepareRoom has already been round.
@@ -1020,15 +1200,44 @@ void renderRoom(XrCtx* ctx) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
-    glClearColor(ctx->roomClear[0], ctx->roomClear[1], ctx->roomClear[2], 1.0f);
+    int ptBackdrop = ptWinNeedsBackdropPass(ctx);
+    int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
+    int inDim = ctx->passthrough && ctx->passthroughDim;
+    int inFullPt = ctx->passthrough && !ctx->passthroughDim;
+
+    if (ptBackdrop && inFullPt) {
+        // Full passthrough during edit mode: clear transparent, draw glowing outline only.
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    } else if (ptBackdrop && inDim) {
+        // Dim environment with passthrough window: premultiplied 60% black outside,
+        // cut to 0% inside the rounded desk window.
+        glClearColor(0.0f, 0.0f, 0.0f, (float)DIMMER_ALPHA_BYTE / 255.0f);
+    } else if (ptBackdrop && !inRoom) {
+        // Pure-black void environment with passthrough window.
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    } else {
+        glClearColor(ctx->roomClear[0], ctx->roomClear[1], ctx->roomClear[2], 1.0f);
+    }
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
 
     // Nothing until the room's model and atlas have both landed: the clear
     // above is the whole pass until they do
-    if (ctx->roomIndexCount > 0) {
+    if (inRoom && ctx->roomIndexCount > 0) {
         drawRoomEyes(ctx);
+    }
+
+    if (ptBackdrop) {
+        if (ptWinShowsCutout(ctx) && !inFullPt) {
+            drawPtWinQuadEyes(ctx, 0);
+        }
+        if (ptWinShowsOutline(ctx)) {
+            drawPtWinQuadEyes(ctx, 1);
+        }
+        ctx->roomBackdropHasAlpha = 1;
+    } else {
+        ctx->roomBackdropHasAlpha = 0;
     }
 
     if (roomTiming) {
@@ -1052,6 +1261,36 @@ void renderRoom(XrCtx* ctx) {
     XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(ctx->roomSwapchain, &release);
     ctx->roomRendered = 1;
+    ctx->roomRenderedThisFrame = 1;
+}
+
+// Ensures the world-space passthrough window cutout/outline renders every display
+// frame when active (including in Void/Dim/paused video) so binocular desk
+// parallax stays locked to the real table at display refresh rate, while costing
+// zero work when the feature is off.
+void renderPassthroughWindowBackdropIfNeeded(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (!ptWinNeedsBackdropPass(ctx)) {
+        // When toggled off while video is paused in a 3D room, run one clean
+        // opaque room pass so any previous cutout or edit outline disappears
+        // immediately, then return to zero per-frame overhead.
+        if (ctx->roomBackdropHasAlpha) {
+            if (roomEffective(ctx) > 0 && !ctx->passthrough && !ctx->roomRenderedThisFrame) {
+                prepareRoom(ctx);
+                renderRoom(ctx);
+            } else {
+                ctx->roomBackdropHasAlpha = 0;
+            }
+        }
+        return;
+    }
+    if (ctx->roomRenderedThisFrame) {
+        return;
+    }
+    prepareRoom(ctx);
+    renderRoom(ctx);
 }
 
 // The model of a room going up that will not be put in: a newer pick, a

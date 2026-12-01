@@ -57,6 +57,7 @@
 #include "xr_screen_ctrl.h"
 #include "xr_palette.h"
 #include "xr_overlay.h"
+#include "xr_passthrough_window.h"
 #include "xr_danmaku.h"
 #include "xr_immersive.h"
 #include "xr_hand.h"
@@ -2210,6 +2211,11 @@ typedef struct XrCtx {
         // The nominal width stored with the local placement, sent once at the start
         int hasNominalW;
         float nominalW;
+        // Passthrough window ("透视键盘区") updates queued from Java/UI threads.
+        int hasPtWinConfig;
+        PtWinRect ptWinConfig;
+        // 0 = none, 1 = begin edit, 2 = commit & stop edit, 3 = cancel edit
+        int ptWinEditCmd;
         // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
         // holding both runs them in that order and the later one's numbers stand
         uint32_t screenDimsSeq;
@@ -2298,6 +2304,36 @@ typedef struct XrCtx {
     Vec3 dmZoneHitWorld;
     int dmSurroundResetOut;
     float transportYieldVFrac;
+
+    // World-locked passthrough window ("透视键盘区") state, GL cutout/outline
+    // passes (drawn inside roomSwapchain — zero extra swapchains), recentre
+    // re-anchoring clock, and per-frame dirty flags handed back to Java.
+    PtWinRect ptWin;
+    PtWinEditState ptWinEdit;
+    PtWinRecentreClock ptWinRecentre;
+    int ptWinStageValid;
+    XrPosef ptWinLastStageInLocal;
+    int ptWinDirtyOut;
+    int ptWinCommitToastOut;
+    int ptWinHapticOut;
+    int ptWinPickerActionOut;
+    int ptWinPickerHover;
+    int roomRenderedThisFrame;
+    int roomBackdropHasAlpha;
+    GLuint ptWinCutProgram;
+    GLint ptWinCutViewProjUniform;
+    GLint ptWinCutCenterUniform;
+    GLint ptWinCutCosSinUniform;
+    GLint ptWinCutRectUniform;
+    GLuint ptWinOutlineProgram;
+    GLint ptWinOutlineViewProjUniform;
+    GLint ptWinOutlineCenterUniform;
+    GLint ptWinOutlineCosSinUniform;
+    GLint ptWinOutlineRectUniform;
+    GLint ptWinOutlineHoverCornerUniform;
+    GLint ptWinOutlineActiveCornerUniform;
+    GLint ptWinOutlinePulseUniform;
+    int ptWinGlFailed;
 
     // Hover state, read by the frame loop to decide which handle to draw
     int hoverKind;
@@ -2706,6 +2742,12 @@ void prepareRoom(XrCtx* ctx);
 void renderRoom(XrCtx* ctx);
 void releaseRoomSwapchain(XrCtx* ctx);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
+int ptWinShowsCutout(const XrCtx* ctx);
+int ptWinShowsOutline(const XrCtx* ctx);
+int ptWinNeedsAlphaBlend(const XrCtx* ctx);
+int ptWinNeedsBackdropPass(const XrCtx* ctx);
+void renderPassthroughWindowBackdropIfNeeded(XrCtx* ctx);
+void destroyPassthroughWindowGl(XrCtx* ctx);
 
 // xr_model.c: the bundled controller model
 void updateControllerModels(XrCtx* ctx);

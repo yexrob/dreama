@@ -807,6 +807,14 @@ static void pollEvents(XrCtx* ctx) {
                     // the head faces once it has landed
                     immersiveRecentre(ctx, change->changeTime, hold, change->poseValid,
                                       change->poseInPreviousSpace);
+                    // Keep the physical desk passthrough window anchored to the real desk
+                    // across LOCAL reference-space recentres (direct pose delta when offered,
+                    // or STAGE-in-LOCAL delta fallback).
+                    ptWinRecentreSchedule(&ctx->ptWinRecentre, change->changeTime,
+                                          change->poseValid ? 1 : 0,
+                                          change->poseInPreviousSpace,
+                                          ctx->ptWinStageValid,
+                                          ctx->ptWinLastStageInLocal);
                 }
                 break;
             }
@@ -911,6 +919,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (ctx->roomProgram != 0) {
         glDeleteProgram(ctx->roomProgram);
     }
+    destroyPassthroughWindowGl(ctx);
     // And the controller models', which exist once one has shown
     glDeleteBuffers(1, &ctx->modelVertexBuffer);
     glDeleteBuffers(1, &ctx->modelIndexBuffer);
@@ -1136,7 +1145,8 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
         ctx->panelFades[FADE_REPORT].level = 0.0f;
         ctx->panelFades[FADE_REPORT].running = 0;
     }
-    if (roomEffective(ctx) == 0 && ctx->roomSwapchain != XR_NULL_HANDLE) {
+    if (roomEffective(ctx) == 0 && !ptWinNeedsBackdropPass(ctx)
+            && ctx->roomSwapchain != XR_NULL_HANDLE) {
         releaseRoomSwapchain(ctx);
     }
     if (!ctx->stickBadgeVisible && !ctx->screenAdjustActive
@@ -1178,6 +1188,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeTakeReclaimedSwapchains(JNIEnv
     uint32_t mask = ctx->reclaimedSwapchainMask;
     ctx->reclaimedSwapchainMask = 0;
     return (jint)mask;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetAlphaBlendSupported(JNIEnv* env,
+                                                                         jobject thiz,
+                                                                         jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    return (ctx != NULL && ctx->alphaBlendSupported) ? JNI_TRUE : JNI_FALSE;
 }
 
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
@@ -1303,6 +1323,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->localCmdLockReady = 1;
     danmakuInit(ctx);
     danmakuZoneDragInit(&ctx->dmZoneDrag);
+    ptWinInitDefault(&ctx->ptWin);
+    ptWinEditInit(&ctx->ptWinEdit);
+    ptWinRecentreReset(&ctx->ptWinRecentre);
+    ctx->ptWinPickerHover = -1;
     atomic_init(&ctx->depthContentPhiBits, 0);
     {
         float dmDefTop = 0.0f, dmDefBot = 0.5f;
