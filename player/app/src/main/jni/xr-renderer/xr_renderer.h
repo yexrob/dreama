@@ -2214,8 +2214,15 @@ typedef struct XrCtx {
         // Passthrough window ("透视键盘区") updates queued from Java/UI threads.
         int hasPtWinConfig;
         PtWinRect ptWinConfig;
+        // Dedicated toggle command (L3): enables/disables without overwriting live
+        // native edited geometry with a stale Java cache.
+        int hasPtWinEnabled;
+        int ptWinEnabledVal;
         // 0 = none, 1 = begin edit, 2 = commit & stop edit, 3 = cancel edit
         int ptWinEditCmd;
+        // Monotonic command sequence echoed back in IN_PT_WIN_APPLIED_SEQ (L4).
+        int hasPtWinCmdSeq;
+        int ptWinCmdSeq;
         // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
         // holding both runs them in that order and the later one's numbers stand
         uint32_t screenDimsSeq;
@@ -2305,12 +2312,15 @@ typedef struct XrCtx {
     int dmSurroundResetOut;
     float transportYieldVFrac;
 
-    // World-locked passthrough window ("透视键盘区") state, GL cutout/outline
-    // passes (drawn inside roomSwapchain — zero extra swapchains), recentre
-    // re-anchoring clock, and per-frame dirty flags handed back to Java.
-    PtWinRect ptWin;
+    // World-locked passthrough window ("透视键盘区") state, dedicated half-res
+    // no-depth backdrop swapchain for Void/Dim/Full-PT-edit (M1b), GL VBO +
+    // linear-light cutout/outline passes, canonical STAGE/LOCAL storage (B1/M2),
+    // post-commit button swallow (B3), and command sequence tracking (L4).
+    PtWinRect ptWin;            // Live render/edit coordinates in LOCAL space
+    PtWinRect ptWinCanonical;   // Canonical persisted coordinates (STAGE when available, else LOCAL)
     PtWinEditState ptWinEdit;
     PtWinRecentreClock ptWinRecentre;
+    PtWinSwallowState ptWinSwallow;
     int ptWinStageValid;
     XrPosef ptWinLastStageInLocal;
     int ptWinDirtyOut;
@@ -2320,17 +2330,37 @@ typedef struct XrCtx {
     int ptWinPickerHover;
     int ptWinBPrev;
     int ptWinEditHandActive;
+    int ptWinAppliedSeq;
+    uint32_t ptWinStateGen;
+    uint32_t ptWinRoomGen;
+    uint32_t ptBackdropGen;
+    int ptWinRoomHasCut;
     int roomRenderedThisFrame;
-    int roomBackdropHasAlpha;
+    // Dedicated half-res RGBA8 no-depth backdrop swapchain for Void / Dim / Full-PT edit
+    XrSwapchain ptBackdropSwapchain;
+    uint32_t ptBackdropImageCount;
+    XrSwapchainImageOpenGLESKHR* ptBackdropImages;
+    GLuint ptBackdropFbo;
+    int ptBackdropEyeW;
+    int ptBackdropEyeH;
+    int ptBackdropRendered;
+    int ptBackdropFailed;
+    int ptBackdropEnvKind;
+    XrView ptBackdropViews[ROOM_EYES];
+    int ptBackdropViewsValid;
+    // Shared unit-quad VBO & shaders for cutout/outline passes
+    GLuint ptWinQuadVbo;
     GLuint ptWinCutProgram;
     GLint ptWinCutViewProjUniform;
     GLint ptWinCutCenterUniform;
     GLint ptWinCutCosSinUniform;
+    GLint ptWinCutQuadHalfUniform;
     GLint ptWinCutRectUniform;
     GLuint ptWinOutlineProgram;
     GLint ptWinOutlineViewProjUniform;
     GLint ptWinOutlineCenterUniform;
     GLint ptWinOutlineCosSinUniform;
+    GLint ptWinOutlineQuadHalfUniform;
     GLint ptWinOutlineRectUniform;
     GLint ptWinOutlineHoverCornerUniform;
     GLint ptWinOutlineActiveCornerUniform;
@@ -2747,8 +2777,9 @@ void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 int ptWinShowsCutout(const XrCtx* ctx);
 int ptWinShowsOutline(const XrCtx* ctx);
 int ptWinNeedsAlphaBlend(const XrCtx* ctx);
-int ptWinNeedsBackdropPass(const XrCtx* ctx);
-void renderPassthroughWindowBackdropIfNeeded(XrCtx* ctx);
+int ptWinUsesBackdropSwapchain(const XrCtx* ctx);
+void releasePtBackdropSwapchain(XrCtx* ctx);
+void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx);
 void destroyPassthroughWindowGl(XrCtx* ctx);
 
 // xr_model.c: the bundled controller model

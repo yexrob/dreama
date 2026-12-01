@@ -99,6 +99,8 @@ typedef struct {
     XrCompositionLayerColorScaleBiasKHR immersiveDimScale;
     XrCompositionLayerProjection room;
     XrCompositionLayerProjectionView roomViews[ROOM_EYES];
+    XrCompositionLayerProjection ptBackdrop;
+    XrCompositionLayerProjectionView ptBackdropViews[ROOM_EYES];
     XrCompositionLayerQuad dimmer;
     XrCompositionLayerQuad groundGrid;
     XrCompositionLayerQuad groundContact;
@@ -537,20 +539,23 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
     }
 }
 
-// The 3d room (or world-locked passthrough-window backdrop/outline for void/dim),
-// drawn per eye into the one projection layer with zero extra swapchains.
-static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    int ptBackdrop = ptWinNeedsBackdropPass(ctx);
-    int showRoom = ptBackdrop
-            ? (ctx->roomRendered && ctx->roomViewsValid && ctx->roomSwapchain != XR_NULL_HANDLE)
-            : overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid,
-                                   ctx->passthrough);
-    if (showRoom) {
+// The 3d room, drawn per eye into its projection layer. When a passthrough
+// window is active in a room, the cutout was blended directly into roomSwapchain
+// and the layer is submitted with source alpha blending.
+static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers,
+                         int* outRoomCutAdded) {
+    if (outRoomCutAdded != NULL) {
+        *outRoomCutAdded = 0;
+    }
+    if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid, ctx->passthrough)
+            && ctx->roomSwapchain != XR_NULL_HANDLE) {
+        int useAlpha = ((ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx))
+                        && ctx->ptWinRoomHasCut) ? 1 : 0;
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));
         memset(layers->roomViews, 0, sizeof(layers->roomViews));
         room->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-        room->layerFlags = ptBackdrop
+        room->layerFlags = useAlpha
                 ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
         // World locked, even when the screen is head locked, or the room would
         // swing about with the viewer
@@ -571,7 +576,49 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
             projView->subImage.imageRect.extent.height = ctx->roomEyeHeight;
             projView->subImage.imageArrayIndex = 0;
         }
+        uint32_t before = layers->count;
         pushLayer(ctx, layers, room);
+        if (useAlpha && layers->count > before && outRoomCutAdded != NULL) {
+            *outRoomCutAdded = 1;
+        }
+    }
+}
+
+// Dedicated lightweight half-res no-depth backdrop layer for passthrough window
+// in Void, Dim, or Full-Passthrough-Edit (M1b). Never touches roomSwapchain.
+static void addPtBackdropLayer(XrCtx* ctx, FrameLayers* layers, int* outBackdropAdded) {
+    if (outBackdropAdded != NULL) {
+        *outBackdropAdded = 0;
+    }
+    if (!ptWinUsesBackdropSwapchain(ctx)
+            || !ctx->ptBackdropRendered || !ctx->ptBackdropViewsValid
+            || ctx->ptBackdropSwapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    XrCompositionLayerProjection* bd = &layers->ptBackdrop;
+    memset(bd, 0, sizeof(*bd));
+    memset(layers->ptBackdropViews, 0, sizeof(layers->ptBackdropViews));
+    bd->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+    bd->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    bd->space = ctx->localSpace;
+    bd->viewCount = ROOM_EYES;
+    bd->views = layers->ptBackdropViews;
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        XrCompositionLayerProjectionView* pv = &layers->ptBackdropViews[eye];
+        pv->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        pv->pose = ctx->ptBackdropViews[eye].pose;
+        pv->fov = ctx->ptBackdropViews[eye].fov;
+        pv->subImage.swapchain = ctx->ptBackdropSwapchain;
+        pv->subImage.imageRect.offset.x = eye * ctx->ptBackdropEyeW;
+        pv->subImage.imageRect.offset.y = 0;
+        pv->subImage.imageRect.extent.width = ctx->ptBackdropEyeW;
+        pv->subImage.imageRect.extent.height = ctx->ptBackdropEyeH;
+        pv->subImage.imageArrayIndex = 0;
+    }
+    uint32_t before = layers->count;
+    pushLayer(ctx, layers, bd);
+    if (layers->count > before && outBackdropAdded != NULL) {
+        *outBackdropAdded = 1;
     }
 }
 
@@ -636,10 +683,12 @@ static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
 
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
 // the 3D room layer and gated on palette sessions so Moonlight streaming is unaffected.
-static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    // When the passthrough window is active in Dim mode, roomSwapchain renders the
-    // dimmed backdrop with the world-space desk cutout directly, so skip the flat quad.
-    if (ptWinNeedsBackdropPass(ctx) && ctx->roomRendered && ctx->roomViewsValid) {
+static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers,
+                           int ptBackdropAdded) {
+    // When the dedicated passthrough-window backdrop layer was actually submitted
+    // in Dim mode, it already draws the dimmed backdrop with the world-space cut.
+    // Otherwise (e.g. feature off or backdrop creation failed), fall back cleanly.
+    if (ptBackdropAdded) {
         return;
     }
     if (paletteShowDimmerLayer(sessionHasPalette(ctx), view->roomOn, ctx->passthrough,
@@ -3295,23 +3344,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     XrFrameEndInfo endInfo = { XR_TYPE_FRAME_END_INFO };
     endInfo.displayTime = ctx->predictedDisplayTime;
-    // Some runtimes only bring the cameras up on a change of blend mode seen
-    // after the session is focused, and asking for alpha blend from the very
-    // first frame leaves them off for the whole session. Submitting the first
-    // focused frame opaque gives every runtime the transition it wants. Later
-    // switches from the picker are long past this point.
-    // The splash is opaque for as long as it is fully up, so the cameras
-    // wait for it to start going, which is also after the first focused frame
-    int wantPassthrough = (ctx->passthrough || ptWinNeedsAlphaBlend(ctx))
-            && ctx->alphaBlendSupported;
-    int blendNow = wantPassthrough && ctx->focusedFrames > 0 && !splashUp;
-    endInfo.environmentBlendMode = blendNow
-            ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    if (blendNow && !ctx->passthroughBlendSaid) {
-        ctx->passthroughBlendSaid = 1;
-        LOGI("passthrough blend enabled after %d focused frames", ctx->focusedFrames);
-        LOGEV("passthrough blend enabled after %d focused frames", ctx->focusedFrames);
-    }
+    int focusedFramesBefore = ctx->focusedFrames;
     if (ctx->sessionState == XR_SESSION_STATE_FOCUSED) {
         ctx->focusedFrames++;
     }
@@ -3322,13 +3355,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     layers.modelsCarryPointer = 0;
     setLayerSettings(ctx, &layers);
     int toastAdded = 0;
+    int roomCutAdded = 0;
+    int ptBackdropAdded = 0;
 
     // Behind the splash while it is fully up there is nothing to see, so
     // nothing else goes up with it
     if (!splashUp && !imm) {
-        renderPassthroughWindowBackdropIfNeeded(ctx);
-        addRoomLayer(ctx, &view, &layers);
-        addDimmerLayer(ctx, &view, &layers);
+        updatePassthroughWindowLayersIfNeeded(ctx);
+        addRoomLayer(ctx, &view, &layers, &roomCutAdded);
+        addPtBackdropLayer(ctx, &layers, &ptBackdropAdded);
+        addDimmerLayer(ctx, &view, &layers, ptBackdropAdded);
         addGroundRefLayer(ctx, &view, &layers);
         if (!pictureHidden) {
             addGlowLayer(ctx, &view, &layers);
@@ -3428,6 +3464,33 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->layerLimitWarned = 1;
         LOGW("submitted %u composition layers against a limit of %d",
              layers.count, effectiveLimit);
+    }
+
+    // B2: Request ALPHA_BLEND only after confirming whether the room-cutout or
+    // backdrop layer survived into the final submitted layer list; otherwise
+    // an opaque environment (Void/Room) stays safely OPAQUE instead of turning
+    // into full passthrough. First focused frame & splash stay opaque as before.
+    int cutoutLayerSubmitted = 0;
+    for (uint32_t i = 0; i < layers.count; i++) {
+        if ((ptBackdropAdded && layers.order[i] == (const XrCompositionLayerBaseHeader*)&layers.ptBackdrop)
+                || (roomCutAdded && layers.order[i] == (const XrCompositionLayerBaseHeader*)&layers.room)) {
+            cutoutLayerSubmitted = 1;
+            break;
+        }
+    }
+    int ptWinWantsAlpha = (!imm && ptWinNeedsAlphaBlend(ctx)) ? 1 : 0;
+    int blendNow = ptWinShouldRequestAlphaBlend(ctx->alphaBlendSupported,
+                                                focusedFramesBefore,
+                                                splashUp,
+                                                ctx->passthrough,
+                                                ptWinWantsAlpha,
+                                                cutoutLayerSubmitted);
+    endInfo.environmentBlendMode = blendNow
+            ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    if (blendNow && !ctx->passthroughBlendSaid) {
+        ctx->passthroughBlendSaid = 1;
+        LOGI("passthrough blend enabled after %d focused frames", focusedFramesBefore);
+        LOGEV("passthrough blend enabled after %d focused frames", focusedFramesBefore);
     }
 
     endInfo.layerCount = layers.count;

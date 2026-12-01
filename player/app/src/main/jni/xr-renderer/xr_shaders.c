@@ -1343,8 +1343,9 @@ const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC =
     "}\n";
 
 // World-locked passthrough window ("透视键盘区") quad in LOCAL desk plane:
-// shares the exact horizontal rotation convention as ptWinLocalXZToWorld in
-// xr_passthrough_window.c so cutout, outline, and hit testing match identically.
+// reads normalized unit-quad vertices [-1, 1] from a static VBO and scales by
+// u_quadHalfExt, sharing the exact horizontal rotation convention as
+// ptWinLocalXZToWorld in xr_passthrough_window.c.
 const char* const PT_WINDOW_VERTEX_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -1352,21 +1353,24 @@ const char* const PT_WINDOW_VERTEX_SRC =
     "uniform mat4 u_viewProj;\n"
     "uniform vec3 u_center;\n"
     "uniform vec2 u_cosSin;\n"
+    "uniform vec2 u_quadHalfExt;\n"
     "out vec2 v_localXZ;\n"
     "void main() {\n"
+    "    vec2 localXZ = a_localXZ * u_quadHalfExt;\n"
     "    vec3 worldPos = vec3(\n"
-    "        u_center.x + a_localXZ.x * u_cosSin.x + a_localXZ.y * u_cosSin.y,\n"
+    "        u_center.x + localXZ.x * u_cosSin.x + localXZ.y * u_cosSin.y,\n"
     "        u_center.y,\n"
-    "        u_center.z - a_localXZ.x * u_cosSin.y + a_localXZ.y * u_cosSin.x\n"
+    "        u_center.z - localXZ.x * u_cosSin.y + localXZ.y * u_cosSin.x\n"
     "    );\n"
     "    gl_Position = u_viewProj * vec4(worldPos, 1.0);\n"
-    "    v_localXZ = a_localXZ;\n"
+    "    v_localXZ = localXZ;\n"
     "}\n";
 
-// Cutout pass: rendered with GL_ZERO, GL_SRC_ALPHA over the already-drawn
-// environment (3D room, dimmed backdrop, or void black) so premultiplied RGBA
-// scales smoothly by keepAlpha (0 inside the rounded rect, 1.5 cm Hermite
-// feather, 1 outside) with zero dark fringe.
+// Cutout pass: rendered with glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA)
+// over the already-drawn environment (3D room, dimmed backdrop, or void black).
+// Because room colours are stored gamma-encoded (~2.2) without GL_FRAMEBUFFER_SRGB_EXT,
+// scaling RGB by pow(keepAlpha, 1/2.2) multiplies linear light by keepAlpha while setting
+// alpha to keepAlpha (0 inside, 1.5 cm Hermite feather, 1 outside), preventing an sRGB dark fringe.
 const char* const PT_WINDOW_CUT_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -1380,7 +1384,8 @@ const char* const PT_WINDOW_CUT_FRAGMENT_SRC =
     "    vec2 q = abs(v_localXZ) - (halfExt - vec2(rad));\n"
     "    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
     "    float keepAlpha = smoothstep(0.0, feather, sdf);\n"
-    "    fragColor = vec4(0.0, 0.0, 0.0, keepAlpha);\n"
+    "    float srgbFactor = keepAlpha > 0.0 ? pow(keepAlpha, 1.0 / 2.2) : 0.0;\n"
+    "    fragColor = vec4(srgbFactor, srgbFactor, srgbFactor, keepAlpha);\n"
     "}\n";
 
 // Edit-mode glowing outline + four corner resize handles, rendered with

@@ -808,9 +808,10 @@ static void pollEvents(XrCtx* ctx) {
                     immersiveRecentre(ctx, change->changeTime, hold, change->poseValid,
                                       change->poseInPreviousSpace);
                     // Keep the physical desk passthrough window anchored to the real desk
-                    // across LOCAL reference-space recentres (direct pose delta when offered,
-                    // or STAGE-in-LOCAL delta fallback).
-                    ptWinRecentreSchedule(&ctx->ptWinRecentre, change->changeTime,
+                    // across LOCAL reference-space recentres (STAGE-canonical headsets
+                    // re-project automatically every frame; no-STAGE runtimes apply this
+                    // clock after the same 100 ms hold head aim uses).
+                    ptWinRecentreSchedule(&ctx->ptWinRecentre, change->changeTime, hold,
                                           change->poseValid ? 1 : 0,
                                           change->poseInPreviousSpace,
                                           ctx->ptWinStageValid,
@@ -970,6 +971,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     destroyArtSwapchain(ctx, &ctx->outlineSwapchain, &ctx->outlineImages);
     destroyArtSwapchain(ctx, &ctx->glowSwapchain, &ctx->glowImages);
     destroyArtSwapchain(ctx, &ctx->roomSwapchain, &ctx->roomImages);
+    destroyArtSwapchain(ctx, &ctx->ptBackdropSwapchain, &ctx->ptBackdropImages);
     destroyArtSwapchain(ctx, &ctx->modelSwapchain, &ctx->modelImages);
     destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
     destroyArtSwapchain(ctx, &ctx->toastSwapchain, &ctx->toastImages);
@@ -1145,9 +1147,11 @@ int reclaimSwapchainsForVideoUpgrade(XrCtx* ctx) {
         ctx->panelFades[FADE_REPORT].level = 0.0f;
         ctx->panelFades[FADE_REPORT].running = 0;
     }
-    if (roomEffective(ctx) == 0 && !ptWinNeedsBackdropPass(ctx)
-            && ctx->roomSwapchain != XR_NULL_HANDLE) {
+    if (roomEffective(ctx) == 0 && ctx->roomSwapchain != XR_NULL_HANDLE) {
         releaseRoomSwapchain(ctx);
+    }
+    if (!ptWinUsesBackdropSwapchain(ctx) && ctx->ptBackdropSwapchain != XR_NULL_HANDLE) {
+        releasePtBackdropSwapchain(ctx);
     }
     if (!ctx->stickBadgeVisible && !ctx->screenAdjustActive
             && ctx->stickBadgeSwapchain != XR_NULL_HANDLE) {
