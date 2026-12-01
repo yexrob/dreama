@@ -11117,26 +11117,29 @@ static float b5CompareCached(const OverlaySurroundBandFrame* bf, const OverlaySu
     return worst;
 }
 
-// B5: with static content, head turning alone no longer changes what the band texture is drawn
-// from on every 0.05 deg yaw step (600 changes over a 30 deg turn before): the texture yaw
-// follows the level yaw in steps (0.5..2 deg by band elevation) and the layer is turned the rest
-// of the way, rigidly about the anchor, so the band's axis is the level band's exactly and
-// content sits within ~0.1 deg (30 deg of the gaze) / ~0.4 deg (to 75 deg) of the exact band.
-// The clearance fade is read from tables kept between frames: within 0.01 of the exact alpha
-// (same kept comments, same rects), nothing recomputed while nothing changes, almost nothing on
-// a head turn (the tables do not depend on the band yaw), the exact path on a new band shape.
+// B5: the texture yaw follows the level yaw in elevation-dependent steps bounded so the rigid
+// normal-to-normal residual (overlaySurroundApplyLevelResidual) keeps every comment's world
+// azimuth within 0.05 deg (actually <= 0.015 deg) across the full 150 deg band. Near the horizon
+// (|e| small) larger steps (up to 2 deg at e = 0) avoid redundant redraws on static content; at
+// steeper elevations (e.g. -28..-70 deg) the step tightens below the 0.05 deg head-yaw deadband
+// so comments never drift or ratchet horizontally. The clearance fade tables stay reusable across
+// every head turn (they do not depend on band yaw).
 static OverlaySurroundRemapCache g_b5Cache;
 static void testSurroundTexYawStepsAndRemapCache(void) {
     const float deg2rad = (float)M_PI / 180.0f;
     const float rad2deg = 180.0f / (float)M_PI;
 
-    // 1. Step by band elevation: fine where the band is steep, 2 deg near the horizon
+    // 1. Step by band elevation: tight where the band is steep (to bound world-azimuth drift
+    //    < 0.015 deg), up to 2 deg at the horizon where the rigid rotation is exact
     CHECK_NEAR(overlaySurroundTexYawStepDeg(0.0f), OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG, 1e-6f);
-    CHECK_NEAR(overlaySurroundTexYawStepDeg(-50.0f), OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG, 1e-6f);
+    float s5 = overlaySurroundTexYawStepDeg(-5.0f);
+    CHECK(s5 > 0.40f && s5 < 0.65f);
+    float s10 = overlaySurroundTexYawStepDeg(10.0f);
+    CHECK(s10 > 0.15f && s10 < 0.25f);
     float s28 = overlaySurroundTexYawStepDeg(-28.0f);
-    CHECK(s28 > 1.2f && s28 < 1.45f);
-    float s40 = overlaySurroundTexYawStepDeg(40.0f);
-    CHECK(s40 > 0.5f && s40 < 0.65f);
+    CHECK(s28 > 0.02f && s28 < 0.05f);
+    float s50 = overlaySurroundTexYawStepDeg(-50.0f);
+    CHECK(s50 > 0.005f && s50 < 0.025f);
     CHECK_NEAR(overlaySurroundTexYawStepDeg(NAN), OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG, 1e-6f);
     for (int e = 1; e <= 90; e++) {
         float a = overlaySurroundTexYawStepDeg((float)e);
@@ -11146,17 +11149,20 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
     }
 
     // 2. Hysteresis: held within a step (also across +-pi), snapped to the level yaw beyond it
-    float st = s28 * deg2rad;
-    CHECK(overlaySurroundStepTexYaw(0.3f, -28.0f, 0.0f, 0) == 0.3f);
-    CHECK(overlaySurroundStepTexYaw(0.3f + 0.9f * st, -28.0f, 0.3f, 1) == 0.3f);
-    CHECK(overlaySurroundStepTexYaw(0.3f - 0.9f * st, -28.0f, 0.3f, 1) == 0.3f);
-    CHECK(overlaySurroundStepTexYaw(0.3f + 1.1f * st, -28.0f, 0.3f, 1) == 0.3f + 1.1f * st);
+    float st = s10 * deg2rad;
+    CHECK(overlaySurroundStepTexYaw(0.3f, 10.0f, 0.0f, 0) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f + 0.9f * st, 10.0f, 0.3f, 1) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f - 0.9f * st, 10.0f, 0.3f, 1) == 0.3f);
+    CHECK(overlaySurroundStepTexYaw(0.3f + 1.1f * st, 10.0f, 0.3f, 1) == 0.3f + 1.1f * st);
     float nearPi = (float)M_PI - 0.2f * st;
-    CHECK(overlaySurroundStepTexYaw(-(float)M_PI + 0.3f * st, -28.0f, nearPi, 1) == nearPi);
-    CHECK(overlaySurroundStepTexYaw(NAN, -28.0f, 0.4f, 1) == 0.4f);
-    CHECK(overlaySurroundStepTexYaw(NAN, -28.0f, 0.4f, 0) == 0.0f);
+    CHECK(overlaySurroundStepTexYaw(-(float)M_PI + 0.3f * st, 10.0f, nearPi, 1) == nearPi);
+    CHECK(overlaySurroundStepTexYaw(NAN, 10.0f, 0.4f, 1) == 0.4f);
+    CHECK(overlaySurroundStepTexYaw(NAN, 10.0f, 0.4f, 0) == 0.0f);
 
-    // 3. Static content, a 30 deg head turn in 0.05 deg steps (the level yaw's deadband)
+    // 3. Static content, a 30 deg head turn in 0.05 deg steps:
+    //    near the horizon (e = -5 deg), stepping cuts texture redraws by ~10x while staying
+    //    drift-free; on the steep auto band (e < -28 deg), texYaw follows every 0.05 deg step
+    //    so world azimuth never drifts.
     B5Scene sc;
     b5AutoScene(&sc, 0.0f);
     CHECK(sc.lay.effectivePos == DANMAKU_POS_SURROUND && sc.lay.surroundManual == 0);
@@ -11192,11 +11198,29 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
             prevAfter = sa;
         }
         CHECK(changesBefore >= 590);
-        CHECK(changesAfter >= (int)(30.0f / stepC) - 1);
-        CHECK(changesAfter <= (int)(30.0f / stepC) + 1);
+        CHECK(changesAfter >= 590);
+    }
+    {
+        // Near-horizon band (e = -5 deg): stepped texYaw reduces redraws to ~30/step (~59)
+        OverlayDanmakuZoneLayout flatLay;
+        b4Layout(&flatLay, -5.0f, 2.0f);
+        float stepFlat = overlaySurroundTexYawStepDeg(-5.0f);
+        float tex = 0.0f;
+        int texValid = 0, texChanges = 0;
+        for (int k = 0; k <= 600; k++) {
+            float level = (sc.screenYawDeg + 0.05f * (float)k) * deg2rad;
+            float nextTex = overlaySurroundStepTexYaw(level, -5.0f, tex, texValid);
+            if (texValid && nextTex != tex) texChanges++;
+            tex = nextTex;
+            texValid = 1;
+            CHECK(fabsf(level - tex) <= stepFlat * deg2rad + 1e-6f);
+        }
+        float effFlatStep = ceilf(stepFlat / 0.05f) * 0.05f;
+        CHECK(texChanges >= (int)(30.0f / effFlatStep) - 2);
+        CHECK(texChanges <= (int)(30.0f / effFlatStep) + 2);
     }
 
-    // 4. The turned layer: the level band's axis exactly, content within the pop bound
+    // 4. The turned layer: the level band's axis exactly, content within the strict 0.02 deg bound
     {
         const float es[5] = { -50.0f, -28.0f, -10.0f, 10.0f, 40.0f };
         for (int ie = 0; ie < 5; ie++) {
@@ -11219,7 +11243,8 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
                 Vec3 nT = quatRotate(sT.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
                 Vec3 nL = quatRotate(sL.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
                 Vec3 n0 = quatRotate(before.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-                CHECK(vecDot(n0, nL) < 1.0f - 1e-6f || fabsf(es[ie]) < 1e-3f);
+                Vec3 dn = vecSub(n0, nL);
+                CHECK(sqrtf(vecDot(dn, dn)) > 1e-4f || fabsf(es[ie]) < 1e-3f);
                 CHECK_NEAR(nT.x, nL.x, 2e-5f);
                 CHECK_NEAR(nT.y, nL.y, 2e-5f);
                 CHECK_NEAR(nT.z, nL.z, 2e-5f);
@@ -11230,7 +11255,7 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
                             sT.quadPose.position.z - sc.anchor.z };
                 CHECK_NEAR(sqrtf(vecDot(qd, qd)), sT.radius, 1e-4f);
                 CHECK(sT.radius == sL.radius && sT.centralAngle == before.centralAngle);
-                double nearMax = 0.0, farMax = 0.0;
+                double nearMax = 0.0, farMax = 0.0, azMax = 0.0;
                 for (int d = -75; d <= 75; d++) {
                     float A = level * rad2deg + (float)d;
                     float thT = overlaySurroundBandAngleForAzimuth(es[ie], 0.0f, A - tex * rad2deg);
@@ -11239,6 +11264,11 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
                     B4V pL = b4CylPoint(&sL, (thL - bL.bandCenterDeg) * deg2rad, 0.0);
                     B4V a = { pT.x - sc.anchor.x, pT.y - sc.anchor.y, pT.z - sc.anchor.z };
                     B4V b = { pL.x - sc.anchor.x, pL.y - sc.anchor.y, pL.z - sc.anchor.z };
+                    double azT = atan2(-a.x, -a.z) * 180.0 / M_PI;
+                    double dAzT = azT - A;
+                    while (dAzT > 180.0) dAzT -= 360.0;
+                    while (dAzT < -180.0) dAzT += 360.0;
+                    if (fabs(dAzT) > azMax) azMax = fabs(dAzT);
                     double azL = atan2(-b.x, -b.z) * 180.0 / M_PI;
                     double dAz = azL - A;
                     while (dAz > 180.0) dAz -= 360.0;
@@ -11250,8 +11280,9 @@ static void testSurroundTexYawStepsAndRemapCache(void) {
                     if (d >= -30 && d <= 30) { if (ang > nearMax) nearMax = ang; }
                     else if (ang > farMax) farMax = ang;
                 }
-                CHECK(nearMax <= 0.12);
-                CHECK(farMax <= 0.45);
+                CHECK(azMax <= 0.015);
+                CHECK(nearMax <= 0.02);
+                CHECK(farMax <= 0.02);
             }
         }
         // Nothing to turn, or nothing finite to turn by: unchanged
@@ -12494,6 +12525,652 @@ static void testDreamaHostLayerBudgetAndDropPolicy(void) {
     }
 }
 
+static float dmDriftWrap180(float d) {
+    while (d > 180.0f) d -= 360.0f;
+    while (d <= -180.0f) d += 360.0f;
+    return d;
+}
+
+static Vec3 dmDriftEvalCylinderTexel(const OverlaySurfaceGeom* s, float u, float v) {
+    float localYaw = (0.5f - u) * s->centralAngle;
+    float cylH = (s->radius * s->centralAngle) / s->aspectRatio;
+    float yLocal = (0.5f - v) * cylH;
+    Vec3 pLocal = { -s->radius * sinf(localYaw), yLocal, -s->radius * cosf(localYaw) };
+    Vec3 off = quatRotate(s->axisPose.orientation, pLocal);
+    return (Vec3){
+        s->axisPose.position.x + off.x,
+        s->axisPose.position.y + off.y,
+        s->axisPose.position.z + off.z
+    };
+}
+
+typedef struct {
+    OverlaySurroundSegment segs[OVERLAY_SURROUND_MAX_SEGMENTS];
+    float verts[OVERLAY_SURROUND_MAX_SEGMENTS * 4 * 6];
+    int segCount;
+    int drawTexW;
+    int drawTexH;
+    int projSrcW;
+    int projSrcH;
+    XrPosef eyePose;
+    OverlayDanmakuProjView pv;
+    float vp[16];
+} DmDriftProjFrame;
+
+static int dmDriftBuildProjFrame(const OverlaySurfaceGeom* s,
+                                 int drawTexW, int drawTexH, int projSrcW, int projSrcH,
+                                 XrPosef eyePose, XrFovf eyeFullFov,
+                                 DmDriftProjFrame* out) {
+    memset(out, 0, sizeof(*out));
+    out->segCount = overlayBuildSurroundFlatSegments(s, out->segs, OVERLAY_SURROUND_MAX_SEGMENTS);
+    if (out->segCount <= 0) return 0;
+    int built = overlayBuildSurroundProjVertices(out->segs, out->segCount, drawTexW, drawTexH,
+                                                 projSrcW, projSrcH, out->verts,
+                                                 (int)(sizeof(out->verts) / sizeof(out->verts[0])));
+    if (built != out->segCount) return 0;
+    out->drawTexW = drawTexW;
+    out->drawTexH = drawTexH;
+    out->projSrcW = projSrcW;
+    out->projSrcH = projSrcH;
+    out->eyePose = eyePose;
+    overlayComputeDanmakuProjView(s, eyePose, eyeFullFov, 2160, 2160, 4096, 4096, 4096,
+                                  OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG, &out->pv);
+    if (out->pv.visible) {
+        float proj[16], view[16];
+        projectionFromFov(proj, out->pv.fov, 0.05f, 100.0f);
+        viewFromPose(view, eyePose);
+        matMul(out->vp, proj, view);
+    }
+    return 1;
+}
+
+// Evaluates texture coordinate (u, v) on the pre-built flat-segment vertices produced by
+// overlayBuildSurroundFlatSegments + overlayBuildSurroundProjVertices, projects through
+// overlayComputeDanmakuProjView + projectionFromFov + viewFromPose, and unprojects back
+// into world space (simulating the OpenXR projection layer compositor).
+static int dmDriftEvalProjTexel(const DmDriftProjFrame* pf, float u, float v,
+                                Vec3* outWorldPos, Vec3* outUnprojDir) {
+    if (pf->segCount <= 0) return 0;
+    int idx = (int)floorf(u * (float)pf->segCount);
+    if (idx < 0) idx = 0;
+    if (idx >= pf->segCount) idx = pf->segCount - 1;
+    const OverlaySurroundSegment* seg = &pf->segs[idx];
+    const float* vBase = pf->verts + idx * 4 * 6;
+    float su = (seg->u1 > seg->u0) ? ((u - seg->u0) / (seg->u1 - seg->u0)) : 0.5f;
+    float tv = 1.0f - v; // v=0 top -> tv=1, v=1 bottom -> tv=0
+
+    // Interpolate xyz and uvq from the exact vertex buffer (0=TL, 1=TR, 2=BL, 3=BR)
+    float interp[6];
+    for (int k = 0; k < 6; k++) {
+        float top = vBase[0 * 6 + k] * (1.0f - su) + vBase[1 * 6 + k] * su;
+        float bot = vBase[2 * 6 + k] * (1.0f - su) + vBase[3 * 6 + k] * su;
+        interp[k] = bot * (1.0f - tv) + top * tv;
+    }
+    float uScale = pf->projSrcW > 0 ? ((float)pf->drawTexW / (float)pf->projSrcW) : 1.0f;
+    float vScale = pf->projSrcH > 0 ? ((float)pf->drawTexH / (float)pf->projSrcH) : 1.0f;
+    float gotS = interp[3] / (interp[5] > 1e-6f ? interp[5] : 1.0f);
+    float gotT = interp[4] / (interp[5] > 1e-6f ? interp[5] : 1.0f);
+    if (fabsf(gotS - u * uScale) > 1e-4f || fabsf(gotT - tv * vScale) > 1e-4f) {
+        return -1;
+    }
+    Vec3 pWorld = { interp[0], interp[1], interp[2] };
+    if (outWorldPos != NULL) *outWorldPos = pWorld;
+    if (!pf->pv.visible) return 1;
+
+    const float* vp = pf->vp;
+    float cx = vp[0] * pWorld.x + vp[4] * pWorld.y + vp[8] * pWorld.z + vp[12];
+    float cy = vp[1] * pWorld.x + vp[5] * pWorld.y + vp[9] * pWorld.z + vp[13];
+    float cw = vp[3] * pWorld.x + vp[7] * pWorld.y + vp[11] * pWorld.z + vp[15];
+    if (cw <= 1e-5f) return 1;
+    float ndcX = cx / cw;
+    float ndcY = cy / cw;
+    if (fabsf(ndcX) > 1.0f || fabsf(ndcY) > 1.0f) return 1;
+
+    float l = tanf(pf->pv.fov.angleLeft), r = tanf(pf->pv.fov.angleRight);
+    float d = tanf(pf->pv.fov.angleDown), uF = tanf(pf->pv.fov.angleUp);
+    Vec3 rayEye = { 0.5f * (ndcX + 1.0f) * (r - l) + l,
+                    0.5f * (ndcY + 1.0f) * (uF - d) + d,
+                    -1.0f };
+    if (outUnprojDir != NULL) *outUnprojDir = quatRotate(pf->eyePose.orientation, rayEye);
+    return 2;
+}
+
+static void testSurroundWorldAzimuthStabilityAcrossHeadTurn(void) {
+    const float deg2rad = (float)M_PI / 180.0f;
+    const float rad2deg = 180.0f / (float)M_PI;
+    const Vec3 anchor = { 0.0f, 0.0f, 0.0f };
+    const XrPosef screenPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -3.0f } };
+    const XrFovf fullFov = { -52.0f * deg2rad, 52.0f * deg2rad, 52.0f * deg2rad, -52.0f * deg2rad };
+
+    // 1. Real path sweep psi in -60..+60 deg (0.1 deg steps) through:
+    //    overlaySurroundStepLevelYaw -> overlaySurroundStepTexYaw ->
+    //    overlayComputeSurroundSurfaceAtHeadYaw -> overlaySurroundApplyLevelResidual ->
+    //    overlayComputeSurroundBandFrame -> overlaySurroundRemapInstances ->
+    //    native cylinder AND projection (overlayBuildSurroundFlatSegments +
+    //    overlayBuildSurroundProjVertices + overlayComputeDanmakuProjView).
+    const float testElevs[8] = { -28.0f, -40.0f, -50.0f, -70.0f, -10.0f, -5.0f, 0.0f, 35.0f };
+    const int testManual[8] = { 0, 1, 1, 1, 1, 1, 1, 1 };
+    const float testAlphas[5] = { -60.0f, -30.0f, 0.0f, 30.0f, 60.0f };
+    for (int ie = 0; ie < 8; ie++) {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_SURROUND;
+        cfg.screenFovDeg = 50.0f;
+        cfg.screenVFovDeg = 29.0f;
+        cfg.screenCenterElevDeg = 0.0f;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = (ie == 3) ? 2.0f : 1.4f;
+        cfg.requestedRows = (ie == 3) ? 5 : 4;
+        cfg.surroundManual = testManual[ie];
+        cfg.surroundElevDeg = testElevs[ie];
+        cfg.surroundRadiusM = 1.8f;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        CHECK(lay.effectivePos == DANMAKU_POS_SURROUND);
+        float eC = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+        float vs[3] = { lay.texMarginV + 0.04f, 0.5f, 1.0f - lay.texMarginV - 0.04f };
+
+        float prevLevel = 0.0f, prevTex = 0.0f;
+        int levelValid = 0, texValid = 0;
+        float maxCylAzErr = 0.0f, maxProjAzErr = 0.0f, maxMidElErr = 0.0f;
+        float maxLevelTiltErr = 0.0f;
+        int projSamples = 0;
+        float eyePitchDeg = (eC < -45.0f) ? -35.0f : 0.0f;
+
+        for (int step = -600; step <= 600; step++) {
+            float psiDeg = 0.1f * (float)step;
+            XrQuaternionf qYaw = axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, psiDeg * deg2rad);
+            XrQuaternionf qPitch = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, eyePitchDeg * deg2rad);
+            XrQuaternionf headOri = quatNorm(quatMul(qYaw, qPitch));
+
+            int lv = 0;
+            float levelYaw = overlaySurroundStepLevelYaw(headOri, anchor, anchor, &lay, 3.0f,
+                                                         prevLevel, levelValid, &lv);
+            CHECK(lv == 1);
+            prevLevel = levelYaw;
+            levelValid = lv;
+
+            float texYaw = overlaySurroundStepTexYaw(levelYaw, eC, prevTex, texValid);
+            prevTex = texYaw;
+            texValid = 1;
+
+            OverlaySurfaceGeom sCyl, sProj;
+            CHECK(overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 1, &lay,
+                                                         texYaw, &sCyl) == 1);
+            overlaySurroundApplyLevelResidual(&sCyl, anchor, eC, texYaw, levelYaw);
+            CHECK(overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 0, &lay,
+                                                         texYaw, &sProj) == 1);
+            overlaySurroundApplyLevelResidual(&sProj, anchor, eC, texYaw, levelYaw);
+
+            // Band axis stays levelled at levelYaw (tangent at gaze is horizontal)
+            Vec3 nCyl = quatRotate(sCyl.axisPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+            Vec3 gazeHoriz = { -sinf(levelYaw), 0.0f, -cosf(levelYaw) };
+            Vec3 tangent = {
+                nCyl.y * gazeHoriz.z - nCyl.z * gazeHoriz.y,
+                nCyl.z * gazeHoriz.x - nCyl.x * gazeHoriz.z,
+                nCyl.x * gazeHoriz.y - nCyl.y * gazeHoriz.x
+            };
+            float tLen = sqrtf(tangent.x * tangent.x + tangent.y * tangent.y + tangent.z * tangent.z);
+            float ty = tLen > 1e-5f ? (tangent.y / tLen) : 0.0f;
+            if (ty < -1.0f) ty = -1.0f;
+            if (ty > 1.0f) ty = 1.0f;
+            float tiltDeg = fabsf(asinf(ty)) * rad2deg;
+            if (tiltDeg > maxLevelTiltErr) maxLevelTiltErr = tiltDeg;
+
+            OverlaySurroundBandFrame bf;
+            CHECK(overlayComputeSurroundBandFrame(anchor, screenPose, &lay, texYaw, &bf) == 1);
+
+            XrPosef eyePose = { headOri, { 0.0f, 0.0f, 0.0f } };
+            DmDriftProjFrame pf;
+            CHECK(dmDriftBuildProjFrame(&sProj, lay.texW, lay.texH, 4096, 1024,
+                                        eyePose, fullFov, &pf) == 1);
+            for (int ia = 0; ia < 5; ia++) {
+                float alpha = testAlphas[ia];
+                for (int iv = 0; iv < 3; iv++) {
+                    DanmakuGpuInstance inst;
+                    memset(&inst, 0, sizeof(inst));
+                    float w = 0.08f, h = 0.06f;
+                    inst.rect[0] = 0.5f - alpha / lay.widthDeg - 0.5f * w;
+                    inst.rect[1] = vs[iv] - 0.5f * h;
+                    inst.rect[2] = w;
+                    inst.rect[3] = h;
+                    inst.colorAlpha[3] = 1.0f;
+                    if (overlaySurroundRemapInstances(&bf, NULL, &inst, 1) != 1) {
+                        continue;
+                    }
+                    float uC = inst.rect[0] + 0.5f * inst.rect[2];
+                    float vC = inst.rect[1] + 0.5f * inst.rect[3];
+
+                    Vec3 ptCyl = dmDriftEvalCylinderTexel(&sCyl, uC, vC);
+                    float azCyl = atan2f(-ptCyl.x, -ptCyl.z) * rad2deg;
+                    float errCyl = fabsf(dmDriftWrap180(azCyl - alpha));
+                    if (errCyl > maxCylAzErr) maxCylAzErr = errCyl;
+
+                    if (iv == 1) {
+                        float elCyl = atan2f(ptCyl.y, sqrtf(ptCyl.x * ptCyl.x + ptCyl.z * ptCyl.z)) * rad2deg;
+                        float expectEl = atanf(tanf(eC * deg2rad) * cosf((alpha - levelYaw * rad2deg) * deg2rad)) * rad2deg;
+                        float elErr = fabsf(elCyl - expectEl);
+                        if (elErr > maxMidElErr) maxMidElErr = elErr;
+                    }
+
+                    Vec3 ptProj = { 0, 0, 0 }, unprojDir = { 0, 0, 0 };
+                    int pr = dmDriftEvalProjTexel(&pf, uC, vC, &ptProj, &unprojDir);
+                    CHECK(pr > 0); // -1 means UV mismatch in overlayBuildSurroundProjVertices
+                    float azSeg = atan2f(-ptProj.x, -ptProj.z) * rad2deg;
+                    float errSeg = fabsf(dmDriftWrap180(azSeg - alpha));
+                    if (errSeg > maxProjAzErr) maxProjAzErr = errSeg;
+                    if (pr == 2) {
+                        float azUnp = atan2f(-unprojDir.x, -unprojDir.z) * rad2deg;
+                        float errUnp = fabsf(dmDriftWrap180(azUnp - alpha));
+                        if (errUnp > maxProjAzErr) maxProjAzErr = errUnp;
+                        projSamples++;
+                    }
+                }
+            }
+        }
+        printf("  [surround-drift] e=%+5.1f: cylAz=%.4f projAz=%.4f midEl=%.4f tilt=%.4f deg (projSamples=%d)\n",
+               eC, maxCylAzErr, maxProjAzErr, maxMidElErr, maxLevelTiltErr, projSamples);
+        CHECK(projSamples > 0);
+        CHECK(maxLevelTiltErr < 0.01f);
+        CHECK(maxCylAzErr <= 0.05f);
+        CHECK(maxProjAzErr <= 0.05f);
+        CHECK(maxMidElErr <= 0.05f);
+    }
+
+    // 2. Content-hash cache reuse (overlayDanmakuContentHash) across psi in -60..+60 deg:
+    //    verifies stale-texture reuse on a new axisPose stays within 0.05 deg for SURROUND
+    //    (both 3072 normal bucket and 2048 smaller bucket), while non-surround hash stays unchanged.
+    {
+        const float hashElevs[2] = { -28.0f, -50.0f };
+        const int hashTexWs[2] = { DANMAKU_TEX_W, 2048 };
+        for (int ie = 0; ie < 2; ie++) {
+            OverlayDanmakuZoneConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.requestedPos = DANMAKU_POS_SURROUND;
+            cfg.screenFovDeg = 50.0f;
+            cfg.screenVFovDeg = 29.0f;
+            cfg.screenDistM = 3.0f;
+            cfg.cylinderSupported = 1;
+            cfg.fontDeg = 1.4f;
+            cfg.requestedRows = 4;
+            cfg.surroundManual = (ie == 1);
+            cfg.surroundElevDeg = hashElevs[ie];
+            cfg.surroundRadiusM = 1.8f;
+            OverlayDanmakuZoneLayout lay;
+            overlayResolveDanmakuZone(&cfg, &lay);
+            float eC = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+            for (int iw = 0; iw < 2; iw++) {
+                int texW = hashTexWs[iw];
+                float maxHashAzErr = 0.0f;
+                for (int ia = 0; ia < 5; ia++) {
+                    float alpha = testAlphas[ia];
+                    float prevLevel = 0.0f, prevTex = 0.0f;
+                    int levelValid = 0, texValid = 0;
+                    uint64_t cachedHash = 0;
+                    int cacheValid = 0;
+                    float cachedU = 0.5f, cachedV = 0.5f;
+                    for (int step = -600; step <= 600; step++) {
+                        float psiDeg = 0.1f * (float)step;
+                        XrQuaternionf headOri = axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, psiDeg * deg2rad);
+                        int lv = 0;
+                        float levelYaw = overlaySurroundStepLevelYaw(headOri, anchor, anchor, &lay, 3.0f,
+                                                                     prevLevel, levelValid, &lv);
+                        prevLevel = levelYaw;
+                        levelValid = lv;
+                        float texYaw = overlaySurroundStepTexYaw(levelYaw, eC, prevTex, texValid);
+                        prevTex = texYaw;
+                        texValid = 1;
+
+                        OverlaySurfaceGeom sCyl;
+                        overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 1, &lay, texYaw, &sCyl);
+                        overlaySurroundApplyLevelResidual(&sCyl, anchor, eC, texYaw, levelYaw);
+                        OverlaySurroundBandFrame bf;
+                        overlayComputeSurroundBandFrame(anchor, screenPose, &lay, texYaw, &bf);
+
+                        DanmakuGpuInstance inst;
+                        memset(&inst, 0, sizeof(inst));
+                        float w = 0.08f, h = 0.06f;
+                        inst.rect[0] = 0.5f - alpha / lay.widthDeg - 0.5f * w;
+                        inst.rect[1] = lay.texMarginV + 0.04f;
+                        inst.rect[2] = w;
+                        inst.rect[3] = h;
+                        inst.colorAlpha[3] = 1.0f;
+                        if (overlaySurroundRemapInstances(&bf, NULL, &inst, 1) != 1) {
+                            cacheValid = 0;
+                            continue;
+                        }
+                        OverlayDanmakuZoneLayout rb = lay;
+                        rb.widthDeg = bf.bandWidthDeg;
+                        OverlayDanmakuContentHashIn hin;
+                        memset(&hin, 0, sizeof(hin));
+                        hin.renderLayout = &rb;
+                        hin.gpuInst = &inst;
+                        hin.visible = 1;
+                        hin.texW = texW;
+                        hin.texH = lay.texH;
+                        hin.eyeCount = 1;
+                        hin.posFadeAlpha = 1.0f;
+                        hin.effOpacity = 0.8f;
+                        uint64_t hVal = overlayDanmakuContentHash(&hin);
+                        if (!cacheValid || hVal != cachedHash) {
+                            cachedHash = hVal;
+                            cacheValid = 1;
+                            cachedU = inst.rect[0] + 0.5f * inst.rect[2];
+                            cachedV = inst.rect[1] + 0.5f * inst.rect[3];
+                        }
+                        Vec3 pt = dmDriftEvalCylinderTexel(&sCyl, cachedU, cachedV);
+                        float az = atan2f(-pt.x, -pt.z) * rad2deg;
+                        float err = fabsf(dmDriftWrap180(az - alpha));
+                        if (err > maxHashAzErr) maxHashAzErr = err;
+                    }
+                }
+                printf("  [surround-hash] e=%+5.1f texW=%d: maxCachedAzErr=%.4f deg\n",
+                       eC, texW, maxHashAzErr);
+                CHECK(maxHashAzErr <= 0.05f);
+            }
+        }
+    }
+
+    // 3. Scrolling comment world angular speed stays constant during a 60 deg/s head turn at 90 Hz
+    {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_SURROUND;
+        cfg.screenFovDeg = 50.0f;
+        cfg.screenVFovDeg = 29.0f;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = 1.4f;
+        cfg.requestedRows = 4;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        float eC = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+        float prevLevel = 0.0f, prevTex = 0.0f;
+        int levelValid = 0, texValid = 0;
+        const float dt = 1.0f / 90.0f;
+        const float scrollSpeedDegS = 10.0f;
+        float prevAz = 0.0f;
+        int hasPrev = 0;
+        float maxPosErr = 0.0f, maxSpeedErr = 0.0f;
+        for (int f = 0; f < 180; f++) {
+            float t = (float)f * dt;
+            float psiDeg = -60.0f + 60.0f * t;
+            float alpha = -50.0f + scrollSpeedDegS * t;
+            XrQuaternionf headOri = axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, psiDeg * deg2rad);
+            int lv = 0;
+            float levelYaw = overlaySurroundStepLevelYaw(headOri, anchor, anchor, &lay, 3.0f,
+                                                         prevLevel, levelValid, &lv);
+            prevLevel = levelYaw;
+            levelValid = lv;
+            float texYaw = overlaySurroundStepTexYaw(levelYaw, eC, prevTex, texValid);
+            prevTex = texYaw;
+            texValid = 1;
+
+            OverlaySurfaceGeom sCyl;
+            overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 1, &lay, texYaw, &sCyl);
+            overlaySurroundApplyLevelResidual(&sCyl, anchor, eC, texYaw, levelYaw);
+            OverlaySurroundBandFrame bf;
+            overlayComputeSurroundBandFrame(anchor, screenPose, &lay, texYaw, &bf);
+
+            DanmakuGpuInstance inst;
+            memset(&inst, 0, sizeof(inst));
+            float w = 0.08f, h = 0.06f;
+            inst.rect[0] = 0.5f - alpha / lay.widthDeg - 0.5f * w;
+            inst.rect[1] = 0.5f - 0.5f * h;
+            inst.rect[2] = w;
+            inst.rect[3] = h;
+            inst.colorAlpha[3] = 1.0f;
+            CHECK(overlaySurroundRemapInstances(&bf, NULL, &inst, 1) == 1);
+            Vec3 pt = dmDriftEvalCylinderTexel(&sCyl, inst.rect[0] + 0.5f * inst.rect[2], 0.5f);
+            float az = atan2f(-pt.x, -pt.z) * rad2deg;
+            float posErr = fabsf(dmDriftWrap180(az - alpha));
+            if (posErr > maxPosErr) maxPosErr = posErr;
+            if (hasPrev) {
+                float vel = dmDriftWrap180(az - prevAz) / dt;
+                float sErr = fabsf(vel - scrollSpeedDegS);
+                if (sErr > maxSpeedErr) maxSpeedErr = sErr;
+            }
+            prevAz = az;
+            hasPrev = 1;
+        }
+        printf("  [surround-scroll] 60 deg/s head turn @90Hz: maxPosErr=%.4f deg, maxVelErr=%.4f deg/s\n",
+               maxPosErr, maxSpeedErr);
+        CHECK(maxPosErr <= 0.05f);
+        CHECK(maxSpeedErr <= 0.5f);
+    }
+
+    // 4. Projection swapchain narrowed-FOV & pose cache (overlayDanmakuProjSwapUnchanged):
+    //    never reuses an old-psi image with a mismatched pose or narrowed FOV.
+    {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_SURROUND;
+        cfg.screenFovDeg = 50.0f;
+        cfg.screenVFovDeg = 29.0f;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 0;
+        cfg.fontDeg = 1.4f;
+        cfg.requestedRows = 4;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        OverlaySurfaceGeom s0, s1;
+        overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 0, &lay, 0.0f, &s0);
+        overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 0, &lay, 0.2f * deg2rad, &s1);
+
+        XrPosef eye0 = { axisAngleQuat((Vec3){ 0, 1, 0 }, 0.0f), { 0, 0, 0 } };
+        XrPosef eye1 = { axisAngleQuat((Vec3){ 0, 1, 0 }, 0.2f * deg2rad), { 0, 0, 0 } };
+        OverlayDanmakuProjView pv0, pv1;
+        overlayComputeDanmakuProjView(&s0, eye0, fullFov, 2160, 2160, 4096, 4096, 4096,
+                                      OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG, &pv0);
+        overlayComputeDanmakuProjView(&s1, eye1, fullFov, 2160, 2160, 4096, 4096, 4096,
+                                      OVERLAY_DANMAKU_PROJ_FOV_MARGIN_DEG, &pv1);
+
+        OverlayDanmakuProjSwapCheck chk;
+        memset(&chk, 0, sizeof(chk));
+        chk.cacheValid = 1;
+        chk.allocW = chk.cacheAllocW = 2048;
+        chk.allocH = chk.cacheAllocH = 512;
+        chk.surface = &s0;
+        chk.cacheSurface = &s0;
+        for (int e = 0; e < 2; e++) {
+            chk.eyePoses[e] = chk.cacheEyePoses[e] = eye0;
+            chk.eyeFullFovs[e] = chk.cacheEyeFullFovs[e] = fullFov;
+            chk.cacheNarrowFovs[e] = pv0.fov;
+            chk.pv[e] = pv0;
+            chk.cachePvVis[e] = pv0.visible;
+            chk.cachePvW[e] = pv0.width;
+            chk.cachePvH[e] = pv0.height;
+        }
+        CHECK(overlayDanmakuProjSwapUnchanged(&chk) == 1);
+
+        // Changing surface for a new psi invalidates cache
+        chk.surface = &s1;
+        CHECK(overlayDanmakuProjSwapUnchanged(&chk) == 0);
+        chk.surface = &s0;
+
+        // Changing eye pose invalidates cache
+        chk.eyePoses[0] = eye1;
+        CHECK(overlayDanmakuProjSwapUnchanged(&chk) == 0);
+        chk.eyePoses[0] = eye0;
+
+        // Changing narrowed pv.fov (even with identical fullFov & viewport px) invalidates cache
+        chk.pv[0].fov.angleLeft += 0.005f;
+        chk.pv[0].fov.angleRight += 0.005f;
+        CHECK(overlayDanmakuProjSwapUnchanged(&chk) == 0);
+    }
+
+    // 5. Head translation <= 0.5 m keeps anchor fixed and anchor-space world azimuth within 0.05 deg;
+    //    > 0.5 m re-anchors cleanly onto headPos; lane compression is independent of head yaw psi.
+    {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_SURROUND;
+        cfg.screenFovDeg = 50.0f;
+        cfg.screenVFovDeg = 29.0f;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = 1.4f;
+        cfg.requestedRows = 4;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        float eC = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+        float k0 = overlaySurroundLaneCompression(lay.topElevDeg, lay.botElevDeg);
+        CHECK(k0 > 0.80f && k0 < 0.92f);
+
+        OverlaySurroundAnchor st = { 1, { 0.0f, 0.0f, 0.0f } };
+        overlayUpdateSurroundAnchor(&st, (Vec3){ 0.49f, 0.0f, 0.0f }, 1, 0);
+        CHECK_NEAR(st.pos.x, 0.0f, 1e-6f);
+        // Sweep psi with head 0.25 m off anchor: anchor-space world azimuth stays within 0.05 deg
+        float prevLevel = 0.0f, prevTex = 0.0f;
+        int levelValid = 0, texValid = 0;
+        float maxOffErr = 0.0f;
+        Vec3 offHead = { 0.25f, 0.0f, 0.0f };
+        for (int step = -60; step <= 60; step++) {
+            XrQuaternionf headOri = axisAngleQuat((Vec3){ 0, 1, 0 }, (float)step * deg2rad);
+            int lv = 0;
+            float levelYaw = overlaySurroundStepLevelYaw(headOri, offHead, st.pos, &lay, 3.0f,
+                                                         prevLevel, levelValid, &lv);
+            prevLevel = levelYaw;
+            levelValid = lv;
+            float texYaw = overlaySurroundStepTexYaw(levelYaw, eC, prevTex, texValid);
+            prevTex = texYaw;
+            texValid = 1;
+            OverlaySurfaceGeom sCyl;
+            overlayComputeSurroundSurfaceAtHeadYaw(st.pos, screenPose, 3.0f, 1, &lay, texYaw, &sCyl);
+            overlaySurroundApplyLevelResidual(&sCyl, st.pos, eC, texYaw, levelYaw);
+            OverlaySurroundBandFrame bf;
+            overlayComputeSurroundBandFrame(st.pos, screenPose, &lay, texYaw, &bf);
+            DanmakuGpuInstance inst;
+            memset(&inst, 0, sizeof(inst));
+            float w = 0.08f, h = 0.06f;
+            inst.rect[0] = 0.5f - 30.0f / lay.widthDeg - 0.5f * w;
+            inst.rect[1] = 0.5f - 0.5f * h;
+            inst.rect[2] = w;
+            inst.rect[3] = h;
+            inst.colorAlpha[3] = 1.0f;
+            CHECK(overlaySurroundRemapInstances(&bf, NULL, &inst, 1) == 1);
+            Vec3 pt = dmDriftEvalCylinderTexel(&sCyl, inst.rect[0] + 0.5f * inst.rect[2], 0.5f);
+            Vec3 rel = vecSub(pt, st.pos);
+            float az = atan2f(-rel.x, -rel.z) * rad2deg;
+            float err = fabsf(dmDriftWrap180(az - 30.0f));
+            if (err > maxOffErr) maxOffErr = err;
+        }
+        CHECK(maxOffErr <= 0.05f);
+
+        // Crossing > 0.5 m re-anchors to headPos and shifts contentYaw to keep facing the screen
+        overlayUpdateSurroundAnchor(&st, (Vec3){ 0.51f, 0.0f, 0.0f }, 1, 0);
+        CHECK_NEAR(st.pos.x, 0.51f, 1e-6f);
+        float newContentYawDeg = overlaySurroundContentYawRad(st.pos, screenPose, &lay) * rad2deg;
+        CHECK_NEAR(newContentYawDeg, atan2f(0.51f, 3.0f) * rad2deg, 0.01f);
+    }
+
+    // 6. Rolled/pitched head + manual azimuth offset + cached clearance remap + row-count stability
+    {
+        OverlayDanmakuZoneConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.requestedPos = DANMAKU_POS_SURROUND;
+        cfg.screenFovDeg = 50.0f;
+        cfg.screenVFovDeg = 29.0f;
+        cfg.screenDistM = 3.0f;
+        cfg.cylinderSupported = 1;
+        cfg.fontDeg = 1.4f;
+        cfg.requestedRows = 4;
+        cfg.surroundManual = 1;
+        cfg.surroundAzOffsetDeg = 35.0f;
+        cfg.surroundElevDeg = -28.0f;
+        cfg.surroundRadiusM = 1.8f;
+        OverlayDanmakuZoneLayout lay;
+        overlayResolveDanmakuZone(&cfg, &lay);
+        CHECK(lay.rows == 4);
+        float eC = 0.5f * (lay.topElevDeg + lay.botElevDeg);
+        float prevLevel = 0.0f, prevTex = 0.0f;
+        int levelValid = 0, texValid = 0;
+        float maxRolledErr = 0.0f;
+        OverlaySurroundClearance clr;
+        memset(&clr, 0, sizeof(clr));
+        clr.active = 1;
+        overlayComputeScreenBottomEdgeProfile(anchor, screenPose, 2.8f, 1.58f, 0.0f, 0, &clr.screenBot);
+        static OverlaySurroundRemapCache rc;
+        memset(&rc, 0, sizeof(rc));
+        for (int step = -60; step <= 60; step++) {
+            XrQuaternionf qY = axisAngleQuat((Vec3){ 0, 1, 0 }, (float)step * deg2rad);
+            XrQuaternionf qP = axisAngleQuat((Vec3){ 1, 0, 0 }, -20.0f * deg2rad);
+            XrQuaternionf qR = axisAngleQuat((Vec3){ 0, 0, 1 }, 15.0f * deg2rad);
+            XrQuaternionf headOri = quatNorm(quatMul(quatMul(qY, qP), qR));
+            int lv = 0;
+            float levelYaw = overlaySurroundStepLevelYaw(headOri, anchor, anchor, &lay, 3.0f,
+                                                         prevLevel, levelValid, &lv);
+            prevLevel = levelYaw;
+            levelValid = lv;
+            float texYaw = overlaySurroundStepTexYaw(levelYaw, eC, prevTex, texValid);
+            prevTex = texYaw;
+            texValid = 1;
+            OverlaySurfaceGeom sCyl;
+            overlayComputeSurroundSurfaceAtHeadYaw(anchor, screenPose, 3.0f, 1, &lay, texYaw, &sCyl);
+            overlaySurroundApplyLevelResidual(&sCyl, anchor, eC, texYaw, levelYaw);
+            OverlaySurroundBandFrame bf;
+            overlayComputeSurroundBandFrame(anchor, screenPose, &lay, texYaw, &bf);
+
+            // Fixed comment at content centre -> world azimuth == +35 deg
+            DanmakuGpuInstance inst;
+            memset(&inst, 0, sizeof(inst));
+            float w = 0.08f, h = 0.06f;
+            inst.rect[0] = 0.5f - 0.5f * w;
+            inst.rect[1] = 0.5f - 0.5f * h;
+            inst.rect[2] = w;
+            inst.rect[3] = h;
+            inst.colorAlpha[3] = 1.0f;
+            if (overlaySurroundRemapInstancesCached(&bf, &clr, &rc, &inst, 1) == 1) {
+                Vec3 pt = dmDriftEvalCylinderTexel(&sCyl, inst.rect[0] + 0.5f * inst.rect[2], 0.5f);
+                float az = atan2f(-pt.x, -pt.z) * rad2deg;
+                float err = fabsf(dmDriftWrap180(az - 35.0f));
+                if (err > maxRolledErr) maxRolledErr = err;
+            }
+        }
+        CHECK(maxRolledErr <= 0.05f);
+    }
+
+    // 7. Non-surround strips (ABOVE / BELOW / CROSS / INSIDE) keep unchanged integer-texel hashing
+    {
+        const int nonSurPos[4] = {
+            DANMAKU_POS_ABOVE, DANMAKU_POS_BELOW, DANMAKU_POS_CROSS, DANMAKU_POS_INSIDE
+        };
+        for (int ip = 0; ip < 4; ip++) {
+            OverlayDanmakuZoneLayout lay;
+            memset(&lay, 0, sizeof(lay));
+            lay.effectivePos = nonSurPos[ip];
+            lay.widthDeg = 60.0f;
+            lay.heightDeg = 10.0f;
+            lay.texW = 2048;
+            lay.texH = 384;
+            DanmakuGpuInstance instA, instB;
+            memset(&instA, 0, sizeof(instA));
+            instA.rect[0] = 500.0f / 2048.0f;
+            instA.rect[1] = 0.25f;
+            instA.rect[2] = 100.0f / 2048.0f;
+            instA.rect[3] = 0.20f;
+            instA.colorAlpha[3] = 1.0f;
+            instB = instA;
+            // +0.20 texel stays in the same integer texel bucket for non-surround
+            instB.rect[0] = 500.20f / 2048.0f;
+            OverlayDanmakuContentHashIn hinA, hinB;
+            memset(&hinA, 0, sizeof(hinA));
+            hinA.renderLayout = &lay;
+            hinA.gpuInst = &instA;
+            hinA.visible = 1;
+            hinA.texW = 2048;
+            hinA.texH = 384;
+            hinA.eyeCount = 1;
+            hinA.posFadeAlpha = 1.0f;
+            hinA.effOpacity = 0.8f;
+            hinB = hinA;
+            hinB.gpuInst = &instB;
+            CHECK(overlayDanmakuContentHash(&hinA) == overlayDanmakuContentHash(&hinB));
+        }
+    }
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -12555,5 +13232,6 @@ int main(void) {
     testNearScreenOverlaysSitOnTheScreenPlane();
     testFlatModeDockLayerBudget();
     testDreamaHostLayerBudgetAndDropPolicy();
+    testSurroundWorldAzimuthStabilityAcrossHeadTurn();
     return checksDone("xr_overlay");
 }

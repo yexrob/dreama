@@ -2853,9 +2853,16 @@ float overlaySurroundTexYawStepDeg(float centerElevDeg) {
     if (!isfinite(centerElevDeg)) {
         return OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG;
     }
-    float e = degToRad(clampf(centerElevDeg, -80.0f, 80.0f));
-    float t = tanf(e);
-    return clampf(OVERLAY_SURROUND_TEX_YAW_POP_DEG / (0.6f * t * t + 0.02f),
+    float e = degToRad(fabsf(clampf(centerElevDeg, -80.0f, 80.0f)));
+    float se = sinf(e);
+    float ce = cosf(e);
+    // Worst-case world-azimuth shift per deg of texYaw lag under rigid normal-to-normal rotation:
+    // midline sin^2(e) plus off-midline row shear conservatively bounded across 1..5 rows.
+    float sens = se * se + 0.25f * se / (ce > 0.12f ? ce : 0.12f);
+    if (sens <= 1e-6f) {
+        return OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG;
+    }
+    return clampf(OVERLAY_SURROUND_TEX_YAW_POP_DEG / sens,
                   OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG, OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG);
 }
 
@@ -3076,8 +3083,9 @@ uint64_t overlayDanmakuContentHash(const OverlayDanmakuContentHashIn* in) {
     h = overlayFnvMixU32(h, (uint32_t)in->dragging);
     h = overlayFnvMixU32(h, (uint32_t)(in->atlasRevision & 0xFFFFFFFFu));
     h = overlayFnvMixU32(h, (uint32_t)(in->atlasRevision >> 32));
+    int isSurround = (renderLayout->effectivePos == DANMAKU_POS_SURROUND) ? 1 : 0;
     h = overlayFnvMixU32(h, (uint32_t)renderLayout->effectivePos);
-    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->widthDeg * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->widthDeg * (isSurround ? 1000.0f : 100.0f)));
     h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->heightDeg * 100.0f));
     h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->featherDeg * 100.0f));
     h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->texMarginV * 10000.0f));
@@ -3092,7 +3100,10 @@ uint64_t overlayDanmakuContentHash(const OverlayDanmakuContentHashIn* in) {
     h = overlayFnvMixU32(h, (uint32_t)lrintf(in->effOpacity * 1000.0f));
     h = overlayFnvMixU32(h, (uint32_t)lrintf(in->backingFeatherU * 10000.0f));
     h = overlayFnvMixU32(h, (uint32_t)lrintf(in->backingFeatherV * 10000.0f));
-    float fw = (float)in->texW;
+    // SURROUND pairs the cached texture with a per-frame level-band surface whose orientation
+    // updates with head yaw: 1/8-texel horizontal quantization (< 0.01 deg at 2048..3072 px)
+    // avoids stale-texture drift while preserving 100% reuse when head yaw is still or e == 0.
+    float fw = (float)in->texW * (isSurround ? 8.0f : 1.0f);
     float fh = (float)in->texH;
     for (int i = 0; i < in->visible && in->gpuInst != NULL; i++) {
         const DanmakuGpuInstance* inst = &in->gpuInst[i];
@@ -3163,6 +3174,13 @@ int overlayDanmakuProjSwapUnchanged(const OverlayDanmakuProjSwapCheck* chk) {
                 || fabsf(chk->eyeFullFovs[e].angleRight - chk->cacheEyeFullFovs[e].angleRight) > 1e-4f
                 || fabsf(chk->eyeFullFovs[e].angleUp - chk->cacheEyeFullFovs[e].angleUp) > 1e-4f
                 || fabsf(chk->eyeFullFovs[e].angleDown - chk->cacheEyeFullFovs[e].angleDown) > 1e-4f) {
+            return 0;
+        }
+        if (chk->pv[e].visible
+                && (fabsf(chk->pv[e].fov.angleLeft - chk->cacheNarrowFovs[e].angleLeft) > 1e-4f
+                    || fabsf(chk->pv[e].fov.angleRight - chk->cacheNarrowFovs[e].angleRight) > 1e-4f
+                    || fabsf(chk->pv[e].fov.angleUp - chk->cacheNarrowFovs[e].angleUp) > 1e-4f
+                    || fabsf(chk->pv[e].fov.angleDown - chk->cacheNarrowFovs[e].angleDown) > 1e-4f)) {
             return 0;
         }
     }

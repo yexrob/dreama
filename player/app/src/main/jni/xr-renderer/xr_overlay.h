@@ -1336,18 +1336,16 @@ int overlaySurroundRemapInstancesCached(const OverlaySurroundBandFrame* bf,
                                         OverlaySurroundRemapCache* cache,
                                         DanmakuGpuInstance* inst, int count);
 
-// The band texture is laid out for a texture yaw that follows the band's level yaw in steps,
-// so head turning alone redraws it once per step, not every 0.05 deg. In between, the layer is
-// turned rigidly about the anchor from the texture yaw's band onto the level yaw's band (the
-// shortest turn between their normals, about the line where the two bands cross), so the band
-// stays level where it is looked at. Content then sits within a small pop of where the exact
-// band would put it (it re-lands there at the next step), growing with the band's elevation;
-// the step, OVERLAY_SURROUND_TEX_YAW_POP_DEG / (0.6 tan^2 e + 0.02) within 0.5..2 deg, keeps it
-// within 0.13 deg of where the exact band puts it over the band within 30 deg of the gaze (0.129
-// at e = +-50, the step at its floor; 0.119 at -28) and 0.42 deg beyond.
-#define OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG 0.5f
+// The band texture is laid out for a texture yaw that follows the band's level yaw in steps
+// bounded by the worst-case world-azimuth error of the rigid residual rotation
+// (overlaySurroundApplyLevelResidual). Near the horizon (|e| small) the rigid rotation preserves
+// world azimuth so larger steps (up to 2 deg at e = 0) avoid redundant redraws on static content;
+// at steeper elevations (e.g. default -28 deg to -70 deg) the non-rigid world-azimuth warp
+// grows as sin^2(e) + off-midline row shear, so the step tightens below the 0.05 deg head-yaw
+// deadband to keep every comment's world azimuth anchored within ~0.01 deg (well under 0.05 deg).
+#define OVERLAY_SURROUND_TEX_YAW_STEP_MIN_DEG 0.0f
 #define OVERLAY_SURROUND_TEX_YAW_STEP_MAX_DEG 2.0f
-#define OVERLAY_SURROUND_TEX_YAW_POP_DEG 0.25f
+#define OVERLAY_SURROUND_TEX_YAW_POP_DEG 0.015f
 float overlaySurroundTexYawStepDeg(float centerElevDeg);
 float overlaySurroundStepTexYaw(float levelYawRad, float centerElevDeg, float prevTexYawRad,
                                 int prevValid);
