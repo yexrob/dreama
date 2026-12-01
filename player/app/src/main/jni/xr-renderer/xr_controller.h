@@ -61,4 +61,46 @@ void controllerModelMatrix(XrPosef grip, int leftHand, float* out16);
 // matrix
 Vec3 controllerModelPoint(XrPosef grip, int leftHand, Vec3 local);
 
+// Extreme support vertices extracted from the controller render model
+// (models/controller.room), stored separately for right (0) and left (1) hands
+// in OpenXR grip space. Sampling 6 cardinal axes + 256 Fibonacci directions
+// retains ~111 unique vertices (< 1 mm max support error across all 3D resting
+// orientations) without keeping the full mesh in RAM.
+#define CONTROLLER_BOUNDS_MAX_VERTS 264
+
+// Documented fallback distance (metres) from controller grip origin down to a
+// flat desk surface when models/controller.room is missing or failed to load.
+// Derived from controller.room resting upright (-minY = 0.06015 m).
+#define CONTROLLER_BOTTOM_OFFSET_FALLBACK_M 0.060f
+
+typedef struct {
+    Vec3 minBound;
+    Vec3 maxBound;
+    Vec3 extremeVerts[CONTROLLER_BOUNDS_MAX_VERTS];
+    int extremeCount;
+} ControllerHandBounds;
+
+typedef struct {
+    int valid;
+    ControllerHandBounds hand[2]; // 0 = right, 1 = left
+} ControllerMeshBounds;
+
+// Clears bounds to the uninitialized state so controllerBottomOffset falls back
+// to CONTROLLER_BOTTOM_OFFSET_FALLBACK_M.
+void controllerMeshBoundsReset(ControllerMeshBounds* out);
+
+// Computes separate right (0) and left (1, X-mirrored) AABB and directional
+// extreme-vertex support sets from a right-hand grip-space vertex array
+// (positions at floats 0..2 of each vertex with stride `strideFloats`).
+// Returns 1 on success, 0 if inputs are empty or non-finite.
+int controllerMeshBoundsFromVertices(const float* verts, int vertexCount,
+                                     int strideFloats, ControllerMeshBounds* out);
+
+// Distance (metres, >= 0) from the controller's grip origin straight down
+// (-Y in world space) to the lowest point of the controller mesh in its
+// current 3D orientation `gripOri`, keeping left and right hands separate.
+// Falls back to CONTROLLER_BOTTOM_OFFSET_FALLBACK_M if `bounds` is missing.
+float controllerBottomOffset(const ControllerMeshBounds* bounds,
+                             XrQuaternionf gripOri, int leftHand);
+
 #endif

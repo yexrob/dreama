@@ -248,6 +248,44 @@ static void testDotSizeAdjustC5(void) {
     }
 }
 
+static void testControllerBottomOffset(void) {
+    // Missing or reset bounds must fall back to the documented constant.
+    XrQuaternionf id = { 0.0f, 0.0f, 0.0f, 1.0f };
+    CHECK_NEAR(controllerBottomOffset(NULL, id, 0), CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-6);
+    CHECK_NEAR(controllerBottomOffset(NULL, id, 1), CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-6);
+    ControllerMeshBounds empty;
+    controllerMeshBoundsReset(&empty);
+    CHECK(empty.valid == 0);
+    CHECK_NEAR(controllerBottomOffset(&empty, id, 0), CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-6);
+
+    // Synthetic asymmetric controller mesh (right hand extends +0.05 on +X, -0.02 on -X,
+    // -0.06 on -Y, +0.08 on +Y, -0.04 on -Z, +0.03 on +Z).
+    const float verts[] = {
+        -0.02f, -0.06f,  0.03f,
+         0.05f,  0.08f, -0.04f,
+         0.00f,  0.00f,  0.00f,
+    };
+    ControllerMeshBounds bounds;
+    CHECK(controllerMeshBoundsFromVertices(verts, 3, 3, &bounds) == 1);
+    CHECK(bounds.valid == 1);
+
+    // Upright: lowest point is y = -0.06 -> drop = 0.06 m for both hands.
+    CHECK_NEAR(controllerBottomOffset(&bounds, id, 0), 0.06f, 1e-5);
+    CHECK_NEAR(controllerBottomOffset(&bounds, id, 1), 0.06f, 1e-5);
+
+    // Rolled -90 deg about +Z (so local +X points straight down to world -Y):
+    // Right hand has max +X = 0.05; left hand mirrors X so its max +X = 0.02!
+    XrQuaternionf rollRightDown = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, -(float)M_PI * 0.5f);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollRightDown, 0), 0.05f, 1e-5);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollRightDown, 1), 0.02f, 1e-5);
+
+    // Rolled +90 deg about +Z (so local -X points straight down to world -Y):
+    // Right hand has -minX = 0.02; left hand has -minX = 0.05!
+    XrQuaternionf rollLeftDown = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, (float)M_PI * 0.5f);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollLeftDown, 0), 0.02f, 1e-5);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollLeftDown, 1), 0.05f, 1e-5);
+}
+
 int main(void) {
     testRaySwitch();
     testRayDrawn();
@@ -255,5 +293,6 @@ int main(void) {
     testModelMatrix();
     testDotSize();
     testDotSizeAdjustC5();
+    testControllerBottomOffset();
     return checksDone("xr_controller");
 }
