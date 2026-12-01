@@ -81,6 +81,7 @@ import com.limelight.local.stream.PrefsStore
 import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.preferences.PreferenceConfiguration
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -114,6 +115,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         private const val STATS_PERIOD_MS = 1_000L
         private const val GATE_PERIOD_MS = 100L
         private const val DEPTH_WAIT_NS = 20_000_000L
+        private const val MULTI_SCREEN_APPLY_DEBOUNCE_MS = 450L
     }
 
     private val playbackToken = Any()
@@ -131,6 +133,13 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     @Volatile private var decoder: HostVideoDecoder? = null
     @Volatile private var audio: HostAudioPlayer? = null
     @Volatile private var destroyed = false
+
+    // Multi-screen virtual secondary displays (screenIndex >= 1 -> lazy MediaCodec decoder).
+    private val extraDecoders = ConcurrentHashMap<Int, HostVideoDecoder>()
+    private val extraScreensSetupLock = Any()
+    @Volatile private var desiredMultiScreenCount = DreamaHostPaletteStore.DEFAULT_MULTI_SCREEN_COUNT
+    @Volatile private var desiredExtraScreenFps = DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS
+    private val multiScreenApplyTask = Runnable { applyMultiScreenChangeOnMain() }
 
     private lateinit var endpoint: DreamaHostEndpoint
     @Volatile private var hostName = ""
@@ -239,6 +248,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         hostName = intent.getStringExtra(EXTRA_NAME).orEmpty()
         prefsStore = AndroidPrefsStore.defaultPrefs(applicationContext)
         settings = DreamaHostSettings.read(prefsStore)
+        val initialUi = DreamaHostPaletteStore.read(prefsStore, Headsets.profile())
+        desiredMultiScreenCount = initialUi.multiScreenCount
+        desiredExtraScreenFps = initialUi.extraScreenFps
         LibraryScanner.acquirePlaybackHold(playbackToken)
         scope.launch { connectAndStart(first = true) }
     }
@@ -269,10 +281,24 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             val h = s.connect(endpoint, repair = false, PinProvider { pinAsked = true; null })
             host = h
             if (hostName.isEmpty()) hostName = h.hostName
-            val req = settings.toStartStreamRequest(decoders, h.hostCaps)
+            val headsetMaxExtra = renderer?.maxExtraScreens ?: XrShared.XR_MAX_EXTRA_SCREENS
+            val macSupportsMulti = DreamaCaps.has(h.hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
+            val macMaxExtra = if (macSupportsMulti) h.maxExtraScreens else 0
+            val effectiveMaxTotal = DreamaHostPaletteStore.effectiveMaxTotalScreens(
+                macSupportsMultiScreen = macSupportsMulti,
+                macMaxExtraScreens = macMaxExtra,
+                headsetMaxExtraScreens = headsetMaxExtra,
+            )
+            val reqExtraScreens = (desiredMultiScreenCount - 1).coerceIn(0, (effectiveMaxTotal - 1).coerceAtLeast(0))
+            val req = settings.toStartStreamRequest(
+                decoders = decoders,
+                hostCaps = h.hostCaps,
+                extraScreens = reqExtraScreens,
+                extraScreenFps = desiredExtraScreenFps,
+            )
             request = req
             LimeLog.info("$TAG starting ${req.maxWidth}x${req.maxHeight}@${req.fps} depth=${req.wantDepth} " +
-                "align=${settings.depthAlign.key} input=${req.wantInput} on ${h.hostName}")
+                "align=${settings.depthAlign.key} input=${req.wantInput} extraScreens=${req.extraScreens}@${req.extraScreenFps} on ${h.hostName}")
             val st = s.startStream(req)
             if (destroyed || session !== s) {
                 s.stop()
@@ -310,10 +336,18 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         warnedInput = false
         warnedModel = false
         LimeLog.info("$TAG stream ${st.width}x${st.height}@${st.fps} video=${st.videoCodec} " +
-            "audio=${st.audioCodec} depth=${st.depthWidth}x${st.depthHeight}@${st.depthFps}")
+            "audio=${st.audioCodec} depth=${st.depthWidth}x${st.depthHeight}@${st.depthFps} " +
+            "extraScreens=${st.activeExtraScreens.size}/${req.extraScreens}")
         input.frameWidth = st.width
         input.frameHeight = st.height
+        input.setScreenSize(0, st.width, st.height)
+        for (sc in st.activeExtraScreens) {
+            input.setScreenSize(sc.screenIndex, sc.width, sc.height)
+        }
+        val macSupportsMulti = DreamaCaps.has(h.hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
+        input.multiScreenActive = macSupportsMulti && st.activeExtraScreens.isNotEmpty()
         input.enabled = req.wantInput && DreamaCaps.has(h.hostCaps, DreamaCaps.HOST_INPUT)
+        syncHostMultiScreenCapsToPalette(h)
         startAudio(st)
         if (first) {
             if (!rendererStarting) {
@@ -327,13 +361,28 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             // A new stream: the gated ring forgets the last one's frames and the depths they waited for
             renderer?.resetLiveDepthGate()
             session?.requestKeyframe()
+            val rNow = renderer
+            if (rNow != null) {
+                scope.launch(Dispatchers.IO) {
+                    setupExtraScreens(rNow, st)
+                    setPaletteMultiScreenApplying(false)
+                }
+            } else {
+                setPaletteMultiScreenApplying(false)
+            }
             // The renderer keeps the size, rate, depth and ring it was started for: say when this one differs
             val plan = rendererPlan
             val note = plan?.note(st.width, st.height, st.fps, st.hasDepth) ?: RendererPlan.Note.NONE
+            val partialScreens = req.extraScreens > 0 && st.activeExtraScreens.size < req.extraScreens
             if (plan != null && note != RendererPlan.Note.NONE) {
                 plan.logLine(note, st.width, st.height, st.fps, st.hasDepth)?.let { LimeLog.warning("$TAG $it") }
                 renderer?.showNotice(getString(R.string.dreama_notice_reconnect_needed),
                     dreamaPlanNote(this, plan, note, st.width, st.height, st.fps))
+            } else if (partialScreens) {
+                renderer?.showNotice(
+                    getString(R.string.dreama_multi_screen_partial, 1 + st.activeExtraScreens.size, 1 + req.extraScreens),
+                    null,
+                )
             } else {
                 renderer?.showNotice(getString(R.string.dreama_connected_to, hostName), null)
             }
@@ -481,12 +530,170 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             return
         }
         startPaletteWorker(r, ui, defaultConvPct)
+        setupExtraScreens(r, st)
         session?.requestKeyframe()
         main.post {
-            r.showNotice(getString(R.string.dreama_connected_to, hostName), null)
+            val reqNow = request
+            if (reqNow != null && reqNow.extraScreens > 0 && st.activeExtraScreens.size < reqNow.extraScreens) {
+                r.showNotice(
+                    getString(R.string.dreama_multi_screen_partial, 1 + st.activeExtraScreens.size, 1 + reqNow.extraScreens),
+                    null,
+                )
+            } else {
+                r.showNotice(getString(R.string.dreama_connected_to, hostName), null)
+            }
             pushHostTelemetryToPalette()
             scheduleStats()
             if (gatedMode) main.postDelayed(gateTick, GATE_PERIOD_MS)
+        }
+    }
+
+    // ---- multi-screen secondary displays ----
+
+    /** Off main thread: creates swapchain surfaces & lazy MediaCodec decoders for active secondary screens. */
+    private fun setupExtraScreens(r: XrRenderer, st: StreamInfo) {
+        synchronized(extraScreensSetupLock) {
+            releaseAllExtraDecodersLocked()
+            r.releaseAllExtraScreenSurfaces()
+            if (destroyed) {
+                input.multiScreenActive = false
+                return
+            }
+            val extras = st.activeExtraScreens
+            if (extras.isEmpty()) {
+                input.multiScreenActive = false
+                return
+            }
+            var createdAny = false
+            for (sc in extras) {
+                if (destroyed) break
+                val idx = sc.screenIndex
+                if (idx <= 0) continue
+                val surf = r.acquireExtraScreenSurface(idx, sc.width, sc.height)
+                if (surf == null) {
+                    LimeLog.warning("$TAG extra screen $idx refused by swapchain budget")
+                    session?.dropSecondaryScreen(idx)
+                    r.showNotice(getString(R.string.dreama_multi_screen_surface_failed, idx + 1), null)
+                    continue
+                }
+                val hevc = sc.videoCodec == ControlMessage.StreamStarted.VIDEO_HEVC
+                val secPts = FramePtsMap()
+                val secLog = VideoFrameLog()
+                val secDecoder = HostVideoDecoder(
+                    surface = surf,
+                    hevc = hevc,
+                    ptsMap = secPts,
+                    frames = secLog,
+                    onFrameShown = { _, _ -> },
+                    onNeedKeyframe = { session?.requestKeyframe(idx) },
+                    onPictureSize = { w, h ->
+                        input.setScreenSize(idx, w, h)
+                        renderer?.updateExtraScreenSize(idx, w, h)
+                    },
+                    tagLabel = "screen-$idx",
+                    onStartFailed = { e ->
+                        LimeLog.warning("$TAG secondary MediaCodec failed on screen $idx: $e")
+                        dropExtraScreenLocally(idx, showDecoderFailedToast = true)
+                    },
+                )
+                secDecoder.setStreamSize(sc.width, sc.height)
+                extraDecoders[idx] = secDecoder
+                createdAny = true
+                session?.requestKeyframe(idx)
+            }
+            if (destroyed) {
+                releaseAllExtraDecodersLocked()
+                r.releaseAllExtraScreenSurfaces()
+                input.multiScreenActive = false
+            } else {
+                input.multiScreenActive = createdAny
+            }
+        }
+    }
+
+    private fun releaseAllExtraDecodersLocked() {
+        val snapshot = extraDecoders.values.toList()
+        extraDecoders.clear()
+        for (d in snapshot) {
+            d.release()
+        }
+    }
+
+    /** Drops one secondary screen after lazy MediaCodec failure or Mac-side removal. Thread-safe. */
+    private fun dropExtraScreenLocally(
+        screenIndex: Int,
+        showDecoderFailedToast: Boolean,
+        customToast: String? = null,
+    ) {
+        val removed = extraDecoders.remove(screenIndex) ?: return
+        session?.dropSecondaryScreen(screenIndex)
+        input.multiScreenActive = extraDecoders.isNotEmpty()
+        val msg = customToast ?: if (showDecoderFailedToast) {
+            getString(R.string.dreama_multi_screen_decoder_failed, screenIndex + 1)
+        } else {
+            null
+        }
+        if (msg != null) {
+            renderer?.showNotice(msg, null)
+        }
+        scope.launch(Dispatchers.IO) {
+            synchronized(extraScreensSetupLock) {
+                removed.release()
+                renderer?.releaseExtraScreenSurface(screenIndex)
+            }
+        }
+    }
+
+    private fun syncHostMultiScreenCapsToPalette(h: HostInfo?) {
+        val info = h ?: return
+        val macSupports = DreamaCaps.has(info.hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
+        val macMax = if (macSupports) info.maxExtraScreens else 0
+        val headsetMax = renderer?.maxExtraScreens ?: XrShared.XR_MAX_EXTRA_SCREENS
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.syncHostMultiScreenCaps(
+                macSupported = macSupports,
+                macMaxExtra = macMax,
+                headsetMaxExtra = headsetMax,
+            )
+            renderer?.let { redrawPaletteOnWorker(it) }
+        }
+    }
+
+    private fun setPaletteMultiScreenApplying(applying: Boolean, adding: Boolean = true) {
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.setHostMultiScreenApplying(applying, adding)
+            renderer?.let { redrawPaletteOnWorker(it) }
+        }
+    }
+
+    /** Main thread: gracefully restarts the Dreama Host stream to apply a new multi-screen count/FPS. */
+    private fun applyMultiScreenChangeOnMain() {
+        if (destroyed || ending) return
+        val old = session
+        session = null
+        streamingSession = null
+        scope.launch {
+            old?.stop()
+            withContext(Dispatchers.IO) {
+                synchronized(extraScreensSetupLock) {
+                    releaseAllExtraDecodersLocked()
+                    renderer?.releaseAllExtraScreenSurfaces()
+                }
+            }
+            if (destroyed || ending) return@launch
+            input.releaseAll()
+            input.multiScreenActive = false
+            ptsMap.newEpoch()
+            frameLog.clear()
+            firstMacDepthLogged.set(false)
+            depthCore?.resetStream() ?: depthRing.clear()
+            synchronized(lock) {
+                decoder?.reset()
+                audio?.clear()
+            }
+            connectAndStart(first = !rendererStarting)
         }
     }
 
@@ -496,8 +703,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         @Volatile var owner: DreamaHostSession? = null
 
         override fun onVideoFrame(unit: VideoAccessUnit) {
-            val d = decoder ?: return
-            d.feed(unit)
+            if (unit.screenIndex == 0) {
+                decoder?.feed(unit)
+            } else {
+                extraDecoders[unit.screenIndex]?.feed(unit)
+            }
         }
 
         override fun onDepthFrame(frame: DepthFrame) {
@@ -514,6 +724,17 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
         override fun onStatus(status: ControlMessage.Status) {
             main.post { handleStatus(status) }
+        }
+
+        override fun onScreenStatus(status: ControlMessage.ScreenStatus) {
+            if (status.screenIndex > 0 && !status.isActive) {
+                LimeLog.info("$TAG Mac reported secondary screen ${status.screenIndex} unavailable (state=${status.state}, reason=${status.reason})")
+                dropExtraScreenLocally(
+                    screenIndex = status.screenIndex,
+                    showDecoderFailedToast = false,
+                    customToast = getString(R.string.dreama_multi_screen_removed, status.screenIndex + 1),
+                )
+            }
         }
 
         override fun onStateChanged(state: SessionState) {
@@ -571,6 +792,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         if (destroyed || ending || session !== s) return
         if (reason == EndReason.Local) return
         LimeLog.info("$TAG session ended: $kind")
+        setPaletteMultiScreenApplying(false)
         input.releaseAll()
         connected = false
         depthCore?.connected = false
@@ -598,6 +820,13 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         frameLog.clear()
         firstMacDepthLogged.set(false)
         depthCore?.resetStream() ?: depthRing.clear()
+        withContext(Dispatchers.IO) {
+            synchronized(extraScreensSetupLock) {
+                releaseAllExtraDecodersLocked()
+                renderer?.releaseAllExtraScreenSurfaces()
+            }
+        }
+        input.multiScreenActive = false
         synchronized(lock) {
             decoder?.reset()
             audio?.clear()
@@ -759,7 +988,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     // ---- input ----
 
-    override fun onVrPointerMove(u: Float, v: Float) = input.pointerMove(u, v)
+    override fun onVrPointerMove(u: Float, v: Float) = input.pointerMoveScreen(0, u, v)
+    override fun onVrPointerMoveScreen(screenIndex: Int, u: Float, v: Float) =
+        input.pointerMoveScreen(screenIndex, u, v)
     override fun onVrMouseMove(dx: Int, dy: Int) = input.mouseMove(dx, dy)
     override fun onVrButton(button: Int, down: Boolean) = input.button(button, down)
     override fun onVrScroll(clicks: Int) = input.scroll(clicks)
@@ -941,6 +1172,14 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             )
             ctrl.hostStrings = buildHostPaletteStrings()
             ctrl.seedDreamaHostState(ui, settings.depthAlign, settings.statsOverlay, defaultConvPct)
+            val curHost = host
+            val macSupportsMulti = curHost != null && DreamaCaps.has(curHost.hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
+            val macMaxExtra = if (macSupportsMulti) curHost?.maxExtraScreens ?: 0 else 0
+            ctrl.syncHostMultiScreenCaps(
+                macSupported = macSupportsMulti,
+                macMaxExtra = macMaxExtra,
+                headsetMaxExtra = r.maxExtraScreens,
+            )
             val ptCfg = DreamaHostPaletteStore.readPassthroughWindow(prefsStore)
             ctrl.syncPassthroughWindow(ptCfg.enabled, ptCfg.hasRegion, false)
             if (r.isAlphaBlendSupported) {
@@ -1088,13 +1327,36 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 main.post { if (!destroyed) postStats() }
             }
         }
+        if (res.multiScreenChanged || res.extraScreenFpsChanged) {
+            val nextCount = p.hostMultiScreenDisplayCount
+            val nextFps = p.hostExtraScreenFps
+            desiredMultiScreenCount = nextCount
+            desiredExtraScreenFps = nextFps
+            val snap = p.snapshotDreamaHostUiState()
+            pendingHostUiSave.set(null)
+            DreamaHostPaletteStore.save(prefsStore, snap)
+            val needRestart = res.multiScreenChanged || nextCount > 1 || extraDecoders.isNotEmpty()
+            if (needRestart) {
+                p.setHostMultiScreenApplying(true, adding = p.hostMultiScreenAdding)
+                r.showNotice(
+                    getString(
+                        if (p.hostMultiScreenAdding) R.string.vr_palette_multi_screen_applying
+                        else R.string.vr_palette_multi_screen_updating,
+                    ),
+                    null,
+                )
+                main.removeCallbacks(multiScreenApplyTask)
+                main.postDelayed(multiScreenApplyTask, MULTI_SCREEN_APPLY_DEBOUNCE_MS)
+            }
+        }
         if (res.disconnectRequested) {
             disconnectFromPalette()
         }
 
         val editedNow = res.stereoChanged || res.screenChanged || res.environmentChanged ||
             res.handModeChanged || res.pictureChanged || res.depthAlignChanged || res.statsOverlayChanged ||
-            res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE
+            res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE ||
+            res.multiScreenChanged || res.extraScreenFpsChanged
         if (editedNow) {
             r.markPaletteEdited()
         }
@@ -1376,6 +1638,19 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         depthSrcDevice = getString(R.string.vr_palette_depth_src_device),
         depthSrcLoading = getString(R.string.vr_palette_depth_src_loading),
         depthSrcOff = getString(R.string.vr_palette_depth_src_off),
+        rowMultiScreen = getString(R.string.vr_palette_row_multi_screen),
+        rowExtraScreenFps = getString(R.string.vr_palette_row_extra_screen_fps),
+        multiScreenCountFmt = getString(R.string.vr_palette_multi_screen_count_fmt),
+        multiScreenFps30 = getString(R.string.vr_palette_multi_screen_fps_30),
+        multiScreenFps60 = getString(R.string.vr_palette_multi_screen_fps_60),
+        multiScreenApplying = getString(R.string.vr_palette_multi_screen_applying),
+        multiScreenUpdating = getString(R.string.vr_palette_multi_screen_updating),
+        multiScreenSoftHint = getString(R.string.vr_palette_multi_screen_soft_hint),
+        multiScreenLimitHintFmt = getString(R.string.vr_palette_multi_screen_limit_hint_fmt),
+        multiScreenUnsupportedMac = getString(R.string.vr_palette_multi_screen_unsupported_mac),
+        multiScreenDisabledOnMac = getString(R.string.vr_palette_multi_screen_disabled_on_mac),
+        multiScreenVirtualUnavailable = getString(R.string.vr_palette_multi_screen_virtual_unavailable),
+        multiScreenHeadsetLimit = getString(R.string.vr_palette_multi_screen_headset_limit),
     )
 
     // ---- renderer session ----
@@ -1500,7 +1775,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         session?.stop()
         session = null
         scope.cancel()
-        // The decoder lets go of the renderer's surface before the renderer frees it.
+        // The decoders let go of the renderer's surfaces before the renderer frees them.
+        synchronized(extraScreensSetupLock) {
+            releaseAllExtraDecodersLocked()
+        }
         d?.release()
         a?.release()
         if (r != null) {
