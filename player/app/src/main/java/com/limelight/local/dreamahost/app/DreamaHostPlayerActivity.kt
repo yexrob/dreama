@@ -366,6 +366,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         val macSupportsMulti = DreamaCaps.has(h.hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
         input.multiScreenActive = macSupportsMulti && st.activeExtraScreens.isNotEmpty()
         input.enabled = req.wantInput && DreamaCaps.has(h.hostCaps, DreamaCaps.HOST_INPUT)
+        extraPlacementSync.onTransitionToStreaming { renderer?.requestScreenDirectionsSync() }
         syncHostMultiScreenCapsToPalette(h)
         startAudio(st)
         if (first) {
@@ -591,9 +592,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             val extras = ExtraScreenInfo.sanitizeActive(st.extraScreens, maxReq, r.maxExtraScreens)
             if (extras.isEmpty()) {
                 input.multiScreenActive = false
+                extraPlacementSync.onExtraScreensReady(emptySet()) { r.requestScreenDirectionsSync() }
                 return
             }
             var createdAny = false
+            val createdIndices = LinkedHashSet<Int>(extras.size)
             for (sc in extras) {
                 if (destroyed) break
                 val idx = sc.screenIndex
@@ -635,6 +638,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 // Release any pre-existing decoder for idx before replacing (M2).
                 extraDecoders.put(idx, secDecoder)?.release()
                 createdAny = true
+                createdIndices.add(idx)
                 session?.requestKeyframe(idx)
             }
             if (destroyed) {
@@ -643,6 +647,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 input.multiScreenActive = false
             } else {
                 input.multiScreenActive = createdAny
+                extraPlacementSync.onExtraScreensReady(createdIndices) { r.requestScreenDirectionsSync() }
             }
         }
     }
@@ -691,6 +696,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             session?.dropSecondaryScreen(screenIndex, notifyHost = false)
         }
         input.multiScreenActive = extraDecoders.isNotEmpty()
+        extraPlacementSync.onExtraScreenDropped(screenIndex) { renderer?.requestScreenDirectionsSync() }
         val msg = customToast ?: if (showDecoderFailedToast) {
             getString(R.string.dreama_multi_screen_decoder_failed, screenIndex + 1)
         } else {
@@ -749,6 +755,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         val old = session
         session = null
         streamingSession = null
+        extraPlacementSync.onExtraScreensCleared()
         scope.launch {
             old?.stop()
             withContext(Dispatchers.IO) {
@@ -843,6 +850,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 connected = false
                 reconnectingUi = true
                 depthCore?.connected = false
+                extraPlacementSync.onSessionReconnecting()
                 renderer?.showNotice(getString(R.string.dreama_reconnecting), null)
                 pushHostTelemetryToPalette()
             }
@@ -850,6 +858,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 connected = true
                 reconnectingUi = false
                 depthCore?.connected = true
+                extraPlacementSync.onTransitionToStreaming { renderer?.requestScreenDirectionsSync() }
                 pushHostTelemetryToPalette()
             }
             // Ends before streaming surface as the exception from connect/startStream instead.
@@ -877,6 +886,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         val delay = if (renderer != null || rendererStarting) reconnect.next(kind) else null
         if (delay != null) {
             reconnectingUi = true
+            extraPlacementSync.onSessionReconnecting()
             renderer?.showNotice(getString(R.string.dreama_reconnecting), null)
             pushHostTelemetryToPalette()
             session = null
@@ -892,6 +902,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     private suspend fun reconnectNow() {
         LimeLog.info("$TAG reconnecting (attempt ${reconnect.attempts})")
+        extraPlacementSync.onExtraScreensCleared()
         ptsMap.newEpoch()
         frameLog.clear()
         firstMacDepthLogged.set(false)

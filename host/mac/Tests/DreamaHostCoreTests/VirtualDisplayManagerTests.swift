@@ -518,4 +518,63 @@ final class VirtualDisplayManagerTests: XCTestCase {
             XCTAssertEqual(slot.bounds.origin, exp.origin)
         }
     }
+
+    func testEnsureDisplaysReappliesStoredArrangementOnTopologyChangeWhenScreensMatch() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let backend = MockVirtualDisplayBackend()
+        backend.mainDisplayBounds = main
+        backend.physicalDisplayBounds = [1: main]
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+
+        // Start with 2 HiDPI displays (default: screen 1 right, screen 2 left).
+        let initial = manager.ensureDisplays(count: 2, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(initial.count, 2)
+        XCTAssertEqual(initial[0].bounds.minX, main.maxX)
+        XCTAssertEqual(initial[1].bounds.maxX, main.minX)
+
+        // Apply custom directional arrangement: swap screen 1 left, screen 2 right.
+        let customDirs = [
+            ScreenDirection(screenIndex: 1, azCentiDeg: -3500, elCentiDeg: 0),
+            ScreenDirection(screenIndex: 2, azCentiDeg: 3500, elCentiDeg: 0),
+        ]
+        XCTAssertTrue(manager.rearrangeDisplays(directions: customDirs, relativeTo: 1))
+        XCTAssertEqual(manager.activeDisplays[0].bounds.maxX, main.minX)
+        XCTAssertEqual(manager.activeDisplays[1].bounds.minX, main.maxX)
+
+        // Topology change #1: preset switch forces recreation of both displays -> custom arrangement re-applied!
+        let recreated = manager.ensureDisplays(count: 2, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(recreated.count, 2)
+        XCTAssertNotEqual(recreated[0].displayID, initial[0].displayID)
+        XCTAssertEqual(recreated[0].bounds.maxX, main.minX, "recreated screen 1 must stay left of primary")
+        XCTAssertEqual(recreated[1].bounds.minX, main.maxX, "recreated screen 2 must stay right of primary")
+
+        // Topology change #2: system terminates screen 2, then ensureDisplays recreates it -> arrangement re-applied!
+        backend.simulateSystemTermination(displayID: recreated[1].displayID)
+        XCTAssertEqual(manager.activeDisplays.count, 1)
+        let recovered = manager.ensureDisplays(count: 2, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(recovered.count, 2)
+        XCTAssertEqual(recovered[0].bounds.maxX, main.minX)
+        XCTAssertEqual(recovered[1].bounds.minX, main.maxX)
+
+        // Topology change #3: shrink count 2 -> 1 (active {1} is subset of stored {1, 2}) -> screen 1 stays left!
+        let shrunk = manager.ensureDisplays(count: 1, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(shrunk.count, 1)
+        XCTAssertEqual(shrunk[0].bounds.maxX, main.minX, "remaining screen 1 must retain its stored left position")
+
+        // Topology change #4: grow count 1 -> 3 (screen 3 not in stored {1, 2}) -> falls back safely to default!
+        let grown = manager.ensureDisplays(count: 3, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(grown.count, 3)
+        XCTAssertEqual(grown[0].bounds.minX, main.maxX, "unmatched screen set falls back to default layout")
+        assertConnectedAndNonOverlapping([main] + grown.map(\.bounds))
+
+        // Empty reset clears stored arrangement so subsequent preset recreation stays on default.
+        XCTAssertTrue(manager.rearrangeDisplays(directions: customDirs, relativeTo: 1))
+        XCTAssertTrue(manager.rearrangeDisplays(directions: [], relativeTo: 1))
+        let afterReset = manager.ensureDisplays(count: 2, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(afterReset[0].bounds.minX, main.maxX)
+        XCTAssertEqual(afterReset[1].bounds.maxX, main.minX)
+    }
 }

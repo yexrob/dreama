@@ -337,6 +337,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     private var managed: [UInt8: ManagedDisplay] = [:]
     private var lastMainDisplayID: CGDirectDisplayID = 0
+    private var lastDirections: [ScreenDirection]?
     private var _recoveredFromCrash = false
 
     public init(backend: VirtualDisplayBackend = CoreGraphicsVirtualDisplayBackend(),
@@ -734,13 +735,31 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
+    /// Sets or clears the last client directional arrangement so topology changes (e.g. recreating
+    /// displays on preset switch or reconnect) can re-apply it when the active screen indices match.
+    public func setStoredArrangement(_ directions: [ScreenDirection]?) {
+        lock.withLock {
+            if let dirs = directions, !dirs.isEmpty {
+                lastDirections = dirs
+            } else {
+                lastDirections = nil
+            }
+        }
+    }
+
+    /// Clears any stored directional arrangement (e.g. on host stop or when a different client connects).
+    public func clearStoredArrangement() {
+        setStoredArrangement(nil)
+    }
+
     /// Rearranges active virtual displays in macOS to match headset-reported VR centre directions
     /// (protocol v1.2 `SCREEN_ARRANGE`), snapping touching edges and avoiding all physical displays.
     @discardableResult
     public func rearrangeDisplays(directions: [ScreenDirection],
                                   relativeTo mainDisplayID: CGDirectDisplayID) -> Bool {
         var allEntries: [ManagedDisplay] = lock.withLock {
-            managed.values.sorted { $0.slot.screenIndex < $1.slot.screenIndex }
+            lastDirections = directions.isEmpty ? nil : directions
+            return managed.values.sorted { $0.slot.screenIndex < $1.slot.screenIndex }
         }
         guard !allEntries.isEmpty else { return true }
 
@@ -818,12 +837,13 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             return []
         }
 
-        // If any existing display uses a different preset, recreate cleanly.
+        // If any existing display uses a different preset, recreate cleanly while retaining any
+        // stored directional arrangement so the recreated displays re-apply it if indices still match.
         let presetMismatch: Bool = lock.withLock {
             managed.values.contains { $0.slot.preset != preset }
         }
         if presetMismatch {
-            destroyAllDisplays()
+            destroyAllDisplays(clearArrangement: false)
         }
 
         // Remove surplus displays (> wanted) and update termination callbacks on retained displays.
@@ -909,11 +929,27 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     }
                 }
                 let inputs = allEntries.map { ($0.slot.screenIndex, $0.slot.displayID, $0.slot.bounds.size) }
-                let origins = Self.computeArrangement(
-                    mainBounds: mainBounds,
-                    existingDisplayBounds: existingPhysicalBounds,
-                    displays: inputs
-                )
+                let storedDirs: [ScreenDirection]? = lock.withLock { lastDirections }
+                let activeIndices = Set(allEntries.map(\.slot.screenIndex))
+                let matchingDirections: [ScreenDirection]? = storedDirs.flatMap { dirs in
+                    let dirIndices = Set(dirs.compactMap { $0.screenIndex > 0 ? $0.screenIndex : nil })
+                    return (!dirIndices.isEmpty && activeIndices.isSubset(of: dirIndices)) ? dirs : nil
+                }
+                let origins: [(displayID: CGDirectDisplayID, origin: CGPoint)]
+                if let dirs = matchingDirections {
+                    origins = Self.computeDirectionalArrangement(
+                        mainBounds: mainBounds,
+                        existingDisplayBounds: existingPhysicalBounds,
+                        displays: inputs,
+                        directions: dirs
+                    )
+                } else {
+                    origins = Self.computeArrangement(
+                        mainBounds: mainBounds,
+                        existingDisplayBounds: existingPhysicalBounds,
+                        displays: inputs
+                    )
+                }
                 if backend.configureOrigins(origins) {
                     for i in allEntries.indices {
                         if let placed = origins.first(where: { $0.displayID == allEntries[i].slot.displayID }) {
@@ -980,11 +1016,14 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// Destroys all managed virtual displays and clears the crash-recovery marker.
-    public func destroyAllDisplays() {
+    public func destroyAllDisplays(clearArrangement: Bool = true) {
         let handles: [VirtualDisplayHandle] = lock.withLock {
             let h = managed.values.map(\.handle)
             managed.removeAll()
             lastMainDisplayID = 0
+            if clearArrangement {
+                lastDirections = nil
+            }
             return h
         }
         for h in handles {

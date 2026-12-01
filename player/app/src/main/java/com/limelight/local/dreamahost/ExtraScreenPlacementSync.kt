@@ -8,8 +8,8 @@ import com.limelight.local.stream.PrefsStore
  * Coordinates Dreama Host per-screen placement state between the native XR renderer,
  * [DreamaHostPaletteStore], and the v1.2 `SCREEN_ARRANGE` control channel.
  *
- * Pure Kotlin (no Android framework dependencies) so undo, shrink/grow persistence, and
- * rearrange semantics are directly unit-testable on JVM.
+ * Pure Kotlin (no Android framework dependencies) so undo, shrink/grow persistence, rearrange,
+ * and reconnect / stream-restart `SCREEN_ARRANGE` resend semantics are directly unit-testable.
  */
 class ExtraScreenPlacementSync {
     data class DirtyPlan(
@@ -20,7 +20,10 @@ class ExtraScreenPlacementSync {
 
     private val lock = Any()
     private val storedPlacedIndices = LinkedHashSet<Int>()
+    private val activeExtraIndices = LinkedHashSet<Int>()
     private var dirtySeq = 0L
+    private var streaming = false
+    private var pendingDirectionsResync = false
 
     @Volatile
     var hasPlacedExtraScreens: Boolean = false
@@ -37,8 +40,101 @@ class ExtraScreenPlacementSync {
             dirtySeq++
             storedPlacedIndices.clear()
             storedPlacedIndices.addAll(stored.keys.filter { it in 1..255 })
-            hasPlacedExtraScreens = storedPlacedIndices.any { it in 1 until count }
+            hasPlacedExtraScreens = recomputeHasPlacedLocked(count)
             lastSentScreenArrange = null
+        }
+    }
+
+    /**
+     * Called on every transition into [SessionState.Streaming] (initial connect, in-session
+     * `Reconnecting -> Streaming`, full reconnect, or stream restart for a screen-count change).
+     *
+     * Clears [lastSentScreenArrange] and triggers [requestNativeDirections] immediately if the
+     * stream's extra screens are already known, or defers until [onExtraScreensReady] finishes.
+     */
+    fun onTransitionToStreaming(requestNativeDirections: () -> Unit) {
+        val triggerNow = synchronized(lock) {
+            streaming = true
+            lastSentScreenArrange = null
+            if (activeExtraIndices.isNotEmpty()) {
+                pendingDirectionsResync = false
+                true
+            } else {
+                pendingDirectionsResync = true
+                false
+            }
+        }
+        if (triggerNow) {
+            requestNativeDirections()
+        }
+    }
+
+    /**
+     * Called when an active session enters [SessionState.Reconnecting] (media stalled while
+     * existing extra screen surfaces stay alive). Clears [lastSentScreenArrange] so the next
+     * transition back to Streaming resends directions.
+     */
+    fun onSessionReconnecting() {
+        synchronized(lock) {
+            streaming = false
+            lastSentScreenArrange = null
+        }
+    }
+
+    /**
+     * Called when tearing down extra screens for a full reconnect or multi-screen count restart.
+     * Prevents partial/stale direction sends until the restarted stream's extra screens are ready.
+     */
+    fun onExtraScreensCleared() {
+        synchronized(lock) {
+            streaming = false
+            activeExtraIndices.clear()
+            lastSentScreenArrange = null
+            pendingDirectionsResync = false
+        }
+    }
+
+    /**
+     * Called once the stream's active extra screen surfaces have been created and registered in
+     * native. Recomputes [hasPlacedExtraScreens] for the live screen set, clears
+     * [lastSentScreenArrange], and triggers [requestNativeDirections] if the stream is already up.
+     */
+    fun onExtraScreensReady(
+        activeIndices: Set<Int>,
+        requestNativeDirections: () -> Unit,
+    ) {
+        val triggerNow = synchronized(lock) {
+            activeExtraIndices.clear()
+            for (idx in activeIndices) {
+                if (idx in 1..255) activeExtraIndices.add(idx)
+            }
+            hasPlacedExtraScreens = storedPlacedIndices.any { it in activeExtraIndices }
+            lastSentScreenArrange = null
+            if (activeExtraIndices.isNotEmpty() && (streaming || pendingDirectionsResync)) {
+                pendingDirectionsResync = false
+                true
+            } else {
+                false
+            }
+        }
+        if (triggerNow) {
+            requestNativeDirections()
+        }
+    }
+
+    /** Called when a single extra screen is dropped mid-session. */
+    fun onExtraScreenDropped(
+        screenIndex: Int,
+        requestNativeDirections: () -> Unit,
+    ) {
+        val triggerNow = synchronized(lock) {
+            if (!activeExtraIndices.remove(screenIndex)) return
+            hasPlacedExtraScreens = storedPlacedIndices.any { it in activeExtraIndices }
+            lastSentScreenArrange = null
+            streaming && activeExtraIndices.isNotEmpty() && hasPlacedExtraScreens
+        }
+        if (triggerNow) {
+            requestNativeDirections()
         }
     }
 
@@ -66,7 +162,7 @@ class ExtraScreenPlacementSync {
             for (idx in parsed.keys) {
                 if (idx in 1..255) storedPlacedIndices.add(idx)
             }
-            val nowPlaced = storedPlacedIndices.any { it in 1 until effectiveCount }
+            val nowPlaced = recomputeHasPlacedLocked(effectiveCount)
             hasPlacedExtraScreens = nowPlaced
             val resetMac = hadPlaced && !nowPlaced
             if (resetMac) {
@@ -99,7 +195,7 @@ class ExtraScreenPlacementSync {
             if (plan.seq != dirtySeq) return null
             storedPlacedIndices.clear()
             storedPlacedIndices.addAll(storedAfter.keys)
-            hasPlacedExtraScreens = storedPlacedIndices.any { it in 1 until plan.effectiveScreenCount }
+            hasPlacedExtraScreens = recomputeHasPlacedLocked(plan.effectiveScreenCount)
         }
         return storedAfter.size
     }
@@ -126,6 +222,8 @@ class ExtraScreenPlacementSync {
 
     /** Sends an empty `SCREEN_ARRANGE` reset when the last active placed screen is undone. */
     fun sendAutoResetIfNeeded(sendArrange: (List<ScreenArrangeEntry>) -> Boolean): Boolean {
+        val canSend = synchronized(lock) { streaming && activeExtraIndices.isNotEmpty() }
+        if (!canSend) return false
         val sent = sendArrange(emptyList())
         if (sent) {
             synchronized(lock) {
@@ -135,23 +233,43 @@ class ExtraScreenPlacementSync {
         return sent
     }
 
-    /** Sends [entries] when custom placements are active and the directions differ from last sent. */
+    /**
+     * Sends [entries] once the stream is up, all active extra screens are known, custom
+     * placements are active, and the directions differ from [lastSentScreenArrange].
+     */
     fun onScreenDirectionsDirty(
         entries: List<ScreenArrangeEntry>,
         sendArrange: (List<ScreenArrangeEntry>) -> Boolean,
     ): Boolean {
-        val shouldSend = synchronized(lock) {
-            hasPlacedExtraScreens && entries.isNotEmpty() && entries != lastSentScreenArrange
+        val toSend: List<ScreenArrangeEntry> = synchronized(lock) {
+            if (!streaming || activeExtraIndices.isEmpty() || !hasPlacedExtraScreens || entries.isEmpty()) {
+                return false
+            }
+            val filtered = entries.filter { it.screenIndex in activeExtraIndices }
+            val presentIndices = filtered.mapTo(HashSet(filtered.size)) { it.screenIndex }
+            if (presentIndices != activeExtraIndices) {
+                return false
+            }
+            if (filtered == lastSentScreenArrange) {
+                return false
+            }
+            filtered
         }
-        if (!shouldSend) return false
-        val sent = sendArrange(entries)
+        val sent = sendArrange(toSend)
         if (sent) {
             synchronized(lock) {
-                if (hasPlacedExtraScreens) {
-                    lastSentScreenArrange = entries
+                if (streaming && hasPlacedExtraScreens) {
+                    lastSentScreenArrange = toSend
                 }
             }
         }
         return sent
+    }
+
+    private fun recomputeHasPlacedLocked(fallbackCount: Int): Boolean {
+        if (activeExtraIndices.isNotEmpty()) {
+            return storedPlacedIndices.any { it in activeExtraIndices }
+        }
+        return storedPlacedIndices.any { it in 1 until fallbackCount.coerceAtLeast(1) }
     }
 }

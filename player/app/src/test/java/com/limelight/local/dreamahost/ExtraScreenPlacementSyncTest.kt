@@ -5,6 +5,7 @@ import com.limelight.local.ExtraScreenPlacement
 import com.limelight.local.stream.MapPrefsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,8 +25,11 @@ class ExtraScreenPlacementSyncTest {
         DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 3))
 
         val sent = mutableListOf<List<ScreenArrangeEntry>>()
+        var syncRequests = 0
         val sync = ExtraScreenPlacementSync()
         sync.loadInitial(DreamaHostPaletteStore.readExtraScreenPlacements(store), activeScreenCount = 3)
+        sync.onTransitionToStreaming { syncRequests++ }
+        sync.onExtraScreensReady(setOf(1, 2)) { syncRequests++ }
         assertFalse(sync.hasPlacedExtraScreens)
 
         // 1. Place screen 1 -> persisted, hasPlaced = true, directions sent to Mac
@@ -101,5 +105,80 @@ class ExtraScreenPlacementSyncTest {
         assertFalse(syncGrown.hasPlacedExtraScreens)
         assertEquals(listOf(emptyList<ScreenArrangeEntry>()), sent)
         assertTrue(DreamaHostPaletteStore.read(store).extraScreenPlacements.isEmpty())
+    }
+
+    @Test
+    fun reconnectAndStreamRestartResendScreenArrangeOnceScreensAreKnown() {
+        val store = MapPrefsStore()
+        val dirs = listOf(
+            ScreenArrangeEntry(1, -3500, 0),
+            ScreenArrangeEntry(2, 3500, 1200),
+        )
+        val sent = mutableListOf<List<ScreenArrangeEntry>>()
+        var syncRequests = 0
+
+        val sync = ExtraScreenPlacementSync()
+        sync.loadInitial(mapOf(1 to placement(1, -1.6f)), activeScreenCount = 3)
+        // Initial stream transition arrives before extra screens finish acquiring surfaces
+        sync.onTransitionToStreaming { syncRequests++ }
+        assertEquals("must defer direction sync until extra screens are known", 0, syncRequests)
+        assertFalse(sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+
+        // Extra screens finish setup -> triggers direction sync & sends SCREEN_ARRANGE
+        sync.onExtraScreensReady(setOf(1, 2)) { syncRequests++ }
+        assertEquals(1, syncRequests)
+        assertTrue(sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        assertEquals(listOf(dirs), sent)
+
+        // Duplicate directions while still streaming are deduplicated
+        assertFalse(sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        assertEquals(1, sent.size)
+
+        // 1. In-session Reconnecting -> Streaming (media stall recovery):
+        //    must clear lastSentScreenArrange and resend identical directions immediately.
+        sync.onSessionReconnecting()
+        assertNull(sync.lastSentScreenArrange)
+        assertFalse("must not send while reconnecting", sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        sync.onTransitionToStreaming { syncRequests++ }
+        assertEquals("Reconnecting -> Streaming must request native directions immediately", 2, syncRequests)
+        assertTrue(sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        assertEquals(2, sent.size)
+        assertEquals(dirs, sent.last())
+
+        // 2. Full reconnect / stream restart (e.g. network drop or count-change restart):
+        //    clears extra screens, transitions to Streaming, ignores partial directions until
+        //    all extra screens are ready, then resends full SCREEN_ARRANGE.
+        sync.onExtraScreensCleared()
+        assertNull(sync.lastSentScreenArrange)
+        sync.onTransitionToStreaming { syncRequests++ }
+        assertEquals("must wait for recreated extra screens before requesting sync", 2, syncRequests)
+        assertFalse(sync.onScreenDirectionsDirty(listOf(dirs[0])) { sent.add(it); true })
+
+        sync.onExtraScreensReady(setOf(1, 2)) { syncRequests++ }
+        assertEquals(3, syncRequests)
+        // Stale partial direction from mid-setup must be skipped
+        assertFalse(sync.onScreenDirectionsDirty(listOf(dirs[0])) { sent.add(it); true })
+        // Full direction list is resent to the new stream
+        assertTrue(sync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        assertEquals(3, sent.size)
+        assertEquals(dirs, sent.last())
+
+        // 3. Count-change restart growing from 2 -> 4 restores hidden placed screen 2 and sends
+        DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 2))
+        val growSync = ExtraScreenPlacementSync()
+        growSync.loadInitial(mapOf(2 to placement(2, -1.8f)), activeScreenCount = 2)
+        growSync.onTransitionToStreaming { syncRequests++ }
+        growSync.onExtraScreensReady(setOf(1)) { syncRequests++ }
+        assertFalse("hidden screen 2 is not active at count=2", growSync.hasPlacedExtraScreens)
+        assertFalse(growSync.onScreenDirectionsDirty(listOf(ScreenArrangeEntry(1, 3500, 0))) { sent.add(it); true })
+
+        growSync.onExtraScreensCleared()
+        growSync.onTransitionToStreaming { syncRequests++ }
+        val beforeGrowReq = syncRequests
+        growSync.onExtraScreensReady(setOf(1, 2)) { syncRequests++ }
+        assertEquals(beforeGrowReq + 1, syncRequests)
+        assertTrue("restored screen 2 must re-enable hasPlacedExtraScreens", growSync.hasPlacedExtraScreens)
+        assertTrue(growSync.onScreenDirectionsDirty(dirs) { sent.add(it); true })
+        assertEquals(4, sent.size)
     }
 }

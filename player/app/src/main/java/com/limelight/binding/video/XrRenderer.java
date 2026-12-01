@@ -982,6 +982,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                       float nominalWidthM);
     private native void nativeResetExtraScreenPlacements(long ctx);
     private native int nativeGetActiveScreenCount(long ctx);
+    private native void nativeRequestScreenDirectionsSync(long ctx);
     private native int nativeGetExtraScreenPlacements(long ctx, float[] out);
     private native int nativeGetScreenDirections(long ctx, float[] out);
     private native void nativeSetPassthroughWindow(long ctx, boolean enabled, boolean hasRegion,
@@ -6374,6 +6375,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         extraPlacementCmds.add(() -> {
             if (!stopping && nativeCtx != 0 && sessionKind == SESSION_KIND_DREAMA_HOST) {
                 nativeResetExtraScreenPlacements(nativeCtx);
+            }
+        });
+    }
+
+    /**
+     * Requests the render thread to emit fresh relative screen directions on the next frame
+     * (e.g. after reconnecting or recreating extra screens so {@code SCREEN_ARRANGE} is resent).
+     * Any thread; applied on the render thread.
+     */
+    public void requestScreenDirectionsSync() {
+        extraPlacementCmds.add(() -> {
+            if (!stopping && nativeCtx != 0 && sessionKind == SESSION_KIND_DREAMA_HOST) {
+                nativeRequestScreenDirectionsSync(nativeCtx);
             }
         });
     }

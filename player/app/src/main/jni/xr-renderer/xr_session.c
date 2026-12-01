@@ -1537,6 +1537,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetActiveScreenCount(
     return (jint)(1 + maxIdx);
 }
 
+// Render-thread only: marks screen directions dirty so the next input frame emits
+// IN_ARRANGE_DIRTY and resends SCREEN_ARRANGE (e.g. after reconnect or stream restart).
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeRequestScreenDirectionsSync(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL && ctx->sessionKind == SESSION_KIND_DREAMA_HOST) {
+        ctx->arrangeDirty = 1;
+    }
+}
+
 // Render-thread only: copies all placed extra screen overrides into outArr
 // (EXTRA_POSE_FLOATS floats per entry). Returns number of entries written.
 JNIEXPORT jint JNICALL

@@ -154,6 +154,13 @@ public final class HostService {
     /// Serialized on `startQueue`: 300 ms debounce timer coalescing rapid `SCREEN_ARRANGE` updates.
     private var screenArrangeTimer: DispatchSourceTimer?
     private var pendingScreenArrange: (directions: [ScreenDirection], generation: UInt64)?
+    /// Serialized on `startQueue`: arrangement received before `generation`'s pipelines were ready,
+    /// applied automatically once that generation starts.
+    private var deferredScreenArrange: (directions: [ScreenDirection], generation: UInt64)?
+    /// Serialized on `startQueue`: last applied arrangement for the active client so topology
+    /// changes (display recreation / preset switch / reconnect) re-apply it when screens match.
+    private var lastArrangeDeviceName: String?
+    private var lastClientScreenArrange: [ScreenDirection]?
     /// Monotonic lease epoch advanced on every stream start/teardown on `startQueue`.
     private var virtualDisplayLeaseEpoch: UInt64 = 0
     /// Optional test/bench hook to customize primary capture source (e.g. slow-stop source in tests).
@@ -368,6 +375,16 @@ public final class HostService {
         let fps = min(max(1, request.fps), 120)
         let primaryInitial = InitialBitrate.kbps(width: size.width, height: size.height, fps: fps, maxKbps: request.maxBitrateKbps)
 
+        // Keep stored directional arrangement scoped to the same client across topology changes /
+        // reconnects; clear it if a different headset connects.
+        if let prevDevice = lastArrangeDeviceName, prevDevice != deviceName {
+            lastArrangeDeviceName = nil
+            lastClientScreenArrange = nil
+            virtualDisplayManager.clearStoredArrangement()
+        } else if lastArrangeDeviceName == deviceName, let stored = lastClientScreenArrange {
+            virtualDisplayManager.setStoredArrangement(stored)
+        }
+
         // Clamp requested extra screens to options.maxExtraScreensLimit (0 when disabled), then
         // ensure virtual displays reusing any matching live displays and diffing only additions/removals.
         let maxAllowedExtras = allowVirtualDisplays ? Int(options.maxExtraScreensLimit) : 0
@@ -569,6 +586,19 @@ public final class HostService {
         for idx in activeSecIndices {
             secPipelines[idx]?.start()
         }
+        // Apply any SCREEN_ARRANGE that arrived before this generation's pipelines were ready.
+        if let deferred = deferredScreenArrange {
+            if deferred.generation == generation {
+                deferredScreenArrange = nil
+                if !activeSecIndices.isEmpty {
+                    lastArrangeDeviceName = deviceName
+                    lastClientScreenArrange = deferred.directions.isEmpty ? nil : deferred.directions
+                    _ = virtualDisplayManager.rearrangeDisplays(directions: deferred.directions, relativeTo: displayID)
+                }
+            } else if deferred.generation < generation {
+                deferredScreenArrange = nil
+            }
+        }
         if model == nil, depth != nil { loadModel() }
         DreamaLog.info("depth3d: stream started: \(size.width)x\(size.height)@\(fps) \(pipeline.videoCodec) \(effectiveTotalBitrate) kbps, "
                        + "extraScreens=\(activeSecIndices.count)/\(requestedExtras)@\(extraFps)fps, "
@@ -707,27 +737,42 @@ public final class HostService {
     }
 
     private func scheduleScreenArrangeOnStartQueue(directions: [ScreenDirection], generation: UInt64) {
-        let active: Bool = lock.withLock {
-            pipeline != nil && pipelineGeneration == generation && !secondaryPipelines.isEmpty
+        let state: (running: Bool, currentGen: UInt64?, hasSecondaries: Bool) = lock.withLock {
+            (pipeline != nil, pipelineGeneration, !secondaryPipelines.isEmpty)
         }
-        guard active else { return }
+        if state.running, state.currentGen == generation {
+            guard state.hasSecondaries else { return }
 
-        pendingScreenArrange = (directions: directions, generation: generation)
-        screenArrangeTimer?.cancel()
-        screenArrangeTimer = nil
+            pendingScreenArrange = (directions: directions, generation: generation)
+            screenArrangeTimer?.cancel()
+            screenArrangeTimer = nil
 
-        let debounceNs = options.screenArrangeDebounceNs
-        if debounceNs == 0 {
-            applyPendingScreenArrangeOnStartQueue()
+            let debounceNs = options.screenArrangeDebounceNs
+            if debounceNs == 0 {
+                applyPendingScreenArrangeOnStartQueue()
+                return
+            }
+            let t = DispatchSource.makeTimerSource(queue: startQueue)
+            t.schedule(deadline: .now() + .nanoseconds(Int(min(debounceNs, UInt64(Int.max)))))
+            t.setEventHandler { [weak self] in
+                self?.applyPendingScreenArrangeOnStartQueue()
+            }
+            screenArrangeTimer = t
+            t.resume()
             return
         }
-        let t = DispatchSource.makeTimerSource(queue: startQueue)
-        t.schedule(deadline: .now() + .nanoseconds(Int(min(debounceNs, UInt64(Int.max)))))
-        t.setEventHandler { [weak self] in
-            self?.applyPendingScreenArrangeOnStartQueue()
+
+        // Ignore strictly older generations once a newer stream is already running.
+        if state.running, let currentGen = state.currentGen, generation < currentGen {
+            return
         }
-        screenArrangeTimer = t
-        t.resume()
+
+        // Generation mismatch (pipelines for `generation` not ready yet): retain the latest
+        // arrangement and apply it once `generation` finishes starting.
+        if let existing = deferredScreenArrange, generation < existing.generation {
+            return
+        }
+        deferredScreenArrange = (directions: directions, generation: generation)
     }
 
     private func applyPendingScreenArrangeOnStartQueue() {
@@ -736,14 +781,16 @@ public final class HostService {
         guard let pending = pendingScreenArrange else { return }
         pendingScreenArrange = nil
 
-        let mainID: CGDirectDisplayID? = lock.withLock {
+        let active: (mainID: CGDirectDisplayID, deviceName: String)? = lock.withLock {
             guard pipeline != nil, pipelineGeneration == pending.generation, !secondaryPipelines.isEmpty else {
                 return nil
             }
-            return screenDisplayMap[0] ?? CGMainDisplayID()
+            return (screenDisplayMap[0] ?? CGMainDisplayID(), streamInfoValue?.deviceName ?? "")
         }
-        guard let mainDisplayID = mainID else { return }
-        _ = virtualDisplayManager.rearrangeDisplays(directions: pending.directions, relativeTo: mainDisplayID)
+        guard let active else { return }
+        lastArrangeDeviceName = active.deviceName
+        lastClientScreenArrange = pending.directions.isEmpty ? nil : pending.directions
+        _ = virtualDisplayManager.rearrangeDisplays(directions: pending.directions, relativeTo: active.mainID)
     }
 
     /// Stops currently running pipelines (serialized on `startQueue`) and returns the secondary virtual
@@ -792,6 +839,14 @@ public final class HostService {
     public func stopStream(generation: UInt64? = nil, destroyVirtualDisplaysImmediately: Bool? = nil) {
         onStartQueueSync {
             let immediateDestroy = destroyVirtualDisplaysImmediately ?? (generation == nil)
+            if generation == nil {
+                deferredScreenArrange = nil
+                lastArrangeDeviceName = nil
+                lastClientScreenArrange = nil
+                virtualDisplayManager.clearStoredArrangement()
+            } else if deferredScreenArrange?.generation == generation {
+                deferredScreenArrange = nil
+            }
             let ownedDisplays = stopRunningPipelinesOnStartQueue(generation: generation)
             if immediateDestroy {
                 if generation == nil {
