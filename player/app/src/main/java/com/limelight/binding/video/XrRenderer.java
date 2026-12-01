@@ -202,6 +202,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private float ptWinCz = -com.limelight.local.PassthroughWindowConfig.DEFAULT_FWD_M;
     private float ptWinW = com.limelight.local.PassthroughWindowConfig.DEFAULT_WIDTH_M;
     private float ptWinD = com.limelight.local.PassthroughWindowConfig.DEFAULT_DEPTH_M;
+    private float ptWinH = com.limelight.local.PassthroughWindowConfig.DEFAULT_BOX_HEIGHT_M;
     private float ptWinYaw;
     private int ptWinFrameKind = PT_WIN_FRAME_LOCAL;
     private boolean ptWinPendingDirty;
@@ -584,8 +585,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                              boolean resetToAuto) { }
         default void onVrPassthroughWindowChanged(boolean enabled, boolean hasRegion,
                                                   boolean editing, float cx, float cy, float cz,
-                                                  float width, float depth, float yawRad,
-                                                  int frameKind, boolean dirty,
+                                                  float width, float depth, float boxHeight,
+                                                  float yawRad, int frameKind, boolean dirty,
                                                   boolean commitToast) { }
     }
 
@@ -887,8 +888,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native boolean nativeGetAlphaBlendSupported(long ctx);
     private native void nativeSetPassthroughWindow(long ctx, boolean enabled, boolean hasRegion,
                                                    float cx, float cy, float cz,
-                                                   float width, float depth, float yaw,
-                                                   int frameKind, int cmdSeq);
+                                                   float width, float depth, float boxHeight,
+                                                   float yaw, int frameKind, int cmdSeq);
     private native void nativeSetPassthroughWindowEnabled(long ctx, boolean enabled, int cmdSeq);
     private native void nativeSetPassthroughWindowEdit(long ctx, int cmd, int cmdSeq);
     private native void nativePanelArtGaveUp(long ctx);
@@ -2113,11 +2114,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         ptWinCz = ptCfg.getCenterZ();
                         ptWinW = ptCfg.getWidth();
                         ptWinD = ptCfg.getDepth();
+                        ptWinH = ptCfg.getBoxHeight();
                         ptWinYaw = ptCfg.getYawRad();
                         ptWinFrameKind = ptFrame;
                         int seq = ptWinCmdSeq.incrementAndGet();
                         nativeSetPassthroughWindow(nativeCtx, ptWinEnabled, ptWinHasRegion,
-                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
+                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinH, ptWinYaw,
                                 ptWinFrameKind, seq);
                     }
                 }
@@ -4405,13 +4407,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     /** Pushes a persisted passthrough window geometry to the native renderer. Any thread. */
     public void setPassthroughWindow(boolean enabled, boolean hasRegion,
                                      float cx, float cy, float cz,
-                                     float width, float depth, float yawRad,
+                                     float width, float depth, float boxHeight, float yawRad,
                                      int frameKind) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 int seq = ptWinCmdSeq.incrementAndGet();
                 nativeSetPassthroughWindow(nativeCtx, enabled, hasRegion, cx, cy, cz,
-                        width, depth, yawRad, frameKind, seq);
+                        width, depth, boxHeight, yawRad, frameKind, seq);
             }
         }
     }
@@ -4562,6 +4564,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         float cz = inputState[IN_PT_WIN_CZ];
         float w = inputState[IN_PT_WIN_W];
         float d = inputState[IN_PT_WIN_D];
+        float h = inputState[IN_PT_WIN_H];
         float yaw = inputState[IN_PT_WIN_YAW];
         int frameKind = ((int)inputState[IN_PT_WIN_FRAME] == PT_WIN_FRAME_STAGE)
                 ? PT_WIN_FRAME_STAGE : PT_WIN_FRAME_LOCAL;
@@ -4601,6 +4604,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             ptWinCz = cz;
             ptWinW = w;
             ptWinD = d;
+            ptWinH = h;
             ptWinYaw = yaw;
         }
 
@@ -4614,7 +4618,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         SESSION_KIND_MOONLIGHT,
                         new com.limelight.local.PassthroughWindowConfig(
                                 ptWinEnabled, ptWinHasRegion,
-                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
+                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinH, ptWinYaw,
                                 frameStr));
             }
             if (effectiveCommitToast && prefsContext != null) {
@@ -4658,7 +4662,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         InputListener listener = inputListener;
         if (listener != null && (effectiveDirty || effectiveCommitToast || stateChanged)) {
             listener.onVrPassthroughWindowChanged(ptWinEnabled, ptWinHasRegion, ptWinEditing,
-                    ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
+                    ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinH, ptWinYaw,
                     ptWinFrameKind, effectiveDirty, effectiveCommitToast);
         }
     }

@@ -28,6 +28,7 @@ class PassthroughWindowStoreTest {
             assertFalse(cfg.hasRegion)
             assertEquals(PassthroughWindowConfig.DEFAULT_WIDTH_M, cfg.width, 1e-4f)
             assertEquals(PassthroughWindowConfig.DEFAULT_DEPTH_M, cfg.depth, 1e-4f)
+            assertEquals(PassthroughWindowConfig.DEFAULT_BOX_HEIGHT_M, cfg.boxHeight, 1e-4f)
             assertEquals(PassthroughWindowConfig.FRAME_LOCAL, cfg.referenceFrame)
         }
     }
@@ -192,5 +193,118 @@ class PassthroughWindowStoreTest {
             assertEquals(0.28f, reloaded.centerZ, 2e-4f)
             assertEquals(-0.45f, reloaded.yawRad, 5e-4f)
         }
+    }
+
+    @Test
+    fun boxHeightPersistsPerSessionKindAndClampsToValidRange() {
+        val store = MapPrefsStore()
+        val localCfg = PassthroughWindowConfig(
+            enabled = true,
+            hasRegion = true,
+            centerY = 0.72f,
+            boxHeight = 0.65f,
+        )
+        val hostCfg = PassthroughWindowConfig(
+            enabled = true,
+            hasRegion = true,
+            centerY = 0.72f,
+            boxHeight = 0.25f,
+        )
+        val moonCfg = PassthroughWindowConfig(
+            enabled = true,
+            hasRegion = true,
+            centerY = 0.72f,
+            boxHeight = 0.90f,
+        )
+        PaletteStore.savePassthroughWindow(store, localCfg)
+        DreamaHostPaletteStore.savePassthroughWindow(store, hostCfg)
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_MOONLIGHT, moonCfg)
+
+        assertEquals(0.65f, PaletteStore.readPassthroughWindow(store).boxHeight, 2e-4f)
+        assertEquals(0.25f, DreamaHostPaletteStore.readPassthroughWindow(store).boxHeight, 2e-4f)
+        assertEquals(0.90f, PassthroughWindowStore.read(store, XrShared.SESSION_KIND_MOONLIGHT).boxHeight, 2e-4f)
+
+        // Clamping: below 0.15 m, above 1.00 m, and NaN
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_LOCAL_FILE, localCfg.copy(boxHeight = 0.03f))
+        assertEquals(
+            PassthroughWindowConfig.MIN_BOX_HEIGHT_M,
+            PassthroughWindowStore.read(store, XrShared.SESSION_KIND_LOCAL_FILE).boxHeight,
+            2e-4f,
+        )
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_LOCAL_FILE, localCfg.copy(boxHeight = 2.50f))
+        assertEquals(
+            PassthroughWindowConfig.MAX_BOX_HEIGHT_M,
+            PassthroughWindowStore.read(store, XrShared.SESSION_KIND_LOCAL_FILE).boxHeight,
+            2e-4f,
+        )
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_LOCAL_FILE, localCfg.copy(boxHeight = Float.NaN))
+        assertEquals(
+            PassthroughWindowConfig.DEFAULT_BOX_HEIGHT_M,
+            PassthroughWindowStore.read(store, XrShared.SESSION_KIND_LOCAL_FILE).boxHeight,
+            2e-4f,
+        )
+    }
+
+    @Test
+    fun legacyV1SavedRegionIsMigratedDownOnceAndNeverAgain() {
+        val store = MapPrefsStore()
+        for (kind in intArrayOf(
+            XrShared.SESSION_KIND_LOCAL_FILE,
+            XrShared.SESSION_KIND_DREAMA_HOST,
+            XrShared.SESSION_KIND_MOONLIGHT,
+        )) {
+            val p = PassthroughWindowStore.keyPrefixForSessionKind(kind)
+            // Simulate a v1 saved region written before the version & h_mm10 fields existed.
+            val oldCy = 0.78f
+            store.batch { b ->
+                b.putBoolean(p + "enabled", true)
+                b.putBoolean(p + "has_region", true)
+                b.putInt(p + "cx_mm10", 1200)
+                b.putInt(p + "cy_mm10", (oldCy * 10000f).toInt())
+                b.putInt(p + "cz_mm10", -4500)
+                b.putInt(p + "w_mm10", 6000)
+                b.putInt(p + "d_mm10", 3000)
+                b.putInt(p + "yaw_cdeg", 0)
+                b.putString(p + "frame", PassthroughWindowConfig.FRAME_STAGE)
+            }
+
+            // First read lowers centerY once by LEGACY_DESK_HEIGHT_OFFSET_M and sets default boxHeight.
+            val first = PassthroughWindowStore.read(store, kind)
+            val expectedCy = oldCy - PassthroughWindowConfig.LEGACY_DESK_HEIGHT_OFFSET_M
+            assertTrue(first.hasRegion)
+            assertTrue(first.enabled)
+            assertEquals(expectedCy, first.centerY, 2e-4f)
+            assertEquals(PassthroughWindowConfig.DEFAULT_BOX_HEIGHT_M, first.boxHeight, 2e-4f)
+            assertEquals(PassthroughWindowConfig.CURRENT_VERSION, store.getInt(p + "version", 0))
+
+            // Second and third reads MUST NOT lower centerY again!
+            val second = PassthroughWindowStore.read(store, kind)
+            val third = PassthroughWindowStore.read(store, kind)
+            assertEquals(expectedCy, second.centerY, 2e-4f)
+            assertEquals(expectedCy, third.centerY, 2e-4f)
+        }
+    }
+
+    @Test
+    fun newlySavedV2RegionIsNeverMigratedOnRead() {
+        val store = MapPrefsStore()
+        val saved = PassthroughWindowConfig(
+            enabled = true,
+            hasRegion = true,
+            centerX = 0.05f,
+            centerY = 0.72f,
+            centerZ = -0.50f,
+            width = 0.62f,
+            depth = 0.32f,
+            boxHeight = 0.55f,
+            yawRad = 0.12f,
+            referenceFrame = PassthroughWindowConfig.FRAME_STAGE,
+        )
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_LOCAL_FILE, saved)
+        val first = PassthroughWindowStore.read(store, XrShared.SESSION_KIND_LOCAL_FILE)
+        val second = PassthroughWindowStore.read(store, XrShared.SESSION_KIND_LOCAL_FILE)
+        assertEquals(0.72f, first.centerY, 2e-4f)
+        assertEquals(0.72f, second.centerY, 2e-4f)
+        assertEquals(0.55f, first.boxHeight, 2e-4f)
     }
 }

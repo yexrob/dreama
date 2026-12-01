@@ -1520,10 +1520,10 @@
     <string name="vr_palette_pt_window_mark">划定区域</string>
     <string name="vr_palette_pt_window_remark">重新划定</string>
     <string name="vr_palette_pt_window_done">完成划定</string>
-    <string name="vr_palette_pt_window_hint">手柄轻放桌面扣扳机划定对角 · 握持移动 · 拖四角调大小</string>
-    <string name="vr_palette_pt_window_editing_hint">划定中：轻放桌面扣扳机定对角，握持可移动，按 B 完成</string>
-    <string name="vr_palette_pt_window_first_toast">已开启透视键盘区：轻放桌面扣扳机划定对角，按 B 完成</string>
-    <string name="vr_palette_pt_window_edit_toast">轻放桌面扣扳机划定对角，握持可移动，按 B 完成</string>
+    <string name="vr_palette_pt_window_hint">轻放桌面扣扳机定对角 · 握持移动 · 拖四角缩放 · 摇杆上下调高</string>
+    <string name="vr_palette_pt_window_editing_hint">轻放桌面定对角 · 握持移动 · 摇杆上下调高 · 按 B 完成</string>
+    <string name="vr_palette_pt_window_first_toast">已开启透视键盘区：轻放桌面扣扳机定对角，摇杆上下调高，按 B 完成</string>
+    <string name="vr_palette_pt_window_edit_toast">轻放桌面扣扳机定对角，握持移动，摇杆上下调高，按 B 完成</string>
     <string name="vr_palette_pt_window_committed_toast">已划定透视键盘区</string>
     <string name="vr_picker_pt_window_on">透视键盘区：开</string>
     <string name="vr_picker_pt_window_off">透视键盘区：关</string>
