@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include "xr_math.h"
+#include "xr_shared.h"
 
 // Default horizontal desk rectangle: 60 x 30 cm, 45 cm ahead of and 35 cm
 // below the head at placement time, yaw aligned with head yaw, 1.5 cm feather.
@@ -22,6 +23,10 @@
 #define PT_WIN_MAX_WIDTH_M          1.80f
 #define PT_WIN_MIN_DEPTH_M          0.10f
 #define PT_WIN_MAX_DEPTH_M          1.20f
+
+// Same 100 ms recentre hold xr_session.c uses for head aim when changeTime
+// arrives as 0 or ahead of when the runtime actually moves LOCAL space.
+#define PT_WIN_RECENTRE_HOLD_NS     100000000LL
 
 // Minimum drag distance on the desk plane to treat press-drag-release as a
 // single-stroke rectangle rather than the first corner of a two-click flow.
@@ -51,11 +56,12 @@ typedef enum {
     PT_EDIT_GRAB_MOVE = 5
 } PtWinEditMode;
 
-// Horizontal rounded rectangle anchored in LOCAL reference space.
+// Horizontal rounded rectangle anchored in LOCAL or STAGE reference space.
 typedef struct {
     int enabled;        // 1 = passthrough cutout active when alpha-blend available
     int hasRegion;      // 1 = valid geometry exists
-    Vec3 center;        // world center (cx, planeY, cz) in LOCAL space
+    int frameKind;      // PT_WIN_FRAME_LOCAL or PT_WIN_FRAME_STAGE
+    Vec3 center;        // center (cx, planeY, cz) in frameKind space
     float width;        // X span in rect-local coordinates (meters)
     float depth;        // Z span in rect-local coordinates (meters)
     float yaw;          // rotation around +Y (radians, 0 = faces -Z, right = +X)
@@ -63,17 +69,28 @@ typedef struct {
     float feather;      // edge feather width (meters, default 0.015f)
 } PtWinRect;
 
-// Pending LOCAL reference-space recentre tracker so the desk cutout re-anchors
-// on the exact display frame the new LOCAL origin lands.
+// Pending LOCAL reference-space recentre tracker (used when STAGE space is
+// unavailable) so the desk cutout re-anchors only after max(changeTime, holdTime)
+// and never clears pending on a stale identity delta.
 typedef struct {
     int pending;
     int64_t changeTime;
+    int64_t holdTime;
+    int64_t applyTime;
     int poseValid;
     XrPosef newSpaceInOld;
     int hasOldStage;
     XrPosef oldStageInLocal;
-    int waitFrames;
 } PtWinRecentreClock;
+
+// Post-commit button swallow latches so B, grip, and trigger held at edit
+// commit/cancel never close the palette, arm exit, start screen adjust, or
+// trigger play/pause until released.
+typedef struct {
+    int swallowB;
+    int swallowGrip;
+    int swallowTrigger;
+} PtWinSwallowState;
 
 // Interactive editing state for placement, grip-move, and corner-resize.
 typedef struct {
@@ -86,7 +103,8 @@ typedef struct {
     Vec3 cornerA;           // first corner in LOCAL space
     float refYaw;           // head yaw captured at placement start
     float maxDragDist;      // peak XZ drag distance during PLACE_DRAG
-    PtWinRect baseRect;     // snapshot at start of resize/grab
+    PtWinRect startRect;    // exact snapshot before edit began (restored on cancel)
+    PtWinRect baseRect;     // snapshot at start of current sub-drag (resize/grab/place)
     Vec3 grabStartHandPos;  // hand position when grip grab started
     float grabStartHandYaw; // hand yaw when grip grab started
     int hasBeamHit;         // 1 when edit cursor landed on desk plane
@@ -145,6 +163,40 @@ int ptWinPointInside(const PtWinRect* r, Vec3 worldPt);
 // smoothstep across [0, featherM], 1 outside (sdf >= featherM).
 float ptWinFeatherKeepAlpha(float sdf, float featherM);
 
+// Linear-light sRGB color multiplier corresponding to keepAlpha in [0, 1].
+// Multiplying gamma-encoded (~2.2) room RGB by pow(k, 1/2.2) scales linear
+// radiance by k while setting alpha to k, avoiding an sRGB dark fringe.
+float ptWinFeatherSrgbColorFactor(float keepAlpha);
+
+// --- Blend-mode safety gate (B2) ---
+
+// Returns 1 iff this frame should request XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND.
+// Full passthrough / dim environments (envPassthrough == 1) request ALPHA_BLEND
+// once focused and past splash. In opaque environments (Room / Void), ALPHA_BLEND
+// is requested ONLY when the cutout layer (room or dedicated backdrop) was
+// actually submitted on this frame, so Void never leaks into full passthrough.
+int ptWinShouldRequestAlphaBlend(int alphaBlendSupported,
+                                 int focusedFrames,
+                                 int splashUp,
+                                 int envPassthrough,
+                                 int ptWinWantsAlpha,
+                                 int cutoutLayerSubmitted);
+
+// --- STAGE <-> LOCAL conversion & pose predicates (B1 / M2) ---
+
+void ptWinStageToLocal(const PtWinRect* stageRect, XrPosef stageInLocal, PtWinRect* outLocal);
+void ptWinLocalToStage(const PtWinRect* localRect, XrPosef stageInLocal, PtWinRect* outStage);
+int ptWinRectPoseDiffers(const PtWinRect* a, const PtWinRect* b, float posEpsM, float yawEpsRad);
+int ptWinPoseIsNearIdentity(XrPosef pose, float posEpsM, float angleEpsRad);
+
+// --- Post-commit button swallow (B3) ---
+
+void ptWinSwallowReset(PtWinSwallowState* sw);
+void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB);
+int ptWinSwallowStep(PtWinSwallowState* sw,
+                     int rawTrigger, int rawGrip, int rawB,
+                     int* outTrigger, int* outGrip, int* outB);
+
 // --- Ray intersection & two-corner / resize placement ---
 
 int ptWinRayIntersectPlane(XrPosef rayPose, float planeY, Vec3* outHit, float* outT);
@@ -175,7 +227,7 @@ void ptWinEditReanchorOnRecentre(PtWinEditState* edit, XrPosef newSpaceInOld);
 XrPosef ptWinComposePoseDeltaFromStage(XrPosef oldStageInLocal, XrPosef newStageInLocal);
 
 void ptWinRecentreReset(PtWinRecentreClock* clock);
-void ptWinRecentreSchedule(PtWinRecentreClock* clock, int64_t changeTime,
+void ptWinRecentreSchedule(PtWinRecentreClock* clock, int64_t changeTime, int64_t holdTime,
                            int poseValid, XrPosef newSpaceInOld,
                            int hasOldStage, XrPosef oldStageInLocal);
 // Returns 1 when recentre delta was applied to rect (and edit if non-NULL).

@@ -7,6 +7,7 @@
 
 #include "check.h"
 #include "xr_passthrough_window.h"
+#include "xr_screen_ctrl.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -407,21 +408,325 @@ static void test_reanchor_on_recentre(void) {
     PtWinRecentreClock clock;
     ptWinRecentreReset(&clock);
     XrPosef dummy = makePose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    ptWinRecentreSchedule(&clock, 1000, 0, dummy, 1, oldStage);
+    // Schedule at displayTime = 500 with 100 ms hold -> holdTime = 500 + 100ms,
+    // changeTime = 500 + 150ms > holdTime -> must wait until changeTime.
+    const int64_t t0 = 1000000000LL;
+    const int64_t hold = t0 + PT_WIN_RECENTRE_HOLD_NS;
+    const int64_t change = t0 + 150000000LL;
+    ptWinRecentreSchedule(&clock, change, hold, 0, dummy, 1, oldStage);
 
     // Before changeTime: must not fire yet
     PtWinRect rStage = r;
-    CHECK(ptWinRecentreTick(&clock, 900, 1, newStage, &rStage, NULL) == 0);
+    CHECK(ptWinRecentreTick(&clock, hold, 1, newStage, &rStage, NULL) == 0);
+    CHECK(clock.pending == 1);
     CHECK_NEAR(rStage.center.x, r.center.x, 1e-5f);
 
-    // At changeTime: fires using stage delta and matches direct poseValid path identically!
-    CHECK(ptWinRecentreTick(&clock, 1000, 1, newStage, &rStage, NULL) == 1);
+    // At changeTime with STALE oldStage (delta == identity): must NOT clear pending!
+    for (int f = 0; f < 10; f++) {
+        CHECK(ptWinRecentreTick(&clock, change + f * 11000000LL, 1, oldStage, &rStage, NULL) == 0);
+        CHECK(clock.pending == 1);
+    }
+    CHECK_NEAR(rStage.center.x, r.center.x, 1e-5f);
+
+    // Once real shifted newStage arrives: fires using stage delta and matches direct path!
+    CHECK(ptWinRecentreTick(&clock, change + 120000000LL, 1, newStage, &rStage, NULL) == 1);
+    CHECK(clock.pending == 0);
     CHECK_NEAR(rStage.center.x, rCombined.center.x, 1e-4f);
     CHECK_NEAR(rStage.center.y, rCombined.center.y, 1e-4f);
     CHECK_NEAR(rStage.center.z, rCombined.center.z, 1e-4f);
     CHECK_NEAR(rStage.yaw, rCombined.yaw, 1e-4f);
     // Does not fire twice
-    CHECK(ptWinRecentreTick(&clock, 1100, 1, newStage, &rStage, NULL) == 0);
+    CHECK(ptWinRecentreTick(&clock, change + 200000000LL, 1, newStage, &rStage, NULL) == 0);
+
+    // 4. No-STAGE fallback with changeTime == 0: must honor the 100 ms hold!
+    ptWinRecentreReset(&clock);
+    ptWinRecentreSchedule(&clock, 0, t0 + PT_WIN_RECENTRE_HOLD_NS, 1, newInOld, 0, dummy);
+    PtWinRect rHold = r;
+    CHECK(ptWinRecentreTick(&clock, t0 + 50000000LL, 0, dummy, &rHold, NULL) == 0);
+    CHECK(clock.pending == 1);
+    CHECK_NEAR(rHold.center.x, r.center.x, 1e-5f);
+    CHECK(ptWinRecentreTick(&clock, t0 + PT_WIN_RECENTRE_HOLD_NS - 1, 0, dummy, &rHold, NULL) == 0);
+    CHECK(clock.pending == 1);
+    CHECK(ptWinRecentreTick(&clock, t0 + PT_WIN_RECENTRE_HOLD_NS, 0, dummy, &rHold, NULL) == 1);
+    CHECK(clock.pending == 0);
+    CHECK_NEAR(rHold.center.x, rCombined.center.x, 1e-4f);
+    CHECK_NEAR(rHold.center.z, rCombined.center.z, 1e-4f);
+}
+
+static void test_stage_canonical_storage_and_reboot_persistence(void) {
+    // Desk rect created in session 1's LOCAL space.
+    PtWinRect local1;
+    ptWinInitDefault(&local1);
+    local1.enabled = 1;
+    local1.hasRegion = 1;
+    local1.center = (Vec3){ 0.15f, -0.34f, -0.48f };
+    local1.width = 0.64f;
+    local1.depth = 0.32f;
+    local1.yaw = 0.25f;
+
+    // Session 1 STAGE-in-LOCAL pose.
+    XrPosef stageInLocal1 = makePose(-0.40f, -1.18f, 0.60f, -0.35f, 0.0f);
+
+    // Store canonically in STAGE space (persisted across recentres & reboots).
+    PtWinRect canonicalStage;
+    ptWinLocalToStage(&local1, stageInLocal1, &canonicalStage);
+    CHECK(canonicalStage.frameKind == PT_WIN_FRAME_STAGE);
+    CHECK(canonicalStage.hasRegion == 1);
+    CHECK(canonicalStage.enabled == 1);
+
+    // Round-trip back into session 1's LOCAL space matches exact original rect.
+    PtWinRect roundTrip;
+    ptWinStageToLocal(&canonicalStage, stageInLocal1, &roundTrip);
+    CHECK(roundTrip.frameKind == PT_WIN_FRAME_LOCAL);
+    CHECK(ptWinRectPoseDiffers(&local1, &roundTrip, 1e-4f, 1e-4f) == 0);
+
+    // Simulate a headset recentre / reboot / out-of-app recentre where LOCAL moves
+    // by delta = newLocalInOldLocal: newStageInLocal = inv(delta) * oldStageInLocal.
+    XrPosef delta = makePose(1.10f, 0.08f, -0.75f, 1.05f, 0.0f);
+    XrQuaternionf invDeltaQ = quatConj(delta.orientation);
+    XrPosef stageInLocal2;
+    stageInLocal2.orientation = quatNorm(quatMul(invDeltaQ, stageInLocal1.orientation));
+    Vec3 diff = {
+        stageInLocal1.position.x - delta.position.x,
+        stageInLocal1.position.y - delta.position.y,
+        stageInLocal1.position.z - delta.position.z
+    };
+    Vec3 p2 = quatRotate(invDeltaQ, diff);
+    stageInLocal2.position.x = p2.x;
+    stageInLocal2.position.y = p2.y;
+    stageInLocal2.position.z = p2.z;
+
+    // Convert persisted STAGE rect into session 2's LOCAL space and compare against
+    // analytical re-anchoring of local1 by delta: must match to sub-millimetre accuracy!
+    PtWinRect local2FromStage;
+    ptWinStageToLocal(&canonicalStage, stageInLocal2, &local2FromStage);
+    PtWinRect expectedLocal2 = local1;
+    ptWinReanchorOnRecentre(&expectedLocal2, delta);
+    CHECK(ptWinRectPoseDiffers(&local2FromStage, &expectedLocal2, 1e-4f, 1e-4f) == 0);
+
+    // Pose near-identity helper checks
+    XrPosef id = makePose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    CHECK(ptWinPoseIsNearIdentity(id, 1e-3f, 1e-3f) == 1);
+    CHECK(ptWinPoseIsNearIdentity(makePose(0.005f, 0.0f, 0.0f, 0.0f, 0.0f), 1e-3f, 1e-3f) == 0);
+    CHECK(ptWinPoseIsNearIdentity(makePose(0.0f, 0.0f, 0.0f, 0.02f, 0.0f), 1e-3f, 1e-3f) == 0);
+}
+
+static void test_alpha_blend_decision_b2(void) {
+    // Unsupported, unfocused, or splash up: always OPAQUE (0).
+    CHECK(ptWinShouldRequestAlphaBlend(0, 10, 0, 1, 1, 1) == 0);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 0, 0, 1, 1, 1) == 0);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 10, 1, 1, 1, 1) == 0);
+
+    // Full passthrough / dim environment (envPassthrough == 1): ALPHA_BLEND regardless of window.
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 1, 0, 0) == 1);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 1, 1, 0) == 1);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 1, 1, 1) == 1);
+
+    // Opaque environment (Void or 3D Room): NEVER request ALPHA_BLEND unless the
+    // cutout layer was actually submitted on this frame!
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 0, 0, 0) == 0);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 0, 0, 1) == 0);
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 0, 1, 0) == 0); // critical B2 guard!
+    CHECK(ptWinShouldRequestAlphaBlend(1, 5, 0, 0, 1, 1) == 1);
+}
+
+static void test_linear_light_srgb_feather_l1(void) {
+    const float f = PT_WIN_FEATHER_M;
+    CHECK_NEAR(ptWinFeatherSrgbColorFactor(0.0f), 0.0f, 1e-6f);
+    CHECK_NEAR(ptWinFeatherSrgbColorFactor(1.0f), 1.0f, 1e-6f);
+    CHECK_NEAR(ptWinFeatherSrgbColorFactor(-0.2f), 0.0f, 1e-6f);
+    CHECK_NEAR(ptWinFeatherSrgbColorFactor(1.5f), 1.0f, 1e-6f);
+
+    // Mid-feather k = 0.5 -> sRGB multiplier is 0.5^(1/2.2) ≈ 0.72974, which decodes
+    // back to exact linear radiance factor 0.5 (preventing dark sRGB fringe in rooms).
+    float mid = ptWinFeatherSrgbColorFactor(0.5f);
+    CHECK_NEAR(mid, powf(0.5f, 1.0f / 2.2f), 1e-5f);
+    CHECK(mid > 0.5f);
+    CHECK_NEAR(powf(mid, 2.2f), 0.5f, 1e-5f);
+
+    // Across the entire 1.5 cm feather band, pow(srgbFactor(k), 2.2) == k.
+    for (int i = 0; i <= 30; i++) {
+        float sdf = (float)i / 30.0f * f;
+        float k = ptWinFeatherKeepAlpha(sdf, f);
+        float c = ptWinFeatherSrgbColorFactor(k);
+        CHECK_NEAR(powf(c, 2.2f), k, 1e-4f);
+    }
+}
+
+static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
+    // Verify holding B, trigger, or grip across edit commit and releasing them
+    // afterwards NEVER closes the palette, arms double-B exit, fires play/pause,
+    // or starts screen adjust / sphere drag.
+    ScreenInputState sc;
+    screenInputInit(&sc);
+    PtWinSwallowState sw;
+    ptWinSwallowReset(&sw);
+
+    ScreenInputFrame f;
+    memset(&f, 0, sizeof(f));
+    f.dt = 1.0f / 72.0f;
+    f.target = SCREEN_TARGET_SCREEN;
+    f.paletteOpen = 1;
+    f.paletteOnHand = 0;
+    f.triggerAdjustEnabled = 1;
+    f.curFovDeg = 50.0f;
+    f.curDistM = 3.0f;
+    f.aimDir = (Vec3){ 0.0f, 0.0f, -1.0f };
+    f.headRight = (Vec3){ 1.0f, 0.0f, 0.0f };
+    f.headForward = (Vec3){ 0.0f, 0.0f, -1.0f };
+    ScreenInputResult out;
+
+    // 1. B pressed to commit edit: latch B and sync screenCtrl.
+    ptWinSwallowLatch(&sw, 0, 0, 1);
+    screenCtrlSyncButtons(&sc, 0, 0, 1);
+
+    // Next frame: B is STILL held down -> swallowed, no palette close or exit prompt.
+    int mTrig = 0, mGrip = 0, mB = 0;
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, &mTrig, &mGrip, &mB) == 1);
+    CHECK(mB == 0);
+    f.nowNs = 100000000LL;
+    f.btnB = mB;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.bAction == SCREEN_B_NONE);
+
+    // Release B -> swallow clears cleanly, still no B action.
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(mB == 0);
+    f.nowNs += 14000000LL;
+    f.btnB = mB;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.bAction == SCREEN_B_NONE);
+
+    // Fresh B press after release -> closes palette normally!
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, &mTrig, &mGrip, &mB) == 0);
+    CHECK(mB == 1);
+    f.nowNs += 14000000LL;
+    f.btnB = mB;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.bAction == SCREEN_B_CLOSE_PALETTE);
+
+    // Release B before next test
+    f.nowNs += 14000000LL;
+    f.btnB = 0;
+    screenInputStep(&sc, &f, &out);
+
+    // 2. Trigger held across corner-2 commit + stick deflected: must NOT start adjust
+    // and releasing trigger must NOT fire play/pause!
+    ptWinSwallowLatch(&sw, 1, 0, 0);
+    screenCtrlSyncButtons(&sc, 1, 0, 0);
+    CHECK(ptWinSwallowStep(&sw, 1, 0, 0, &mTrig, &mGrip, &mB) == 1);
+    CHECK(mTrig == 0);
+    f.nowNs += 14000000LL;
+    f.triggerDown = mTrig;
+    f.rStickX = 0.9f;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.adjustActive == 0);
+    CHECK(out.playPause == 0);
+
+    // Also test direct raw-button call right after screenCtrlSyncButtons (even without mask):
+    screenCtrlSyncButtons(&sc, 1, 1, 1);
+    f.nowNs += 14000000LL;
+    f.triggerDown = 1;
+    f.gripDown = 1;
+    f.btnB = 1;
+    f.rStickX = 0.9f;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.bAction == SCREEN_B_NONE);
+    CHECK(out.adjustActive == 0);
+    CHECK(out.sphereDragActive == 0);
+    CHECK(out.playPause == 0);
+    // Releasing all three on the next frame fires NOTHING:
+    f.nowNs += 14000000LL;
+    f.triggerDown = 0;
+    f.gripDown = 0;
+    f.btnB = 0;
+    f.rStickX = 0.0f;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.bAction == SCREEN_B_NONE);
+    CHECK(out.adjustActive == 0);
+    CHECK(out.sphereDragActive == 0);
+    CHECK(out.playPause == 0);
+
+    // Release trigger swallow latch cleanly
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+
+    // 3. Grip held across commit: swallowed until release, no sphere drag / adjust.
+    ptWinSwallowLatch(&sw, 0, 1, 0);
+    screenCtrlSyncButtons(&sc, 0, 1, 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, &mTrig, &mGrip, &mB) == 1);
+    CHECK(mGrip == 0);
+    f.nowNs += 14000000LL;
+    f.gripDown = mGrip;
+    f.rStickY = 0.8f;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.sphereDragActive == 0);
+    CHECK(out.adjustActive == 0);
+    // Release grip -> swallow clears
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+    f.nowNs += 14000000LL;
+    f.gripDown = 0;
+    f.rStickY = 0.0f;
+    screenInputStep(&sc, &f, &out);
+    // Fresh grip press -> starts sphere drag normally
+    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(mGrip == 1);
+    f.nowNs += 14000000LL;
+    f.gripDown = mGrip;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.sphereDragActive == 1);
+}
+
+static void test_edit_cancel_restores_start_rect_l3(void) {
+    XrPosef head = makePose(0.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+
+    // 1. Existing region -> grab-move + release (updates baseRect) -> cancel:
+    // must restore exact rect from when edit STARTED, not last sub-drag!
+    PtWinRect orig;
+    ptWinInitDefault(&orig);
+    orig.enabled = 1;
+    orig.hasRegion = 1;
+    orig.center = (Vec3){ -0.10f, -0.32f, -0.50f };
+    orig.width = 0.55f;
+    orig.depth = 0.28f;
+    orig.yaw = 0.20f;
+
+    PtWinRect r = orig;
+    PtWinEditState edit;
+    ptWinEditInit(&edit);
+    ptWinEditBegin(&edit, &r, 1, head);
+
+    PtWinEditInput in;
+    PtWinEditResult res;
+    memset(&in, 0, sizeof(in));
+    in.headValid = 1;
+    in.headPose = head;
+    in.gripValid = 1;
+    in.gripPose = makePose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    in.gripDown = 1;
+    in.gripEdge = 1;
+    ptWinEditStep(&edit, &r, &in, &res);
+    in.gripEdge = 0;
+    in.gripPose = makePose(0.30f, -0.10f, -0.20f, 0.0f, 0.0f);
+    ptWinEditStep(&edit, &r, &in, &res);
+    in.gripDown = 0;
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(ptWinRectPoseDiffers(&r, &orig, 1e-3f, 1e-3f) == 1);
+
+    // Cancel edit -> exact pre-edit rect restored!
+    ptWinEditStop(&edit, &r, 0);
+    CHECK(edit.mode == PT_EDIT_OFF);
+    CHECK(ptWinRectPoseDiffers(&r, &orig, 1e-5f, 1e-5f) == 0);
+
+    // 2. Starting edit from NO region (hasRegion == 0, enabled == 0) -> cancel:
+    // must restore hasRegion == 0 and enabled == 0!
+    PtWinRect empty;
+    ptWinInitDefault(&empty);
+    CHECK(empty.hasRegion == 0 && empty.enabled == 0);
+    ptWinEditBegin(&edit, &empty, 1, head);
+    CHECK(empty.hasRegion == 1 && empty.enabled == 1);
+    ptWinEditStop(&edit, &empty, 0);
+    CHECK(edit.mode == PT_EDIT_OFF);
+    CHECK(empty.hasRegion == 0 && empty.enabled == 0);
 }
 
 int main(void) {
@@ -431,5 +736,10 @@ int main(void) {
     test_two_corner_placement_and_ray_plane();
     test_corner_resize_and_edit_flows();
     test_reanchor_on_recentre();
+    test_stage_canonical_storage_and_reboot_persistence();
+    test_alpha_blend_decision_b2();
+    test_linear_light_srgb_feather_l1();
+    test_post_commit_swallow_and_screen_ctrl_b3();
+    test_edit_cancel_restores_start_rect_l3();
     return checksDone("passthrough_window");
 }

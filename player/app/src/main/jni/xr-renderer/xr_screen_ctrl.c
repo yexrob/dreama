@@ -2960,6 +2960,17 @@ static int isControlTarget(int target) {
             || target == SCREEN_TARGET_CARD;
 }
 
+void screenCtrlSyncButtons(ScreenInputState* st, int triggerDown, int gripDown, int btnB) {
+    if (st == NULL) {
+        return;
+    }
+    st->prevTrigger = triggerDown ? 1 : 0;
+    st->prevGrip = gripDown ? 1 : 0;
+    st->prevB = btnB ? 1 : 0;
+    st->trigState = triggerDown ? SCREEN_HOLD_CANCELLED : SCREEN_HOLD_IDLE;
+    st->gripState = gripDown ? SCREEN_GRIP_CANCELLED : SCREEN_GRIP_IDLE;
+}
+
 void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                      ScreenInputResult* out) {
     memset(out, 0, sizeof(*out));

@@ -1033,6 +1033,11 @@ int screenComputeGroundQuads(ScreenGroundCache* cache,
 
 void screenInputInit(ScreenInputState* st);
 void screenInputReset(ScreenInputState* st);
+// Synchronizes prevTrigger / prevGrip / prevB and cancels active hold states
+// to match current raw buttons while another modal mode (such as passthrough-
+// window editing) owns the controller, so returning to normal playback never
+// fires spurious rising edges or release actions (B3).
+void screenCtrlSyncButtons(ScreenInputState* st, int triggerDown, int gripDown, int btnB);
 void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                      ScreenInputResult* out);
 // The stick adjust is placing the screen: held (adjustActive) or let go and still gliding.

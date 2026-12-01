@@ -478,8 +478,9 @@
 // and immersive local playback whenever the dock swapchain is available; 0 for PC streaming or
 // when the dock swapchain failed)
 #define IN_PALETTE_DOCK (IN_IMMERSIVE_DOCK + 1)
-// World-locked passthrough window ("透视键盘区") status, live geometry in LOCAL
-// reference space, and one-shot commit/persist/picker pulses handed back to Java.
+// World-locked passthrough window ("透视键盘区") status, canonical geometry
+// (STAGE when available, otherwise LOCAL), applied command sequence, and
+// one-shot commit/persist/picker pulses handed back to Java.
 #define IN_PT_WIN_ACTIVE        (IN_PALETTE_DOCK + 1)
 #define IN_PT_WIN_EDITING       (IN_PT_WIN_ACTIVE + 1)
 #define IN_PT_WIN_DIRTY         (IN_PT_WIN_EDITING + 1)
@@ -493,7 +494,13 @@
 #define IN_PT_WIN_W             (IN_PT_WIN_CZ + 1)
 #define IN_PT_WIN_D             (IN_PT_WIN_W + 1)
 #define IN_PT_WIN_YAW           (IN_PT_WIN_D + 1)
-#define IN_SLOTS                (IN_PT_WIN_YAW + 1)
+#define IN_PT_WIN_FRAME         (IN_PT_WIN_YAW + 1)
+#define IN_PT_WIN_APPLIED_SEQ   (IN_PT_WIN_FRAME + 1)
+#define IN_SLOTS                (IN_PT_WIN_APPLIED_SEQ + 1)
+
+// Reference space in which persisted passthrough-window coordinates live.
+#define PT_WIN_FRAME_LOCAL      0
+#define PT_WIN_FRAME_STAGE      1
 
 // Passthrough window edit commands queued from Java -> native
 #define PT_WIN_EDIT_CMD_NONE    0

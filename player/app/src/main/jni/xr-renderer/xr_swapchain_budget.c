@@ -143,7 +143,8 @@ uint64_t xrSwapchainInitMask(int sessionKind) {
     }
     // Lazy on first use (never allocated eagerly at init):
     // XR_SC_OVERLAY, XR_SC_REPORT, XR_SC_HINT, XR_SC_DOCK, XR_SC_ROOM,
-    // XR_SC_MODELS, XR_SC_STICK_BADGE, XR_SC_SUBTITLE, XR_SC_DM_*, XR_SC_IMMERSIVE.
+    // XR_SC_PT_BACKDROP, XR_SC_MODELS, XR_SC_STICK_BADGE, XR_SC_SUBTITLE,
+    // XR_SC_DM_*, XR_SC_IMMERSIVE.
     return mask;
 }
 
@@ -159,6 +160,7 @@ int xrSwapchainPeakWithUpgrade(int sessionKind) {
     mask |= slotBit(XR_SC_OVERLAY);
     mask |= slotBit(XR_SC_HINT);
     mask |= slotBit(XR_SC_ROOM);
+    mask |= slotBit(XR_SC_PT_BACKDROP);
     mask |= slotBit(XR_SC_MODELS);
 
     if (xrSwapchainWantLegacyBar(sessionKind)) {

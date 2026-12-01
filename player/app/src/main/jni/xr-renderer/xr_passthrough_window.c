@@ -41,6 +41,7 @@ void ptWinInitDefault(PtWinRect* r) {
     memset(r, 0, sizeof(*r));
     r->enabled = 0;
     r->hasRegion = 0;
+    r->frameKind = PT_WIN_FRAME_LOCAL;
     r->center.x = 0.0f;
     r->center.y = -PT_WIN_DEFAULT_DOWN_M;
     r->center.z = -PT_WIN_DEFAULT_FWD_M;
@@ -190,6 +191,162 @@ float ptWinFeatherKeepAlpha(float sdf, float featherM) {
         return 1.0f;
     }
     return t * t * (3.0f - 2.0f * t);
+}
+
+float ptWinFeatherSrgbColorFactor(float keepAlpha) {
+    float k = clampf(keepAlpha, 0.0f, 1.0f);
+    if (k <= 0.0f) {
+        return 0.0f;
+    }
+    if (k >= 1.0f) {
+        return 1.0f;
+    }
+    return powf(k, 1.0f / 2.2f);
+}
+
+int ptWinShouldRequestAlphaBlend(int alphaBlendSupported,
+                                 int focusedFrames,
+                                 int splashUp,
+                                 int envPassthrough,
+                                 int ptWinWantsAlpha,
+                                 int cutoutLayerSubmitted) {
+    if (!alphaBlendSupported || focusedFrames <= 0 || splashUp) {
+        return 0;
+    }
+    if (envPassthrough) {
+        return 1;
+    }
+    if (ptWinWantsAlpha && cutoutLayerSubmitted) {
+        return 1;
+    }
+    return 0;
+}
+
+void ptWinStageToLocal(const PtWinRect* stageRect, XrPosef stageInLocal, PtWinRect* outLocal) {
+    if (stageRect == NULL || outLocal == NULL) {
+        return;
+    }
+    PtWinRect res = *stageRect;
+    res.frameKind = PT_WIN_FRAME_LOCAL;
+    if (res.hasRegion) {
+        XrQuaternionf q = quatNorm(stageInLocal.orientation);
+        Vec3 rotCenter = quatRotate(q, res.center);
+        res.center.x = rotCenter.x + stageInLocal.position.x;
+        res.center.y = rotCenter.y + stageInLocal.position.y;
+        res.center.z = rotCenter.z + stageInLocal.position.z;
+        Vec3 fwdStage = { -sinf(res.yaw), 0.0f, -cosf(res.yaw) };
+        Vec3 fwdLocal = quatRotate(q, fwdStage);
+        if (hypotf(fwdLocal.x, fwdLocal.z) >= 1e-4f) {
+            res.yaw = ptWinWrapPi(atan2f(-fwdLocal.x, -fwdLocal.z));
+        } else {
+            res.yaw = ptWinWrapPi(res.yaw);
+        }
+        ptWinClampRect(&res);
+    }
+    *outLocal = res;
+}
+
+void ptWinLocalToStage(const PtWinRect* localRect, XrPosef stageInLocal, PtWinRect* outStage) {
+    if (localRect == NULL || outStage == NULL) {
+        return;
+    }
+    PtWinRect res = *localRect;
+    res.frameKind = PT_WIN_FRAME_STAGE;
+    if (res.hasRegion) {
+        res.center = ptWinReanchorPoint(res.center, stageInLocal);
+        res.yaw = ptWinReanchorYaw(res.yaw, stageInLocal.orientation);
+        ptWinClampRect(&res);
+    }
+    *outStage = res;
+}
+
+int ptWinRectPoseDiffers(const PtWinRect* a, const PtWinRect* b, float posEpsM, float yawEpsRad) {
+    if (a == NULL || b == NULL) {
+        return a != b ? 1 : 0;
+    }
+    if (a->hasRegion != b->hasRegion || a->enabled != b->enabled) {
+        return 1;
+    }
+    if (!a->hasRegion) {
+        return 0;
+    }
+    if (fabsf(a->center.x - b->center.x) > posEpsM
+            || fabsf(a->center.y - b->center.y) > posEpsM
+            || fabsf(a->center.z - b->center.z) > posEpsM
+            || fabsf(a->width - b->width) > posEpsM
+            || fabsf(a->depth - b->depth) > posEpsM
+            || fabsf(ptWinWrapPi(a->yaw - b->yaw)) > yawEpsRad) {
+        return 1;
+    }
+    return 0;
+}
+
+int ptWinPoseIsNearIdentity(XrPosef pose, float posEpsM, float angleEpsRad) {
+    float d = sqrtf(pose.position.x * pose.position.x
+                    + pose.position.y * pose.position.y
+                    + pose.position.z * pose.position.z);
+    XrQuaternionf q = quatNorm(pose.orientation);
+    float w = fabsf(q.w);
+    if (w > 1.0f) {
+        w = 1.0f;
+    }
+    float angle = 2.0f * acosf(w);
+    return (isfinite(d) && isfinite(angle) && d <= posEpsM && angle <= angleEpsRad) ? 1 : 0;
+}
+
+void ptWinSwallowReset(PtWinSwallowState* sw) {
+    if (sw == NULL) {
+        return;
+    }
+    memset(sw, 0, sizeof(*sw));
+}
+
+void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB) {
+    if (sw == NULL) {
+        return;
+    }
+    if (rawTrigger) sw->swallowTrigger = 1;
+    if (rawGrip) sw->swallowGrip = 1;
+    if (rawB) sw->swallowB = 1;
+}
+
+int ptWinSwallowStep(PtWinSwallowState* sw,
+                     int rawTrigger, int rawGrip, int rawB,
+                     int* outTrigger, int* outGrip, int* outB) {
+    int t = rawTrigger ? 1 : 0;
+    int g = rawGrip ? 1 : 0;
+    int b = rawB ? 1 : 0;
+    int active = 0;
+    if (sw != NULL) {
+        if (sw->swallowTrigger) {
+            if (!t) {
+                sw->swallowTrigger = 0;
+            } else {
+                active = 1;
+            }
+            t = 0;
+        }
+        if (sw->swallowGrip) {
+            if (!g) {
+                sw->swallowGrip = 0;
+            } else {
+                active = 1;
+            }
+            g = 0;
+        }
+        if (sw->swallowB) {
+            if (!b) {
+                sw->swallowB = 0;
+            } else {
+                active = 1;
+            }
+            b = 0;
+        }
+    }
+    if (outTrigger != NULL) *outTrigger = t;
+    if (outGrip != NULL) *outGrip = g;
+    if (outB != NULL) *outB = b;
+    return active;
 }
 
 int ptWinRayIntersectPlane(XrPosef rayPose, float planeY, Vec3* outHit, float* outT) {
@@ -373,6 +530,9 @@ void ptWinEditReanchorOnRecentre(PtWinEditState* edit, XrPosef newSpaceInOld) {
     edit->cornerA = ptWinReanchorPoint(edit->cornerA, newSpaceInOld);
     edit->planeY = edit->cornerA.y;
     edit->refYaw = ptWinReanchorYaw(edit->refYaw, newSpaceInOld.orientation);
+    if (edit->startRect.hasRegion) {
+        ptWinReanchorOnRecentre(&edit->startRect, newSpaceInOld);
+    }
     if (edit->baseRect.hasRegion) {
         ptWinReanchorOnRecentre(&edit->baseRect, newSpaceInOld);
     }
@@ -407,7 +567,7 @@ void ptWinRecentreReset(PtWinRecentreClock* clock) {
     clock->oldStageInLocal.orientation.w = 1.0f;
 }
 
-void ptWinRecentreSchedule(PtWinRecentreClock* clock, int64_t changeTime,
+void ptWinRecentreSchedule(PtWinRecentreClock* clock, int64_t changeTime, int64_t holdTime,
                            int poseValid, XrPosef newSpaceInOld,
                            int hasOldStage, XrPosef oldStageInLocal) {
     if (clock == NULL) {
@@ -415,11 +575,12 @@ void ptWinRecentreSchedule(PtWinRecentreClock* clock, int64_t changeTime,
     }
     clock->pending = 1;
     clock->changeTime = changeTime;
+    clock->holdTime = holdTime;
+    clock->applyTime = changeTime > holdTime ? changeTime : holdTime;
     clock->poseValid = poseValid ? 1 : 0;
     clock->newSpaceInOld = newSpaceInOld;
     clock->hasOldStage = hasOldStage ? 1 : 0;
     clock->oldStageInLocal = oldStageInLocal;
-    clock->waitFrames = 0;
 }
 
 int ptWinRecentreTick(PtWinRecentreClock* clock, int64_t displayTime,
@@ -428,20 +589,25 @@ int ptWinRecentreTick(PtWinRecentreClock* clock, int64_t displayTime,
     if (clock == NULL || !clock->pending) {
         return 0;
     }
-    if (clock->changeTime > 0 && displayTime > 0 && displayTime < clock->changeTime) {
+    // Enforce the same 100 ms hold xr_session.c uses for head aim when changeTime
+    // arrives as 0 or ahead of when the runtime actually switches LOCAL space.
+    if (clock->applyTime > 0 && displayTime > 0 && displayTime < clock->applyTime) {
         return 0;
     }
     XrPosef delta;
     if (clock->poseValid) {
         delta = clock->newSpaceInOld;
-    } else if (clock->hasOldStage && hasNewStage) {
-        delta = ptWinComposePoseDeltaFromStage(clock->oldStageInLocal, newStageInLocal);
-    } else {
-        // Give stage space up to 4 frames to become valid after changeTime, then give up cleanly.
-        clock->waitFrames++;
-        if (clock->waitFrames < 4) {
+    } else if (clock->hasOldStage) {
+        if (!hasNewStage) {
             return 0;
         }
+        delta = ptWinComposePoseDeltaFromStage(clock->oldStageInLocal, newStageInLocal);
+        // Never clear pending on an identity delta computed from stale pre-switch
+        // STAGE-in-LOCAL data; wait until the real jump lands.
+        if (ptWinPoseIsNearIdentity(delta, 1e-3f, 1e-3f)) {
+            return 0;
+        }
+    } else {
         clock->pending = 0;
         return 0;
     }
@@ -473,7 +639,11 @@ void ptWinEditBegin(PtWinEditState* edit, PtWinRect* rect,
     if (edit == NULL || rect == NULL) {
         return;
     }
+    // Capture exact state BEFORE seeding any default rect or enabling, so
+    // cancel restores the pre-edit state (including hasRegion == 0).
+    PtWinRect initial = *rect;
     ptWinEditInit(edit);
+    edit->startRect = initial;
     if (!rect->hasRegion && headValid) {
         ptWinDefaultFromHead(headPose, rect);
     } else if (!rect->hasRegion) {
@@ -491,8 +661,8 @@ void ptWinEditStop(PtWinEditState* edit, PtWinRect* rect, int commit) {
     if (edit == NULL) {
         return;
     }
-    if (!commit && rect != NULL && edit->mode != PT_EDIT_OFF && edit->baseRect.hasRegion) {
-        *rect = edit->baseRect;
+    if (!commit && rect != NULL && edit->mode != PT_EDIT_OFF) {
+        *rect = edit->startRect;
     }
     ptWinEditInit(edit);
 }
