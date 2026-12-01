@@ -6,28 +6,48 @@ import DreamaNet
 import Foundation
 import XCTest
 
-/// Capture source that emits one real frame followed by `.idle` ticks to test secondary screen
-/// idle-frame suppression and 2 s keyframe heartbeat.
+/// Tracks whether an attached `CVPixelBuffer` was released by the pipeline (never pinned).
+private final class BufferDeinitFlag: NSObject, @unchecked Sendable {
+    private let onDeinit: () -> Void
+    init(_ onDeinit: @escaping () -> Void) { self.onDeinit = onDeinit }
+    deinit { onDeinit() }
+}
+
+/// Capture source that emits one real frame (with a deinit-tracked CVPixelBuffer that it immediately drops)
+/// followed by `.idle` ticks to test secondary screen idle-frame suppression, 2 s keyframe heartbeat,
+/// and non-pinning of capture pixel buffers.
 private final class IdleAfterFirstFrameSource: CaptureSource, @unchecked Sendable {
     let label = "idle-test"
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "test.idle.source")
+    private let flagLock = NSLock()
+    private var _firstBufferDeallocated = false
+    var firstBufferDeallocated: Bool { flagLock.withLock { _firstBufferDeallocated } }
     private var sentFirst = false
 
     func start(_ request: CaptureRequest, video: @escaping (CaptureEvent) -> Void,
                audio: @escaping (CapturedAudio) -> Void) {
         _ = audio
-        var pb: CVPixelBuffer?
-        CVPixelBufferCreate(kCFAllocatorDefault, request.width, request.height,
-                            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb)
-        let buffer = pb!
+        let width = request.width
+        let height = request.height
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now(), repeating: .milliseconds(25))
         t.setEventHandler { [weak self] in
             guard let self else { return }
             if !self.sentFirst {
                 self.sentFirst = true
-                video(.frame(CapturedFrame(pixelBuffer: buffer, captureNs: HostClock.nowNs())))
+                autoreleasepool {
+                    var pb: CVPixelBuffer?
+                    CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb)
+                    if let buffer = pb {
+                        let tracker = BufferDeinitFlag { [weak self] in
+                            self?.flagLock.withLock { self?._firstBufferDeallocated = true }
+                        }
+                        CVBufferSetAttachment(buffer, "dreama.test.tracker" as CFString, tracker, .shouldNotPropagate)
+                        video(.frame(CapturedFrame(pixelBuffer: buffer, captureNs: HostClock.nowNs())))
+                    }
+                }
             } else {
                 video(.idle(captureNs: HostClock.nowNs()))
             }
@@ -38,6 +58,26 @@ private final class IdleAfterFirstFrameSource: CaptureSource, @unchecked Sendabl
 
     func setFrameRate(_ fps: Int) {}
     func stop() { queue.sync { timer?.cancel(); timer = nil } }
+}
+
+/// Capture source whose `stop()` takes `stopDelaySec` so tests can simulate slow SCK teardown (H1).
+private final class SlowStopCaptureSource: CaptureSource, @unchecked Sendable {
+    let label = "slow-stop-test"
+    private let inner: SyntheticCaptureSource
+    private let stopDelaySec: TimeInterval
+    init(width: Int, height: Int, stopDelaySec: TimeInterval) {
+        self.inner = SyntheticCaptureSource(displayWidth: width, displayHeight: height)
+        self.stopDelaySec = stopDelaySec
+    }
+    func start(_ request: CaptureRequest, video: @escaping (CaptureEvent) -> Void,
+               audio: @escaping (CapturedAudio) -> Void) {
+        inner.start(request, video: video, audio: audio)
+    }
+    func setFrameRate(_ fps: Int) { inner.setFrameRate(fps) }
+    func stop() {
+        Thread.sleep(forTimeInterval: stopDelaySec)
+        inner.stop()
+    }
 }
 
 private final class RecordingSink: MediaSink, @unchecked Sendable {
@@ -61,6 +101,7 @@ private final class ControlledVirtualDisplayBackend: VirtualDisplayBackend, @unc
     private let lock = NSLock()
     var isAvailable: Bool = true
     var liveIDs: Set<CGDirectDisplayID> = []
+    var createCount: Int = 0
     var boundsByID: [CGDirectDisplayID: CGRect] = [:]
     var nextID: CGDirectDisplayID = 700
     var mainBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
@@ -72,6 +113,7 @@ private final class ControlledVirtualDisplayBackend: VirtualDisplayBackend, @unc
             guard isAvailable else { return nil }
             let id = nextID
             nextID += 1
+            createCount += 1
             liveIDs.insert(id)
             boundsByID[id] = CGRect(origin: .zero, size: config.preset.fallbackLogicalSize)
             terminationHandlers[config.screenIndex] = onTerminated
@@ -218,22 +260,26 @@ final class MultiScreenHostTests: XCTestCase {
 
     func testSecondaryIdleSuppressesFramesWithPeriodicKeyframeHeartbeat() throws {
         let sink = RecordingSink()
+        let idleSource = IdleAfterFirstFrameSource()
         let config = StreamConfiguration(
             screenIndex: 1, displayID: 700, width: 320, height: 180, fps: 30,
             videoCodecs: [.hevc, .h264], bitrateKbps: 2_000, requireHardwareEncoder: false,
             depth: nil, aligned: false, audioCodec: nil,
             idleKeyframeHeartbeatNs: 180_000_000 // 180 ms for fast unit test
         )
-        let pipeline = try StreamPipeline(configuration: config, source: IdleAfterFirstFrameSource(),
+        let pipeline = try StreamPipeline(configuration: config, source: idleSource,
                                           model: nil, sink: sink)
         pipeline.start()
-        Thread.sleep(forTimeInterval: 0.55)
+        Thread.sleep(forTimeInterval: 0.60)
+        // Before stop(): the source's CVPixelBuffer must already have been released (not pinned for heartbeat!).
+        XCTAssertTrue(idleSource.firstBufferDeallocated,
+                      "StreamPipeline must NOT pin capture source CVPixelBuffers for idle heartbeat")
         pipeline.stop()
 
         let frames = sink.frames
-        // Expect 1 initial frame + ~2 keyframe heartbeats (definitely far fewer than 16 frames @ 30fps!)
-        XCTAssertGreaterThanOrEqual(frames.count, 2, "should emit initial frame plus idle keyframe heartbeat")
-        XCTAssertLessThan(frames.count, 8, "idle screen must not keep sending 30 fps frames")
+        // Expect 1 initial frame + >= 2 keyframe heartbeats (including cached-IDR replay; far fewer than 18 frames @ 30fps)
+        XCTAssertGreaterThanOrEqual(frames.count, 3, "should emit initial frame plus multiple idle keyframe heartbeats")
+        XCTAssertLessThan(frames.count, 9, "idle screen must not keep sending 30 fps frames")
         XCTAssertTrue(frames.allSatisfy { $0.screenIndex == 1 && !$0.hasDepth })
         XCTAssertTrue(frames.allSatisfy(\.isKeyframe), "initial and heartbeat frames must all be IDR keyframes")
     }
@@ -351,6 +397,241 @@ final class MultiScreenHostTests: XCTestCase {
         XCTAssertTrue(vdisp.liveIDs.isEmpty)
         let marker = options.stateDirectory!.appendingPathComponent(VirtualDisplayManager.recoveryFileName)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testSupersededStopNeverDestroysNewerStreamsVirtualDisplaysOrMarker() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dreama-h1-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "dev.dreama.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var options = HostService.Options()
+        options.capture = .synthetic(width: 640, height: 360)
+        options.model = .none
+        options.requireHardwareEncoder = false
+        options.stateDirectory = dir
+        options.virtualDisplayGracePeriodSec = 0 // worst case: immediate destroy on stop
+
+        let vdisp = ControlledVirtualDisplayBackend()
+        let service = HostService(options: options, injector: NoopInputInjector(),
+                                  virtualDisplayBackend: vdisp, defaults: defaults)
+        service.primarySourceFactory = { SlowStopCaptureSource(width: 640, height: 360, stopDelaySec: 0.12) }
+        service.secondarySourceFactory = { _ in SlowStopCaptureSource(width: 640, height: 360, stopDelaySec: 0.06) }
+        defer { service.stopStream() }
+
+        let sink = RecordingSink()
+        // START A (gen 1, 2 HiDPI displays)
+        let resA: Result<StreamSetupInfo, StreamStartFailure> = await withCheckedContinuation { cont in
+            service.startStream(
+                StreamStartRequest(maxWidth: 640, maxHeight: 360, fps: 30, extraScreens: 2, extraScreenFlags: 0),
+                generation: 1, deviceName: "A", sink: sink
+            ) { cont.resume(returning: $0) }
+        }
+        guard case .success = resA else { return XCTFail("start A failed") }
+        let displaysA = vdisp.liveIDs
+        XCTAssertEqual(displaysA.count, 2)
+
+        // Quickly START B (gen 2, normal1080 -> forces fresh displayIDs) while concurrently firing A's late stop!
+        let startBTask = Task { () -> Result<StreamSetupInfo, StreamStartFailure> in
+            await withCheckedContinuation { cont in
+                service.startStream(
+                    StreamStartRequest(maxWidth: 640, maxHeight: 360, fps: 30, extraScreens: 2, extraScreenFlags: 1),
+                    generation: 2, deviceName: "B", sink: sink
+                ) { cont.resume(returning: $0) }
+            }
+        }
+        // Fire A's superseded stop on a background thread racing with B's start
+        let stopATask = Task.detached {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            service.stopStream(generation: 1)
+        }
+        let resB = await startBTask.value
+        await stopATask.value
+        // Also fire another late stop for generation 1 after B is already running
+        service.stopStream(generation: 1)
+
+        guard case .success(let setupB) = resB else { return XCTFail("start B failed") }
+        XCTAssertEqual(setupB.extraScreens.filter(\.created).count, 2)
+        XCTAssertTrue(service.isStreaming, "stream B must remain running after A's superseded stop")
+        XCTAssertEqual(vdisp.liveIDs.count, 2, "stream B's virtual displays must survive A's late stop")
+        XCTAssertTrue(vdisp.liveIDs.isDisjoint(with: displaysA), "stream B must hold its own fresh displays")
+        let marker = dir.appendingPathComponent(VirtualDisplayManager.recoveryFileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path),
+                      "stream B's recovery marker must survive A's late stop")
+    }
+
+    func testHostServiceClampsExtraScreensAndReusesDisplaysAcrossGracePeriod() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dreama-m1m8-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "dev.dreama.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var options = HostService.Options()
+        options.capture = .synthetic(width: 640, height: 360)
+        options.model = .none
+        options.requireHardwareEncoder = false
+        options.stateDirectory = dir
+        options.maxExtraScreensLimit = 3
+        options.virtualDisplayGracePeriodSec = 0.25
+
+        let vdisp = ControlledVirtualDisplayBackend()
+        let service = HostService(options: options, injector: NoopInputInjector(),
+                                  virtualDisplayBackend: vdisp, defaults: defaults)
+        service.secondarySourceFactory = { _ in SyntheticCaptureSource(displayWidth: 640, displayHeight: 360) }
+        defer { service.stopStream() }
+
+        let sink = RecordingSink()
+        // Request 10 extra screens -> clamped to options.maxExtraScreensLimit (3)
+        let res1: Result<StreamSetupInfo, StreamStartFailure> = await withCheckedContinuation { cont in
+            service.startStream(
+                StreamStartRequest(maxWidth: 640, maxHeight: 360, fps: 30, extraScreens: 10, extraScreenFlags: 1),
+                generation: 1, deviceName: "PICO", sink: sink
+            ) { cont.resume(returning: $0) }
+        }
+        guard case .success(let setup1) = res1 else { return XCTFail("start 1 failed") }
+        XCTAssertEqual(setup1.extraScreens.count, 3, "HostService must clamp extraScreens to maxExtraScreensLimit")
+        let initialIDs = vdisp.liveIDs
+        XCTAssertEqual(initialIDs.count, 3)
+        let createsAfterStart1 = vdisp.createCount
+
+        // Disconnect (generation stop) -> virtual displays stay alive during grace period
+        service.stopStream(generation: 1)
+        XCTAssertFalse(service.isStreaming)
+        XCTAssertEqual(vdisp.liveIDs, initialIDs, "displays must stay alive during disconnect grace period")
+
+        // Reconnect within grace period with same count (3) & preset -> reuses exact same displayIDs (0 new creates)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let res2: Result<StreamSetupInfo, StreamStartFailure> = await withCheckedContinuation { cont in
+            service.startStream(
+                StreamStartRequest(maxWidth: 640, maxHeight: 360, fps: 30, extraScreens: 3, extraScreenFlags: 1),
+                generation: 2, deviceName: "PICO", sink: sink
+            ) { cont.resume(returning: $0) }
+        }
+        guard case .success = res2 else { return XCTFail("start 2 failed") }
+        XCTAssertEqual(vdisp.liveIDs, initialIDs, "reconnect during grace period must reuse exact display IDs")
+        XCTAssertEqual(vdisp.createCount, createsAfterStart1, "reusing displays must not recreate them")
+
+        // Change count 3 -> 1 -> keeps screen 1 displayID, removes only screens 2 & 3
+        let screen1ID = service.streamInfo?.extraScreens.first(where: { $0.screenIndex == 1 })?.displayID
+        let res3: Result<StreamSetupInfo, StreamStartFailure> = await withCheckedContinuation { cont in
+            service.startStream(
+                StreamStartRequest(maxWidth: 640, maxHeight: 360, fps: 30, extraScreens: 1, extraScreenFlags: 1),
+                generation: 3, deviceName: "PICO", sink: sink
+            ) { cont.resume(returning: $0) }
+        }
+        guard case .success = res3 else { return XCTFail("start 3 failed") }
+        XCTAssertEqual(vdisp.liveIDs.count, 1)
+        XCTAssertEqual(service.streamInfo?.extraScreens.first?.displayID, screen1ID)
+
+        // Disconnect and wait past grace period -> displays destroyed & recovery marker removed
+        service.stopStream(generation: 3)
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && !vdisp.liveIDs.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(vdisp.liveIDs.isEmpty, "displays must be destroyed after grace period expires")
+        let marker = dir.appendingPathComponent(VirtualDisplayManager.recoveryFileName)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testClientScreenDropAndMidSessionOptionDisable() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dreama-h2low1-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "dev.dreama.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var options = HostService.Options()
+        options.capture = .synthetic(width: 640, height: 360)
+        options.model = .none
+        options.requireHardwareEncoder = false
+        options.stateDirectory = dir.appendingPathComponent("host", isDirectory: true)
+
+        let vdisp = ControlledVirtualDisplayBackend()
+        let service = HostService(options: options, injector: NoopInputInjector(),
+                                  virtualDisplayBackend: vdisp, defaults: defaults)
+        service.secondarySourceFactory = { _ in SyntheticCaptureSource(displayWidth: 640, displayHeight: 360) }
+
+        let pinBox = PinBox()
+        let bridge = try HostServerBridge.start(
+            service: service, port: 0, stateDirectory: options.stateDirectory!,
+            hostName: "Test Drop Mac", advertise: false,
+            pairingObserver: { pinBox.set($0) }
+        )
+        defer { bridge.stop() }
+        bridge.server.openPairing(durationSec: 30)
+
+        let client = try DreamaClient(configuration: DreamaClient.Configuration(
+            deviceName: "Test PICO",
+            clientCaps: ClientCaps.hevc | ClientCaps.h264 | ClientCaps.sendsInput | ClientCaps.multiScreen,
+            stateDirectory: dir.appendingPathComponent("client", isDirectory: true)
+        ))
+        defer { client.disconnect() }
+        let received = ScreenFrameBox()
+        client.eventHandler = { e in
+            if case .screenStatus(let st) = e { received.recordStatus(st) }
+        }
+
+        _ = try await client.connect(host: "127.0.0.1", port: bridge.controlPort)
+        _ = try await client.pair { _ in
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                if let p = pinBox.value { return p }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return nil
+        }
+
+        _ = try await client.startStream(StartStreamRequest(
+            videoCodecs: 0b11, audioCodecs: 0, flags: StartStreamRequest.Flag.input,
+            maxWidth: 640, maxHeight: 360, fps: 30, maxBitrateKbps: 20_000,
+            depthWidth: 0, depthHeight: 0, extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 1
+        ))
+        XCTAssertEqual(vdisp.liveIDs.count, 2)
+        service.setTargetBitrate(20_000)
+
+        // H2: Headset reports screen 1 decoder failure -> Mac drops screen 1, re-splits bitrate 60/40, no echo
+        client.sendScreenStatus(ScreenStatus(screenIndex: 1, state: .unavailable, reason: .decoderFailed))
+        let dropDeadline = Date().addingTimeInterval(3)
+        while Date() < dropDeadline
+            && (service.secondaryPipelineSnapshot(screenIndex: 1) != nil
+                || vdisp.liveIDs.count != 1
+                || service.secondaryPipelineSnapshot(screenIndex: 2)?.bitrateKbps != 8_000) {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertNil(service.secondaryPipelineSnapshot(screenIndex: 1))
+        XCTAssertNotNil(service.secondaryPipelineSnapshot(screenIndex: 2))
+        XCTAssertEqual(vdisp.liveIDs.count, 1)
+        XCTAssertEqual(service.pipelineSnapshot()?.bitrateKbps, 12_000)
+        XCTAssertEqual(service.secondaryPipelineSnapshot(screenIndex: 2)?.bitrateKbps, 8_000)
+        XCTAssertTrue(received.statuses.isEmpty, "host must not echo client-initiated SCREEN_STATUS back")
+
+        // LOW 1: Turn off 「允许头显创建虚拟屏幕」 mid-session -> drops remaining screen 2 live with optionDisabled
+        service.allowVirtualDisplays = false
+        let disableDeadline = Date().addingTimeInterval(3)
+        while Date() < disableDeadline && !received.statuses.contains(
+            ScreenStatus(screenIndex: 2, state: .unavailable, reason: .optionDisabled)
+        ) {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(received.statuses.contains(
+            ScreenStatus(screenIndex: 2, state: .unavailable, reason: .optionDisabled)
+        ))
+        XCTAssertNil(service.secondaryPipelineSnapshot(screenIndex: 2))
+        XCTAssertTrue(vdisp.liveIDs.isEmpty)
+        XCTAssertEqual(service.pipelineSnapshot()?.bitrateKbps, 20_000)
+        XCTAssertTrue(service.isStreaming, "primary stream must keep running when virtual displays are disabled")
     }
 }
 

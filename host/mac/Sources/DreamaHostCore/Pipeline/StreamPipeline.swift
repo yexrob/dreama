@@ -126,7 +126,10 @@ public final class StreamPipeline {
     private var outputTimer: DispatchSourceTimer?
     private var heartbeatTimer: DispatchSourceTimer?
     private let heartbeatQueue = DispatchQueue(label: "dev.dreama.pipeline.heartbeat", qos: .utility)
-    private var lastPixelBuffer: CVPixelBuffer?
+    /// Private CPU-allocated copy of the latest frame for secondary idle heartbeats (never pins a
+    /// ScreenCaptureKit IOSurface buffer) plus cached encoded IDR bytes once static.
+    private var heartbeatPixelBuffer: CVPixelBuffer?
+    private var lastIdleIDR: Data?
     private var lastSubmittedFrameNs: UInt64 = 0
     private var running = false
     private var paused = false
@@ -230,7 +233,8 @@ public final class StreamPipeline {
             defer {
                 running = false
                 heartbeatTimer = nil
-                lastPixelBuffer = nil
+                heartbeatPixelBuffer = nil
+                lastIdleIDR = nil
             }
             return (running, heartbeatTimer)
         }
@@ -255,7 +259,15 @@ public final class StreamPipeline {
         if !on { requestKeyframe() }
     }
 
-    public func requestKeyframe() { lock.withLock { encoder }?.requestKeyframe() }
+    public func requestKeyframe() {
+        let enc: VideoEncoder? = lock.withLock {
+            if configuration.idleKeyframeHeartbeatNs > 0, stats.screenStatic {
+                lastSubmittedFrameNs = 0
+            }
+            return encoder
+        }
+        enc?.requestKeyframe()
+    }
 
     public func setBitrate(kbps: UInt32) {
         let encoder: VideoEncoder? = lock.withLock {
@@ -328,7 +340,9 @@ public final class StreamPipeline {
         }
         let frameId: UInt32 = lock.withLock {
             if configuration.idleKeyframeHeartbeatNs > 0 {
-                lastPixelBuffer = frame.pixelBuffer
+                // Copy into a private pixel buffer so ScreenCaptureKit's IOSurface is never pinned.
+                heartbeatPixelBuffer = Self.copyPixelBuffer(frame.pixelBuffer, into: heartbeatPixelBuffer)
+                lastIdleIDR = nil
                 lastSubmittedFrameNs = HostClock.nowNs()
             }
             defer { nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1 }
@@ -342,27 +356,107 @@ public final class StreamPipeline {
     }
 
     /// Secondary-screen idle heartbeat: while ScreenCaptureKit reports `.idle` (static screen),
-    /// emit one IDR frame every `idleKeyframeHeartbeatNs` (2 s) without sending intermediate frames.
+    /// emit one IDR frame every `idleKeyframeHeartbeatNs` (2 s) without sending intermediate frames
+    /// and without pinning any ScreenCaptureKit buffer. Re-emits the cached idle IDR after the first
+    /// static keyframe so subsequent heartbeats avoid waking VideoToolbox.
     private func heartbeatTick() {
+        enum HeartbeatAction {
+            case replayIDR(Data, UInt32)
+            case encodeCopy(VideoEncoder, CVPixelBuffer, UInt32)
+        }
         let now = HostClock.nowNs()
-        let work: (VideoEncoder, CVPixelBuffer, UInt32)? = lock.withLock {
+        let action: HeartbeatAction? = lock.withLock {
             guard running, !failed, !paused, stats.screenStatic,
                   configuration.idleKeyframeHeartbeatNs > 0,
-                  let encoder = self.encoder,
-                  let pb = self.lastPixelBuffer,
                   now &- lastSubmittedFrameNs >= configuration.idleKeyframeHeartbeatNs else {
+                return nil
+            }
+            if let cachedIDR = lastIdleIDR {
+                lastSubmittedFrameNs = now
+                let fid = nextFrameId
+                nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1
+                return .replayIDR(cachedIDR, fid)
+            }
+            guard let encoder = self.encoder, let pb = self.heartbeatPixelBuffer else {
                 return nil
             }
             lastSubmittedFrameNs = now
             let fid = nextFrameId
             nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1
-            return (encoder, pb, fid)
+            return .encodeCopy(encoder, pb, fid)
         }
-        guard let (encoder, pb, fid) = work else { return }
-        encoder.requestKeyframe()
-        if !encoder.encode(pb, frameId: fid, captureNs: now, hasDepth: false) {
-            rebuildEncoder()
+        guard let action else { return }
+        switch action {
+        case let .replayIDR(idrData, fid):
+            let frame = EncodedVideoFrame(
+                screenIndex: configuration.screenIndex, frameId: fid, captureNs: now,
+                isKeyframe: true, hasParameterSets: true, hasDepth: false,
+                data: idrData, encodedNs: now, encodeNs: 0
+            )
+            encoded(frame)
+        case let .encodeCopy(encoder, pb, fid):
+            encoder.requestKeyframe()
+            if !encoder.encode(pb, frameId: fid, captureNs: now, hasDepth: false) {
+                rebuildEncoder()
+            }
         }
+    }
+
+    /// Deep-copies `src` into a privately allocated `CVPixelBuffer` (reusing `existing` when dimensions
+    /// and pixel format match) so capture source buffers are released immediately.
+    private static func copyPixelBuffer(_ src: CVPixelBuffer, into existing: CVPixelBuffer?) -> CVPixelBuffer? {
+        let width = CVPixelBufferGetWidth(src)
+        let height = CVPixelBufferGetHeight(src)
+        let format = CVPixelBufferGetPixelFormatType(src)
+        let dst: CVPixelBuffer
+        if let existing,
+           CVPixelBufferGetWidth(existing) == width,
+           CVPixelBufferGetHeight(existing) == height,
+           CVPixelBufferGetPixelFormatType(existing) == format {
+            dst = existing
+        } else {
+            var created: CVPixelBuffer?
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, nil, &created) == kCVReturnSuccess,
+                  let buffer = created else {
+                return nil
+            }
+            dst = buffer
+        }
+        guard CVPixelBufferLockBaseAddress(src, .readOnly) == kCVReturnSuccess else { return dst }
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return dst }
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+
+        if CVPixelBufferIsPlanar(src) {
+            let planes = CVPixelBufferGetPlaneCount(src)
+            for p in 0..<planes {
+                guard let sBase = CVPixelBufferGetBaseAddressOfPlane(src, p),
+                      let dBase = CVPixelBufferGetBaseAddressOfPlane(dst, p) else { continue }
+                let sBPR = CVPixelBufferGetBytesPerRowOfPlane(src, p)
+                let dBPR = CVPixelBufferGetBytesPerRowOfPlane(dst, p)
+                let rows = min(CVPixelBufferGetHeightOfPlane(src, p), CVPixelBufferGetHeightOfPlane(dst, p))
+                let copyWidth = min(sBPR, dBPR)
+                if sBPR == dBPR {
+                    memcpy(dBase, sBase, copyWidth * rows)
+                } else {
+                    for r in 0..<rows {
+                        memcpy(dBase.advanced(by: r * dBPR), sBase.advanced(by: r * sBPR), copyWidth)
+                    }
+                }
+            }
+        } else if let sBase = CVPixelBufferGetBaseAddress(src), let dBase = CVPixelBufferGetBaseAddress(dst) {
+            let sBPR = CVPixelBufferGetBytesPerRow(src)
+            let dBPR = CVPixelBufferGetBytesPerRow(dst)
+            let copyWidth = min(sBPR, dBPR)
+            if sBPR == dBPR {
+                memcpy(dBase, sBase, copyWidth * height)
+            } else {
+                for r in 0..<height {
+                    memcpy(dBase.advanced(by: r * dBPR), sBase.advanced(by: r * sBPR), copyWidth)
+                }
+            }
+        }
+        return dst
     }
 
     private func encoderFailed(_ error: VideoEncoderError) {
@@ -419,7 +513,13 @@ public final class StreamPipeline {
         let now = frame.encodedNs
         lock.withLock {
             stats.encodedFrames += 1
-            if frame.isKeyframe { stats.keyframes += 1 }
+            if frame.isKeyframe {
+                stats.keyframes += 1
+                if configuration.idleKeyframeHeartbeatNs > 0, stats.screenStatic,
+                   frame.hasParameterSets, !frame.data.isEmpty {
+                    lastIdleIDR = frame.data
+                }
+            }
             stats.videoBytes += frame.data.count
             encodedWindow.add(1, at: now)
             encodeTimes.add(Double(frame.encodeNs) / 1e6, at: now)

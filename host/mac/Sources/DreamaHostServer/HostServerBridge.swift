@@ -166,6 +166,12 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         service.handleInput(Self.input(e))
     }
 
+    public func server(_ s: DreamaServer, screenStatusChanged status: ScreenStatus, generation: UInt64) {
+        guard status.screenIndex > 0, status.state == .unavailable else { return }
+        let reason = ScreenStatusUpdate.Reason(rawValue: status.reason.rawValue) ?? .decoderFailed
+        service.dropSecondaryScreen(status.screenIndex, reason: reason, generation: generation, notifyClient: false)
+    }
+
     // MARK: Mapping
 
     private func streamingDeviceName() -> String {

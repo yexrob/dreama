@@ -76,6 +76,9 @@ public struct ScreenStatusUpdate: Equatable, Sendable {
         case displayRemoved = 0
         case captureFailed = 1
         case encodeFailed = 2
+        case decoderFailed = 3
+        case surfaceFailed = 4
+        case optionDisabled = 5
     }
 
     public var screenIndex: UInt8
