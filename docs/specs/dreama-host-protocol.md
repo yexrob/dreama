@@ -57,7 +57,8 @@ Mac：ScreenCaptureKit（屏幕 + 系统声音）
 | 阶段 | 内容 | 本约定中的位置 |
 |---|---|---|
 | 1（v1.0） | 视频、声音、输入；Mac 出原始相对深度（kind 0），头显照旧做归一化、时间平滑、台标保护、自动会聚、切镜检测 | 全文 |
-| 1.1（本版，向后兼容 v1.0） | 多虚拟副屏（`multiScreen` 能力位，无固定 3 屏上限，按 Mac 与头显实际运行时上限决定）：副屏创建/配置、按屏分片/NACK/关键帧路由、跨屏指针输入、会话中副屏失效通知 | `HELLO` / `HELLO_ACK` 能力位与 `maxExtraScreens`、`START_STREAM` / `STREAM_STARTED`、`SCREEN_STATUS`（0x16）、`REQUEST_KEYFRAME_SCREEN`（0x17）、`POINTER_MOVE_SCREEN`（0x47）、媒体包 `NACK_SCREEN`（0x15）/`KEYFRAME_REQUEST_SCREEN`（0x16）与分片头字节 13 |
+| 1.1（向后兼容 v1.0） | 多虚拟副屏（`multiScreen` 能力位，无固定 3 屏上限，按 Mac 与头显实际运行时上限决定）：副屏创建/配置、按屏分片/NACK/关键帧路由、跨屏指针输入、会话中副屏失效通知 | `HELLO` / `HELLO_ACK` 能力位与 `maxExtraScreens`、`START_STREAM` / `STREAM_STARTED`、`SCREEN_STATUS`（0x16）、`REQUEST_KEYFRAME_SCREEN`（0x17）、`POINTER_MOVE_SCREEN`（0x47）、媒体包 `NACK_SCREEN`（0x15）/`KEYFRAME_REQUEST_SCREEN`（0x16）与分片头字节 13 |
+| 1.2（本版，向后兼容 v1.0 / v1.1） | 副屏独立摆放同步系统显示器排列（`screenArrange` 能力位）：头显在用户自由摆放副屏后上报每块副屏相对主屏的方位角与仰角，Mac 据此自动排布无重叠且边缘相接的系统显示器拓扑 | `HELLO.clientCaps.bit10`、`HELLO_ACK.hostCaps.bit12`、`HELLO_ACK.minorVersion = 2`、`SCREEN_ARRANGE`（0x18） |
 | 2 | 深度后处理挪到 Mac，Mac 出已后处理的深度（kind 1），头显只做每只眼的形变；会聚、强度滑杆传给 Mac | `kind=1`、Mac 能力位 8–10、`SET_STREAM_PARAMS` 的 `convergence` / `strength`、控制消息 `0x50–0x5F` |
 | 3 | Mac 端插帧；Mac 直接渲染左右并排（SBS）画面 | Mac 能力位 16–17、`START_STREAM` 标志位 4–5、控制消息 `0x60–0x6F`、媒体包类型 `0x30–0x3F` |
 
@@ -131,6 +132,7 @@ TCP 连接，TLS 1.3 优先（最低 1.2），双方都必须出示证书（Mac 
 | `0x15` | `REQUEST_KEYFRAME` | 头显 → Mac |
 | `0x16` | `SCREEN_STATUS` | 双向 |
 | `0x17` | `REQUEST_KEYFRAME_SCREEN` | 头显 → Mac |
+| `0x18` | `SCREEN_ARRANGE` | 头显 → Mac |
 | `0x20` | `PING` | 双向 |
 | `0x21` | `PONG` | 双向 |
 | `0x30` | `STATUS` | Mac → 头显 |
@@ -149,7 +151,7 @@ TCP 连接，TLS 1.3 优先（最低 1.2），双方都必须出示证书（Mac 
 | `clientCaps` | u32 | 头显能力位 |
 | `deviceName` | string | 设备型号，例如 `PICO 4`，只用于 Mac 上的显示；不得含用户名 |
 
-头显能力位：0 = HEVC 解码，1 = H.264 解码，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = 接受 kind 0 深度，6 = 接受 kind 1 深度（阶段 2），7 = 能发输入，8 = 接受 SBS 画面（阶段 3），9 = 支持多虚拟副屏（`multiScreen`，v1.1）。
+头显能力位：0 = HEVC 解码，1 = H.264 解码，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = 接受 kind 0 深度，6 = 接受 kind 1 深度（阶段 2），7 = 能发输入，8 = 接受 SBS 画面（阶段 3），9 = 支持多虚拟副屏（`multiScreen`，v1.1），10 = 支持上报副屏相对方向以同步 Mac 显示器排列（`screenArrange`，v1.2）。
 
 ### `HELLO_ACK`（0x02），最小 18 字节
 
@@ -159,14 +161,14 @@ TCP 连接，TLS 1.3 优先（最低 1.2），双方都必须出示证书（Mac 
 | `version` | u16 | 选定的主版本（仍为 `1`，保证与 v1.0 兼容）；没有交集时改发 `BYE(reason=1)` |
 | `hostCaps` | u32 | Mac 能力位 |
 | `paired` | u8 | 1 = 这张客户端证书已配对 |
-| `minorVersion` | u8 | 次版本号（v1.0 为 0，v1.1 为 1；原 `reserved`） |
+| `minorVersion` | u8 | 次版本号（v1.0 为 0，v1.1 为 1，v1.2 为 2；原 `reserved`） |
 | `hostId` | string | 同 TXT 的 `id` |
 | `hostName` | string | 电脑名 |
 | `hostVersion` | string | Dreama Host 版本号 |
 | `multiScreenExtLength` | u16（仅 `minorVersion ≥ 1` 且 `hostCaps.bit11 = 1` 时存在） | 紧随其后的多屏能力扩展字节数（≥ 1），接收方须校验剩余字节 ≥ 该长度并忽略块内多余字节 |
 | `maxExtraScreens` | u8（块内第 0 字节） | Mac 报告的最大额外虚拟屏数量（`0` 表示 Mac 不设固定上限，由头显与运行时决定；`1..255` 表示上限），头显实际可选上限为 `min(1 + maxExtraScreens, 头显 swapchain 预算上限)` |
 
-Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = kind 0 深度，6 = 接受输入（且已有辅助功能权限时 `STATUS` 会报告），7 = 多屏选择（已有物理屏）；8 = kind 1 深度（阶段 2），9 = 接受 `convergence` / `strength`（阶段 2），10 = 深度帧标志里给出切镜（阶段 2），11 = 支持创建多虚拟副屏且用户已允许（`multiScreen`，v1.1）；16 = 插帧（阶段 3），17 = SBS 画面（阶段 3）。仅当双方都置位 `multiScreen` 时启用多屏扩展，否则双方严格保持 v1.0 行为。v1.0 头显收到 v1.1 `HELLO_ACK` 时忽略末尾扩展字节。
+Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 = kind 0 深度，6 = 接受输入（且已有辅助功能权限时 `STATUS` 会报告），7 = 多屏选择（已有物理屏）；8 = kind 1 深度（阶段 2），9 = 接受 `convergence` / `strength`（阶段 2），10 = 深度帧标志里给出切镜（阶段 2），11 = 支持创建多虚拟副屏且用户已允许（`multiScreen`，v1.1），12 = 接受 `SCREEN_ARRANGE` 并同步系统显示器排列（`screenArrange`，v1.2）；16 = 插帧（阶段 3），17 = SBS 画面（阶段 3）。仅当双方都置位 `multiScreen` 时启用多屏扩展，仅当双方同时置位 `multiScreen` 与 `screenArrange` 时启用 `SCREEN_ARRANGE`，任一端未置位时双方严格保持 v1.1 行为。v1.0 头显收到 v1.1/v1.2 `HELLO_ACK` 时忽略末尾扩展字节。
 
 ## 配对
 
@@ -288,6 +290,20 @@ Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 =
 ### `REQUEST_KEYFRAME_SCREEN`（0x17，头显 → Mac），最小 9 字节
 
 布局为 u32 `lastGoodFrameId`、u32 `requestId`、u8 `screenIndex`，用于控制通道按屏幕兜底请求关键帧（主屏 `screenIndex = 0` 沿用 `0x15` `REQUEST_KEYFRAME`）。
+
+### `SCREEN_ARRANGE`（0x18，头显 → Mac，v1.2），最小 1 字节
+
+当双方在 `HELLO` / `HELLO_ACK` 中同时置位 `multiScreen` 与 `screenArrange` 且处于活跃串流会话时，头显在副屏被用户独立摆放、恢复已存位置、主屏位置变化或点击「重新排列」后发送该消息，携带各活跃副屏中心相对主屏的方向角；任一端未声明 `screenArrange` 时头显不得发送、Mac 必须忽略并严格保持 v1.1 行为。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `count` | u8 | 副屏条目数（`0..255`）。`0` 表示恢复默认自动排列 |
+| 重复 `count` 项（每项 5 字节）： | | |
+| `screenIndex` | u8 | 副屏编号（`1..255`；接收方忽略 `0`，重复编号以最后一项为准） |
+| `azCentiDeg` | i16 | 副屏中心相对主屏的水平方位角，单位 `度 × 100`（大端有符号：`+` 在右、`-` 在左） |
+| `elCentiDeg` | i16 | 副屏中心相对主屏的垂直仰角，单位 `度 × 100`（大端有符号：`+` 在上、`-` 在下） |
+
+校验规则：载荷总长须 `≥ 1 + count × 5`（不足为协议错误），末尾多余字节忽略。Mac 端对连续更新做 **300 ms 防抖**，再按方向角分行排列并经 `CGConfigureDisplayOrigin` 对齐边缘、避开全部物理显示器。
 
 ### `STOP_STREAM`（0x12），1 字节
 
@@ -684,4 +700,22 @@ KEYFRAME_REQUEST_SCREEN 00 00 00 2a 00 00 00 07 01
 VIDEO (screenIndex=1)   00 00 00 01 00 00 00 01 00 00 00 01 05 01 00 00
                         00 00 00 00 3b 9a ca 00 00 00 05 dc 00 00 00 04
                         00 00 00 01
+```
+
+### 副屏独立摆放排列同步（v1.2）
+
+`HELLO_ACK`（v1.2，`hostCaps=0x0000183f` 同时置位 `multiScreen` 与 `screenArrange`，`paired=1`，`minorVersion=2`，`hostId="h1"`，`hostName="Mac"`，`hostVersion="1.2"`，尾部扩展块 `extLen=1`、`maxExtraScreens=14`）：
+
+```
+00 00 00 1e 02
+44 52 4d 48 00 01 00 00 18 3f 01 02
+00 02 68 31 00 03 4d 61 63 00 03 31 2e 32
+00 01 0e
+```
+
+`SCREEN_ARRANGE`（`0x18`，2 块副屏：屏幕 1 `az=+35.00° (3500)` / `el=0.00° (0)`，屏幕 2 `az=-28.50° (-2850)` / `el=+15.25° (+1525)`）以及空列表复位（`count=0`）：
+
+```
+SCREEN_ARRANGE (2 entries) 00 00 00 0c 18 02 01 0d ac 00 00 02 f4 de 05 f5
+SCREEN_ARRANGE (reset)     00 00 00 02 18 00
 ```
