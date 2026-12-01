@@ -1107,8 +1107,13 @@ static int ensurePtWinPrograms(XrCtx* ctx) {
 // Lazily creates the lightweight half-resolution side-by-side RGBA8 backdrop
 // swapchain + color-only FBO (no depth buffer, no room shader compilation).
 static int ensurePtBackdropSwapchain(XrCtx* ctx) {
-    if (ctx->ptBackdropSwapchain != XR_NULL_HANDLE && ctx->ptBackdropFbo != 0) {
-        return 1;
+    if (ctx->ptBackdropSwapchain != XR_NULL_HANDLE) {
+        // The FBO is shared GL state that destroyPassthroughWindowGl may have
+        // dropped; the swapchain itself stays, so never create a second one.
+        if (ctx->ptBackdropFbo == 0) {
+            glGenFramebuffers(1, &ctx->ptBackdropFbo);
+        }
+        return ctx->ptBackdropFbo != 0;
     }
     if (ctx->ptBackdropFailed || ctx->session == XR_NULL_HANDLE) {
         return 0;
