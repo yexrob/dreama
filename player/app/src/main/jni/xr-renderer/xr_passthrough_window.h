@@ -14,7 +14,7 @@
 // Default horizontal desk rectangle: 60 x 30 cm, 45 cm ahead of and 35 cm
 // below the head at placement time, yaw aligned with head yaw, 1.5 cm feather.
 // Extruded into a 3D volume: 3 cm below desk plane (PT_WIN_BOX_BOTTOM_EXTEND_M)
-// to 45 cm above desk plane by default (PT_WIN_BOX_HEIGHT_M, clamped 0.15-1.0 m).
+// to 30 cm above desk plane by default (PT_WIN_BOX_HEIGHT_M, clamped 0.15-1.0 m).
 #define PT_WIN_DEFAULT_WIDTH_M      0.60f
 #define PT_WIN_DEFAULT_DEPTH_M      0.30f
 #define PT_WIN_DEFAULT_FWD_M        0.45f
@@ -27,9 +27,10 @@
 #define PT_WIN_MIN_DEPTH_M          0.10f
 #define PT_WIN_MAX_DEPTH_M          1.20f
 
-// Near-clip distance margin for head-inside-box full-passthrough trigger
-// (matches ROOM_NEAR_M = 0.05 m) and smooth fade durations (~150 ms).
-#define PT_WIN_HEAD_NEAR_MARGIN_M   0.05f
+// Exit hysteresis for head-inside-box full-passthrough trigger: fade-in starts
+// strictly when an eye enters the box (0 cm margin), and fade-out begins only
+// once both eyes are at least 3 cm outside the box boundary.
+#define PT_WIN_HEAD_EXIT_HYST_M     0.03f
 #define PT_WIN_HEAD_FADE_S          0.15f
 #define PT_WIN_MODEL_FADE_S         0.15f
 
@@ -84,7 +85,7 @@ typedef enum {
 
 // 3D rounded-rectangle passthrough box anchored on the desk plane in LOCAL or
 // STAGE reference space: extends PT_WIN_BOX_BOTTOM_EXTEND_M (3 cm) below
-// center.y and boxHeight (default 45 cm, clamped 0.15-1.0 m) above center.y.
+// center.y and boxHeight (default 30 cm, clamped 0.15-1.0 m) above center.y.
 typedef struct {
     int enabled;        // 1 = passthrough cutout active when alpha-blend available
     int hasRegion;      // 1 = valid geometry exists
@@ -92,7 +93,7 @@ typedef struct {
     Vec3 center;        // center (cx, deskPlaneY, cz) in frameKind space
     float width;        // X span in rect-local coordinates (meters)
     float depth;        // Z span in rect-local coordinates (meters)
-    float boxHeight;    // Y height above deskPlaneY (meters, default 0.45f, clamped 0.15..1.0)
+    float boxHeight;    // Y height above deskPlaneY (meters, default 0.30f, clamped 0.15..1.0)
     float yaw;          // rotation around +Y (radians, 0 = faces -Z, right = +X)
     float cornerRadius; // rounded corner radius (meters)
     float feather;      // edge feather width (meters, default 0.015f)
@@ -212,13 +213,19 @@ int ptWinBoxPointInside(const PtWinRect* r, Vec3 worldPt);
 float ptWinRayBoxDist(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld);
 
 // Combined keep-alpha in [0, 1] for a ray with head-inside fade factor in [0, 1].
+// When the ray origin (eye) is inside the box, boxKeep stays 1.0 so (1 - headFade)
+// alone drives the smooth fade instead of popping to 0 on entry.
 float ptWinRayBoxKeepAlpha(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirWorld,
                            float headFade);
 
-// Returns 1 iff headPos (or either eye of headPose) lies inside the 3D box or
-// within nearMarginM of it while the cutout is enabled.
-int ptWinHeadInBox(const PtWinRect* r, Vec3 headPos, float nearMarginM);
-int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM, float nearMarginM);
+// Head-inside-box trigger with strict entry and exit hysteresis:
+// - when wasInside == 0: returns 1 iff the eye (or either stereo eye of headPose)
+//   is strictly inside the box (no outer margin).
+// - when wasInside != 0: stays 1 until all tested eye positions are at least
+//   exitHystM (3 cm) outside the box boundary.
+int ptWinHeadInBox(const PtWinRect* r, Vec3 eyePos, int wasInside, float exitHystM);
+int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM,
+                       int wasInside, float exitHystM);
 
 // Advances linear fade progress in [0, 1] toward targetOn (0 or 1) over
 // durationS seconds and returns Hermite smoothstep(progress).

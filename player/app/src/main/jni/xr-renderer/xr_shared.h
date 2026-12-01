@@ -501,7 +501,7 @@
 
 // 3D passthrough volume height defaults/limits, below-desk overhang, and prefs
 // migration version/offset shared between native and Kotlin persistence.
-#define PT_WIN_BOX_HEIGHT_M          0.45f
+#define PT_WIN_BOX_HEIGHT_M          0.30f
 #define PT_WIN_BOX_HEIGHT_MIN_M      0.15f
 #define PT_WIN_BOX_HEIGHT_MAX_M      1.00f
 #define PT_WIN_BOX_BOTTOM_EXTEND_M   0.03f

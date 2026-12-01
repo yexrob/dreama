@@ -393,44 +393,57 @@ float ptWinRayBoxKeepAlpha(const PtWinRect* r, Vec3 rayOriginWorld, Vec3 rayDirW
     if (r == NULL || !r->hasRegion) {
         return headKeep;
     }
+    // When the ray origin (eye) is inside the box, every ray starts inside the
+    // volume; leave boxKeep = 1.0 so (1 - headFade) alone drives the smooth
+    // fade instead of popping to 0 immediately on entry.
+    if (ptWinBoxPointSdf(r, rayOriginWorld) <= 0.0f) {
+        return headKeep;
+    }
     float dist = ptWinRayBoxDist(r, rayOriginWorld, rayDirWorld);
     float boxKeep = ptWinFeatherKeepAlpha(dist, r->feather);
     return boxKeep * headKeep;
 }
 
-int ptWinHeadInBox(const PtWinRect* r, Vec3 headPos, float nearMarginM) {
-    if (r == NULL || !r->enabled || !r->hasRegion) {
-        return 0;
+static float ptWinHeadPoseMinEyeSdf(const PtWinRect* r, XrPosef headPose, float halfIpdM) {
+    Vec3 center = { headPose.position.x, headPose.position.y, headPose.position.z };
+    if (!isfinite(halfIpdM) || halfIpdM <= 1e-4f) {
+        return ptWinBoxPointSdf(r, center);
     }
-    float margin = (isfinite(nearMarginM) && nearMarginM >= 0.0f) ? nearMarginM : 0.0f;
-    return ptWinBoxPointSdf(r, headPos) <= margin ? 1 : 0;
+    Vec3 right = quatRotate(quatNorm(headPose.orientation), (Vec3){ 1.0f, 0.0f, 0.0f });
+    Vec3 eyeL = {
+        center.x - right.x * halfIpdM,
+        center.y - right.y * halfIpdM,
+        center.z - right.z * halfIpdM
+    };
+    Vec3 eyeR = {
+        center.x + right.x * halfIpdM,
+        center.y + right.y * halfIpdM,
+        center.z + right.z * halfIpdM
+    };
+    return fminf(ptWinBoxPointSdf(r, eyeL), ptWinBoxPointSdf(r, eyeR));
 }
 
-int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM, float nearMarginM) {
+int ptWinHeadInBox(const PtWinRect* r, Vec3 eyePos, int wasInside, float exitHystM) {
     if (r == NULL || !r->enabled || !r->hasRegion) {
         return 0;
     }
-    Vec3 center = { headPose.position.x, headPose.position.y, headPose.position.z };
-    if (ptWinHeadInBox(r, center, nearMarginM)) {
-        return 1;
+    float sdf = ptWinBoxPointSdf(r, eyePos);
+    if (wasInside && isfinite(exitHystM) && exitHystM > 0.0f) {
+        return sdf < exitHystM ? 1 : 0;
     }
-    if (isfinite(halfIpdM) && halfIpdM > 1e-4f) {
-        Vec3 right = quatRotate(quatNorm(headPose.orientation), (Vec3){ 1.0f, 0.0f, 0.0f });
-        Vec3 eyeR = {
-            center.x + right.x * halfIpdM,
-            center.y + right.y * halfIpdM,
-            center.z + right.z * halfIpdM
-        };
-        Vec3 eyeL = {
-            center.x - right.x * halfIpdM,
-            center.y - right.y * halfIpdM,
-            center.z - right.z * halfIpdM
-        };
-        if (ptWinHeadInBox(r, eyeL, nearMarginM) || ptWinHeadInBox(r, eyeR, nearMarginM)) {
-            return 1;
-        }
+    return sdf <= 0.0f ? 1 : 0;
+}
+
+int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM,
+                       int wasInside, float exitHystM) {
+    if (r == NULL || !r->enabled || !r->hasRegion) {
+        return 0;
     }
-    return 0;
+    float minSdf = ptWinHeadPoseMinEyeSdf(r, headPose, halfIpdM);
+    if (wasInside && isfinite(exitHystM) && exitHystM > 0.0f) {
+        return minSdf < exitHystM ? 1 : 0;
+    }
+    return minSdf <= 0.0f ? 1 : 0;
 }
 
 float ptWinStepFade(float* progress, int targetOn, float dtS, float durationS) {

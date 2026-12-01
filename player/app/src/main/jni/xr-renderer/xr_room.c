@@ -1282,14 +1282,16 @@ void destroyPassthroughWindowGl(XrCtx* ctx) {
 
 // Steps the smooth ~150 ms head-inside-box full-passthrough fade once per
 // display frame (called before room and backdrop rendering so both see the
-// exact same fade value). Triggers when the head or either stereo eye is
-// inside the 3D volume or within ROOM_NEAR_M (5 cm) of its boundary.
+// exact same fade value). Starts fading in only when an eye enters strictly
+// inside the 3D volume (0 cm margin), and fades back out only once both eyes
+// are at least PT_WIN_HEAD_EXIT_HYST_M (3 cm) outside the volume.
 void updatePassthroughWindowHeadFade(XrCtx* ctx) {
     if (ctx == NULL) {
         return;
     }
     if (!ctx->shouldRender || ctx->sessionState != XR_SESSION_STATE_FOCUSED
             || ctx->splash.phase != SPLASH_GONE || !ptWinShowsCutout(ctx)) {
+        ctx->ptWinHeadInside = 0;
         ctx->ptWinHeadFadeProg = 0.0f;
         ctx->ptWinHeadFade = 0.0f;
         ctx->ptWinHeadFadeLastNs = 0;
@@ -1303,11 +1305,13 @@ void updatePassthroughWindowHeadFade(XrCtx* ctx) {
     ctx->ptWinHeadFadeLastNs = tNow;
 
     XrPosef headPose;
-    int targetInside = 0;
+    int targetInside = ctx->ptWinHeadInside;
     if (locateHeadInLocal(ctx, &headPose)) {
         float halfIpd = ctx->eyeSeparationValid ? (ctx->eyeSeparationM * 0.5f) : 0.032f;
-        targetInside = ptWinHeadPoseInBox(&ctx->ptWin, headPose, halfIpd, ROOM_NEAR_M);
+        targetInside = ptWinHeadPoseInBox(&ctx->ptWin, headPose, halfIpd,
+                                          ctx->ptWinHeadInside, PT_WIN_HEAD_EXIT_HYST_M);
     }
+    ctx->ptWinHeadInside = targetInside;
     ctx->ptWinHeadFade = ptWinStepFade(&ctx->ptWinHeadFadeProg, targetInside, dt,
                                        PT_WIN_HEAD_FADE_S);
 }

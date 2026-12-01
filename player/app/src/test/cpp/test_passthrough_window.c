@@ -1104,45 +1104,46 @@ static void test_3d_volume_ray_box_head_inside_and_fade(void) {
     r.center = (Vec3){ 0.0f, 0.75f, -0.50f }; // desk plane at y = 0.75
     r.width = 0.60f;   // x in [-0.30, +0.30]
     r.depth = 0.30f;   // z in [-0.65, -0.35]
-    r.boxHeight = PT_WIN_BOX_HEIGHT_M; // 0.45 m -> top at 1.20, bottom at 0.72
+    r.boxHeight = PT_WIN_BOX_HEIGHT_M; // 0.30 m -> top at 1.05, bottom at 0.72
     r.yaw = 0.0f;
     r.cornerRadius = 0.04f;
     r.feather = PT_WIN_FEATHER_M; // 0.015 m
 
-    // 1. 3D volume vertical bounds: 3 cm below desk (0.72) to +45 cm above desk (1.20).
+    // 1. 3D volume vertical bounds: 3 cm below desk (0.72) to +30 cm above desk (1.05).
+    CHECK_NEAR(PT_WIN_BOX_HEIGHT_M, 0.30f, 1e-6f);
     CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.75f, -0.50f }) == 1);   // on desk
     CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.725f, -0.50f }) == 1);  // 2.5 cm below desk (inside!)
     CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.715f, -0.50f }) == 0);  // 3.5 cm below desk (outside!)
-    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.195f, -0.50f }) == 1);  // 44.5 cm above desk (inside!)
-    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.205f, -0.50f }) == 0);  // 45.5 cm above desk (outside!)
-    CHECK_NEAR(ptWinBoxPointSdf(&r, (Vec3){ 0.0f, 1.25f, -0.50f }), 0.05f, 1e-5f);
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.045f, -0.50f }) == 1);  // 29.5 cm above desk (inside!)
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.055f, -0.50f }) == 0);  // 30.5 cm above desk (outside!)
+    CHECK_NEAR(ptWinBoxPointSdf(&r, (Vec3){ 0.0f, 1.10f, -0.50f }), 0.05f, 1e-5f);
     CHECK_NEAR(ptWinBoxPointSdf(&r, (Vec3){ 0.0f, 0.70f, -0.50f }), 0.02f, 1e-5f);
 
     // 2. Analytic ray-box distance & keep-alpha from viewpoints around the box:
-    // Eye seated above and in front looking straight at box center (0, 0.95, -0.50) -> hit (dist=0, keepAlpha=0).
+    // Eye seated above and in front looking straight at box center (0, 0.90, -0.50) -> hit (dist=0, keepAlpha=0).
     Vec3 eye = { 0.0f, 1.35f, 0.10f };
-    Vec3 toCenter = vecNorm(vecSub((Vec3){ 0.0f, 0.95f, -0.50f }, eye));
+    Vec3 toCenter = vecNorm(vecSub((Vec3){ 0.0f, 0.90f, -0.50f }, eye));
     CHECK_NEAR(ptWinRayBoxDist(&r, eye, toCenter), 0.0f, 1e-5f);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, eye, toCenter, 0.0f), 0.0f, 1e-5f);
 
-    // Eye looking horizontally THROUGH the 3D volume 25 cm above the desk (would have MISSED the old 2D plane!):
-    Vec3 lowEye = { 0.0f, 1.00f, 0.20f };
+    // Eye looking horizontally THROUGH the 3D volume 15 cm above the desk (would have MISSED the old 2D plane!):
+    Vec3 lowEye = { 0.0f, 0.90f, 0.20f };
     Vec3 horizFwd = { 0.0f, 0.0f, -1.0f };
     CHECK_NEAR(ptWinRayBoxDist(&r, lowEye, horizFwd), 0.0f, 1e-5f);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, horizFwd, 0.0f), 0.0f, 1e-5f);
 
     // Ray passing parallel to -Z at half-feather (7.5 mm) outside +X wall: dist = 0.0075, keepAlpha = 0.5!
-    Vec3 grazeEye = { 0.3075f, 0.95f, 0.20f };
+    Vec3 grazeEye = { 0.3075f, 0.90f, 0.20f };
     CHECK_NEAR(ptWinRayBoxDist(&r, grazeEye, horizFwd), 0.0075f, 2e-4f);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, grazeEye, horizFwd, 0.0f), 0.5f, 0.02f);
 
-    // Ray passing parallel to -Z at 7.5 mm ABOVE top face (y = 1.2075): dist = 0.0075, keepAlpha = 0.5!
-    Vec3 topGrazeEye = { 0.0f, 1.2075f, 0.20f };
+    // Ray passing parallel to -Z at 7.5 mm ABOVE top face (y = 1.0575): dist = 0.0075, keepAlpha = 0.5!
+    Vec3 topGrazeEye = { 0.0f, 1.0575f, 0.20f };
     CHECK_NEAR(ptWinRayBoxDist(&r, topGrazeEye, horizFwd), 0.0075f, 2e-4f);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, topGrazeEye, horizFwd, 0.0f), 0.5f, 0.02f);
 
     // Ray passing well outside (> 1.5 cm feather): keepAlpha = 1.0.
-    Vec3 missEye = { 0.35f, 0.95f, 0.20f };
+    Vec3 missEye = { 0.35f, 0.90f, 0.20f };
     CHECK(ptWinRayBoxDist(&r, missEye, horizFwd) > PT_WIN_FEATHER_M);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, missEye, horizFwd, 0.0f), 1.0f, 1e-5f);
 
@@ -1158,30 +1159,55 @@ static void test_3d_volume_ray_box_head_inside_and_fade(void) {
     CHECK(ptWinRayBoxDist(&r, lowEye, awayDir) > PT_WIN_FEATHER_M);
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, awayDir, 0.0f), 1.0f, 1e-5f);
 
+    // 2b. Eye INSIDE the box: boxKeep MUST stay 1.0 so (1 - headFade) alone drives
+    //     the smooth 150 ms fade instead of popping to 0 on the entry frame!
+    Vec3 insideEye = { 0.0f, 0.92f, -0.50f };
+    Vec3 straightUp = { 0.0f, 1.0f, 0.0f };
+    CHECK(ptWinBoxPointInside(&r, insideEye) == 1);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, 0.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightUp, 0.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, horizFwd, 0.25f), 0.75f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, awayDir, 0.50f), 0.50f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, 1.0f), 0.0f, 1e-5f);
+
     // Rotated box (yaw = 45 deg): verify rotated ray hit & miss invariance.
     r.yaw = 0.78539816f;
     Vec3 rotSidePt = ptWinLocalXZToWorld(&r, 0.3075f, 0.0f);
-    Vec3 rotRayOrigin = { rotSidePt.x, 0.95f, rotSidePt.z };
+    Vec3 rotRayOrigin = { rotSidePt.x, 0.90f, rotSidePt.z };
     Vec3 rotFwd = { -sinf(r.yaw), 0.0f, -cosf(r.yaw) };
     CHECK_NEAR(ptWinRayBoxDist(&r, rotRayOrigin, rotFwd), 0.0075f, 2e-4f);
     r.yaw = 0.0f;
 
-    // 3. Head-inside detection (including near-clip margin = 5 cm and stereo IPD eyes):
-    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.00f, -0.50f }, PT_WIN_HEAD_NEAR_MARGIN_M) == 1);  // deep inside
-    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.24f, -0.50f }, PT_WIN_HEAD_NEAR_MARGIN_M) == 1);  // 4 cm above top <= 5 cm margin
-    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.26f, -0.50f }, PT_WIN_HEAD_NEAR_MARGIN_M) == 0);  // 6 cm above top > 5 cm margin
+    // 3. Head-inside trigger: strict eye-inside entry (no 5 cm margin) + 3 cm exit hysteresis:
+    // Entering (wasInside == 0): 1 mm outside MUST NOT trigger; 1 mm inside MUST trigger.
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.09f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);   // 4 cm above -> NOT inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.051f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);  // 1 mm above -> NOT inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.049f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 1 mm inside -> triggers!
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);   // deep inside -> triggers!
 
-    // Stereo head pose: head center 7 cm right of +X wall (outside 5 cm margin),
-    // but left eye at -3.2 cm is 3.8 cm from wall (inside 5 cm margin) -> triggers!
-    XrPosef nearSideHead = makePose(0.37f, 1.00f, -0.50f, 0.0f, 0.0f);
-    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.37f, 1.00f, -0.50f }, PT_WIN_HEAD_NEAR_MARGIN_M) == 0);
-    CHECK(ptWinHeadPoseInBox(&r, nearSideHead, 0.032f, PT_WIN_HEAD_NEAR_MARGIN_M) == 1);
-    XrPosef farSideHead = makePose(0.40f, 1.00f, -0.50f, 0.0f, 0.0f);
-    CHECK(ptWinHeadPoseInBox(&r, farSideHead, 0.032f, PT_WIN_HEAD_NEAR_MARGIN_M) == 0);
+    // Leaving (wasInside == 1): stays inside while < 3 cm outside, leaves at >= 3 cm outside.
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.060f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 1.0 cm outside -> stays inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.079f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 2.9 cm outside -> stays inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.081f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);  // 3.1 cm outside -> leaves!
+
+    // Stereo eye trigger (+X wall at 0.30, halfIpd = 0.032):
+    // Head center at 0.34 -> left eye at 0.308 (8 mm outside): does NOT trigger entry.
+    XrPosef sideOutside = makePose(0.34f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideOutside, 0.032f, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+    // Head center at 0.32 -> left eye at 0.288 (1.2 cm inside): triggers entry!
+    XrPosef sideEyeIn = makePose(0.32f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideEyeIn, 0.032f, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);
+    // Pulling back to 0.355 -> left eye at 0.323 (2.3 cm outside): hysteresis holds inside!
+    XrPosef sideHystHold = makePose(0.355f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideHystHold, 0.032f, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);
+    // Pulling back to 0.365 -> left eye at 0.333 (3.3 cm outside): leaves!
+    XrPosef sideHystLeave = makePose(0.365f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideHystLeave, 0.032f, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);
 
     // Disabled cutout never triggers head-inside.
     r.enabled = 0;
-    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.00f, -0.50f }, PT_WIN_HEAD_NEAR_MARGIN_M) == 0);
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);
     r.enabled = 1;
 
     // 4. Smooth ~150 ms head-inside fade in and fade out:
@@ -1189,13 +1215,15 @@ static void test_3d_volume_ray_box_head_inside_and_fade(void) {
     float fHalf = ptWinStepFade(&prog, 1, 0.075f, PT_WIN_HEAD_FADE_S);
     CHECK_NEAR(prog, 0.5f, 1e-5f);
     CHECK_NEAR(fHalf, 0.5f, 1e-5f);
-    // Half-faded outside ray has keepAlpha = 1.0 * (1 - 0.5) = 0.5!
+    // Half-faded outside ray AND inside-eye ray both get keepAlpha = 0.5!
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, missEye, horizFwd, fHalf), 0.5f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, fHalf), 0.5f, 1e-5f);
     float fFull = ptWinStepFade(&prog, 1, 0.075f, PT_WIN_HEAD_FADE_S);
     CHECK_NEAR(prog, 1.0f, 1e-5f);
     CHECK_NEAR(fFull, 1.0f, 1e-5f);
     // Fully inside: even a ray pointing completely away from the box gets keepAlpha = 0 (full passthrough)!
     CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, awayDir, fFull), 0.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightUp, fFull), 0.0f, 1e-5f);
 
     // Leaving box fades back smoothly over 150 ms (monotonic decrease from 1 -> 0):
     float prevF = fFull;
@@ -1209,10 +1237,10 @@ static void test_3d_volume_ray_box_head_inside_and_fade(void) {
 }
 
 static void test_box_height_clamp_and_stick_adjust(void) {
-    // 1. Direct clamp checks (0.15 - 1.0 m, NaN -> default 0.45 m).
+    // 1. Direct clamp checks (0.15 - 1.0 m, NaN -> default 0.30 m).
     CHECK_NEAR(ptWinClampHeight(0.05f), PT_WIN_BOX_HEIGHT_MIN_M, 1e-6f);
     CHECK_NEAR(ptWinClampHeight(0.15f), 0.15f, 1e-6f);
-    CHECK_NEAR(ptWinClampHeight(0.45f), 0.45f, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(0.30f), 0.30f, 1e-6f);
     CHECK_NEAR(ptWinClampHeight(1.00f), 1.00f, 1e-6f);
     CHECK_NEAR(ptWinClampHeight(2.50f), PT_WIN_BOX_HEIGHT_MAX_M, 1e-6f);
     CHECK_NEAR(ptWinClampHeight(NAN), PT_WIN_BOX_HEIGHT_M, 1e-6f);
@@ -1233,7 +1261,7 @@ static void test_box_height_clamp_and_stick_adjust(void) {
     ptWinEditInit(&edit);
     XrPosef head = makePose(0.0f, 1.30f, 0.0f, 0.0f, 0.0f);
     ptWinEditBegin(&edit, &r, 1, head);
-    CHECK_NEAR(r.boxHeight, 0.45f, 1e-5f);
+    CHECK_NEAR(r.boxHeight, 0.30f, 1e-5f);
 
     PtWinEditInput in;
     PtWinEditResult res;
@@ -1249,7 +1277,7 @@ static void test_box_height_clamp_and_stick_adjust(void) {
     ptWinEditStep(&edit, &r, &in, &res);
     CHECK(res.rectChanged == 0);
     CHECK(edit.heightAdjusting == 0);
-    CHECK_NEAR(r.boxHeight, 0.45f, 1e-5f);
+    CHECK_NEAR(r.boxHeight, 0.30f, 1e-5f);
 
     // Push stick full up (+1.0) repeatedly -> climbs smoothly and clamps cleanly at 1.00 m with limit haptic.
     int sawLimitHaptic = 0;
@@ -1271,7 +1299,7 @@ static void test_box_height_clamp_and_stick_adjust(void) {
     }
     CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_MIN_M, 1e-5f);
 
-    // Adjust to a custom height (0.65 m), verify it is preserved across two-corner placement and cancel restores 0.45 m!
+    // Adjust to a custom height (0.65 m), verify it is preserved across two-corner placement and cancel restores 0.30 m!
     r.boxHeight = 0.65f;
     edit.baseRect.boxHeight = 0.65f;
     PtWinRect compare = r;

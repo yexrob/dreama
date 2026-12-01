@@ -2348,6 +2348,7 @@ typedef struct XrCtx {
     int ptWinRoomHasCut;
     int roomRenderedThisFrame;
     // Smooth 150 ms head-inside-box full-passthrough fade state.
+    int ptWinHeadInside;
     float ptWinHeadFadeProg;
     float ptWinHeadFade;
     float ptWinRoomHeadFade;
