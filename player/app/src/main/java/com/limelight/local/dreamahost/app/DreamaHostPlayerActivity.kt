@@ -58,6 +58,7 @@ import com.limelight.local.dreamahost.DreamaProtocol
 import com.limelight.local.dreamahost.DreamaStatsFormatter
 import com.limelight.local.dreamahost.EndReason
 import com.limelight.local.dreamahost.ExtraScreenInfo
+import com.limelight.local.dreamahost.ScreenArrangeEntry
 import com.limelight.local.dreamahost.FramePtsMap
 import com.limelight.local.dreamahost.GatedDepthWindow
 import com.limelight.local.dreamahost.GatedRingCheck
@@ -175,6 +176,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var moveBarRenderer: HostMoveBarRenderer? = null
     @Volatile private var pendingBarScreen = 0
     @Volatile private var pendingBarState = XrShared.HOST_BAR_STATE_REST
+    @Volatile private var hasPlacedExtraScreens = false
+    @Volatile private var lastSentScreenArrange: List<ScreenArrangeEntry>? = null
     private var lastPaletteRowMask = -1
     private var stripHotDisconnectRender = false
     private var stripDimFallbackRender = false
@@ -482,6 +485,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         r.setStreamHostName(hostName)
         r.setInputListener(this)
         r.setSessionListener(this)
+        hasPlacedExtraScreens = ui.extraScreenPlacements.isNotEmpty()
+        lastSentScreenArrange = null
         for ((idx, pl) in ui.extraScreenPlacements) {
             r.setExtraScreenPlacement(idx, pl.pose, pl.hasExplicitPitch, pl.faceRef, pl.nominalWidthM)
         }
@@ -1425,8 +1430,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             }
         }
         if (res.multiScreenRearrangeRequested) {
+            hasPlacedExtraScreens = false
+            lastSentScreenArrange = null
             r.resetAllExtraScreenPlacements()
             DreamaHostPaletteStore.clearExtraScreenPlacements(prefsStore)
+            session?.sendScreenArrange(emptyList())
         }
         if (res.disconnectRequested) {
             disconnectFromPalette()
@@ -1846,17 +1854,43 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     override fun onVrExtraScreenPlacementsDirty(rawEntries: FloatArray, count: Int) {
         val parsed = DreamaHostPaletteStore.parseNativeExtraScreenPlacements(rawEntries, count)
+        if (parsed.isNotEmpty()) {
+            hasPlacedExtraScreens = true
+        }
         postToPaletteWorker {
             if (parsed.isNotEmpty()) {
                 DreamaHostPaletteStore.saveExtraScreenPlacements(prefsStore, parsed)
             }
             val totalStored = DreamaHostPaletteStore.readExtraScreenPlacements(prefsStore).size
+            hasPlacedExtraScreens = totalStored > 0
             val p = palette ?: return@postToPaletteWorker
             p.syncHostMultiScreenPlacedCount(totalStored)
             val r = renderer
             if (r != null) {
                 redrawPaletteOnWorker(r)
             }
+        }
+    }
+
+    override fun onVrScreenDirectionsDirty(rawDirections: FloatArray, count: Int) {
+        if (!hasPlacedExtraScreens) {
+            return
+        }
+        val stride = XrShared.SCREEN_DIR_FLOATS
+        val limit = minOf(count, rawDirections.size / stride)
+        if (limit <= 0) return
+        val entries = ArrayList<ScreenArrangeEntry>(limit)
+        for (i in 0 until limit) {
+            val base = i * stride
+            val idx = rawDirections[base].roundToInt()
+            if (idx !in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) continue
+            val az = rawDirections[base + 1].roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val el = rawDirections[base + 2].roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            entries.add(ScreenArrangeEntry(idx, az, el))
+        }
+        if (entries.isEmpty() || entries == lastSentScreenArrange) return
+        if (session?.sendScreenArrange(entries) == true) {
+            lastSentScreenArrange = entries
         }
     }
 

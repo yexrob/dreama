@@ -47,6 +47,7 @@ data class HostInfo(
 ) {
     fun hasCap(bit: Int) = (hostCaps ushr bit) and 1L != 0L
     val supportsMultiScreen: Boolean get() = hasCap(DreamaCaps.HOST_MULTI_SCREEN)
+    val supportsScreenArrange: Boolean get() = supportsMultiScreen && hasCap(DreamaCaps.HOST_SCREEN_ARRANGE)
     override fun equals(other: Any?) = other is HostInfo && hostId == other.hostId &&
         fingerprint.contentEquals(other.fingerprint)
     override fun hashCode() = hostId.hashCode()
@@ -513,6 +514,21 @@ class DreamaHostSession(
                 ),
             )
         }
+    }
+
+    /**
+     * Sends a v1.2 `SCREEN_ARRANGE` update with the relative VR direction of each active extra
+     * screen (or an empty list to restore default auto arrangement). Strictly gated on both sides
+     * advertising `screenArrange` + `multiScreen`; silently returns false on v1.1 peers.
+     */
+    fun sendScreenArrange(entries: List<ScreenArrangeEntry>): Boolean {
+        val st = stateCell.value
+        if (st !is SessionState.Streaming && st !is SessionState.Reconnecting) return false
+        if (!DreamaCaps.has(clientCaps, DreamaCaps.CLIENT_SCREEN_ARRANGE)) return false
+        if (host?.supportsScreenArrange != true) return false
+        val filtered = entries.filter { it.screenIndex in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE }
+            .take(DreamaProtocol.MAX_EXTRA_SCREENS_WIRE)
+        return control?.send(ControlMessage.ScreenArrange(filtered)) ?: false
     }
 
     /** Ends everything: STOP_STREAM (if streaming), BYE, close. Safe to call from any thread, repeatedly. */

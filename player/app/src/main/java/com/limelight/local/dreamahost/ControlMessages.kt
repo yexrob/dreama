@@ -46,6 +46,19 @@ data class ExtraScreenInfo(
     }
 }
 
+/** One screen's VR centre direction relative to primary inside `SCREEN_ARRANGE` (v1.2). */
+data class ScreenArrangeEntry(
+    val screenIndex: Int,
+    /** Azimuth in degrees × 100 as signed i16 (+ right, - left). */
+    val azCentiDeg: Int,
+    /** Elevation in degrees × 100 as signed i16 (+ up, - down). */
+    val elCentiDeg: Int,
+) {
+    companion object {
+        const val ENTRY_BYTES = 5
+    }
+}
+
 /**
  * Control-channel messages (spec "控制通道", "配对", "会话", "输入", "时钟同步").
  * Every message encodes to its payload only; [ControlCodec.frame] adds `u32 length + u8 type`.
@@ -315,6 +328,27 @@ sealed class ControlMessage {
         }
     }
 
+    /**
+     * Headset → Mac directional arrangement update for user-placed extra screens (v1.2).
+     * An empty [entries] list asks the Mac to restore the default auto arrangement.
+     */
+    data class ScreenArrange(
+        val entries: List<ScreenArrangeEntry>,
+    ) : ControlMessage() {
+        init {
+            require(entries.size <= DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) {
+                "too many SCREEN_ARRANGE entries: ${entries.size}"
+            }
+        }
+        override val type get() = ControlType.SCREEN_ARRANGE
+        override fun writePayload(w: ByteWriter) {
+            w.u8(entries.size)
+            for (e in entries) {
+                w.u8(e.screenIndex).i16(e.azCentiDeg).i16(e.elCentiDeg)
+            }
+        }
+    }
+
     data class Ping(val id: Long, val t0: Long) : ControlMessage() {
         override val type get() = ControlType.PING
         override fun writePayload(w: ByteWriter) {
@@ -437,6 +471,7 @@ object ControlType {
     const val REQUEST_KEYFRAME = 0x15
     const val SCREEN_STATUS = 0x16
     const val REQUEST_KEYFRAME_SCREEN = 0x17
+    const val SCREEN_ARRANGE = 0x18
     const val PING = 0x20
     const val PONG = 0x21
     const val STATUS = 0x30
@@ -505,6 +540,7 @@ object ControlCodec {
         ControlType.REQUEST_KEYFRAME to 8,
         ControlType.SCREEN_STATUS to 3,
         ControlType.REQUEST_KEYFRAME_SCREEN to 9,
+        ControlType.SCREEN_ARRANGE to 1,
         ControlType.PING to 12,
         ControlType.PONG to 28,
         ControlType.STATUS to 16,
@@ -640,6 +676,18 @@ object ControlCodec {
             ControlType.REQUEST_KEYFRAME -> ControlMessage.RequestKeyframe(r.u32(), r.u32())
             ControlType.SCREEN_STATUS -> ControlMessage.ScreenStatus(r.u8(), r.u8(), r.u8())
             ControlType.REQUEST_KEYFRAME_SCREEN -> ControlMessage.RequestKeyframeScreen(r.u32(), r.u32(), r.u8())
+            ControlType.SCREEN_ARRANGE -> {
+                val count = r.u8()
+                val needed = count * ScreenArrangeEntry.ENTRY_BYTES
+                if (r.remaining < needed) {
+                    throw ProtocolException("SCREEN_ARRANGE truncated: need $needed bytes for $count entries, have ${r.remaining}")
+                }
+                val entries = ArrayList<ScreenArrangeEntry>(count)
+                repeat(count) {
+                    entries.add(ScreenArrangeEntry(r.u8(), r.i16(), r.i16()))
+                }
+                ControlMessage.ScreenArrange(entries)
+            }
             ControlType.PING -> ControlMessage.Ping(r.u32(), r.u64())
             ControlType.PONG -> ControlMessage.Pong(r.u32(), r.u64(), r.u64(), r.u64())
             ControlType.STATUS -> {

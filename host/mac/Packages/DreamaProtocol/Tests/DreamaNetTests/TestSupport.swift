@@ -22,6 +22,7 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     private var _inputs: [InputEvent] = []
     private var _windows: [PairingWindowState] = []
     private var _screenStatuses: [(ScreenStatus, UInt64)] = []
+    private var _screenArranges: [(ScreenArrange, UInt64)] = []
     var startResult: Result<StreamSetup, StreamStartError> = .success(StreamSetup(
         width: 1920, height: 1080, fps: 60, initialBitrateKbps: 40_000, displayWidth: 3840, displayHeight: 2160,
         depthWidth: 512, depthHeight: 288, depthFps: 30, depthKind: 0, depthCodec: 1, audioConfig: Data([0x4f, 0x70])))
@@ -45,6 +46,7 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     var inputs: [InputEvent] { locked { _inputs } }
     var windows: [PairingWindowState] { locked { _windows } }
     var screenStatuses: [(ScreenStatus, UInt64)] { locked { _screenStatuses } }
+    var screenArranges: [(ScreenArrange, UInt64)] { locked { _screenArranges } }
     /// Returns true once per keyframe request (the producer encodes the next frame as IDR).
     func takeKeyframeRequest() -> Bool { locked { defer { _pendingKeyframe = false }; return _pendingKeyframe } }
     func takeKeyframeRequest(screen: UInt8) -> Bool {
@@ -98,6 +100,9 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) { locked { _windows.append(state) } }
     func server(_ s: DreamaServer, screenStatusChanged status: ScreenStatus, generation: UInt64) {
         locked { _screenStatuses.append((status, generation)) }
+    }
+    func server(_ s: DreamaServer, screenArrangeChanged arrange: ScreenArrange, generation: UInt64) {
+        locked { _screenArranges.append((arrange, generation)) }
     }
 }
 

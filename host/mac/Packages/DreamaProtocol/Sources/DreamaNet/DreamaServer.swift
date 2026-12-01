@@ -78,6 +78,11 @@ public final class DreamaServer: @unchecked Sendable {
         var multiScreenNegotiated: Bool {
             (clientCaps & ClientCaps.multiScreen) != 0 && (advertisedHostCaps & HostCaps.multiScreen) != 0
         }
+        var screenArrangeNegotiated: Bool {
+            multiScreenNegotiated
+                && (clientCaps & ClientCaps.screenArrange) != 0
+                && (advertisedHostCaps & HostCaps.screenArrange) != 0
+        }
     }
 
     private struct ActiveStream {
@@ -578,6 +583,13 @@ public final class DreamaServer: @unchecked Sendable {
             st.media.markScreenInactive(status.screenIndex)
             let gen = st.generation
             notifyDelegate { $1.server($0, screenStatusChanged: status, generation: gen) }
+        case let .screenArrange(arrange):
+            guard requirePaired(p) else { return }
+            guard let st = stream, st.peerId == p.id else { return }
+            // Strictly gated on negotiated v1.2 screenArrange capability; v1.1 peers are unaffected.
+            guard p.screenArrangeNegotiated else { return }
+            let gen = st.generation
+            notifyDelegate { $1.server($0, screenArrangeChanged: arrange, generation: gen) }
         case .helloAck, .pairReady, .pairCommitH, .pairRevealH, .pairResult, .streamStarted, .status:
             disconnect(p, .protocolError, "unexpected \(m.name)")
         }
