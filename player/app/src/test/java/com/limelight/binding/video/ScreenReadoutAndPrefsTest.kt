@@ -1110,40 +1110,40 @@ class ScreenReadoutAndPrefsTest {
         // L4: Picker rebuild schedules when state differs and not drawing/failed.
         assertTrue(
             XrRenderer.shouldSchedulePickerGridRebuild(
-                drawing = false, wantOn = true, wantEditing = false,
-                drawnOn = false, drawnEditing = false,
-                failed = false, failedOn = false, failedEditing = false,
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
             ),
         )
         // Never schedules while already drawing or already matching drawn state.
         assertFalse(
             XrRenderer.shouldSchedulePickerGridRebuild(
-                drawing = true, wantOn = true, wantEditing = false,
-                drawnOn = false, drawnEditing = false,
-                failed = false, failedOn = false, failedEditing = false,
+                /* drawing = */ true, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
             ),
         )
         assertFalse(
             XrRenderer.shouldSchedulePickerGridRebuild(
-                drawing = false, wantOn = true, wantEditing = false,
-                drawnOn = true, drawnEditing = false,
-                failed = false, failedOn = false, failedEditing = false,
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ true, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
             ),
         )
         // Backs off when (wantOn, wantEditing) matches the previously failed state!
         assertFalse(
             XrRenderer.shouldSchedulePickerGridRebuild(
-                drawing = false, wantOn = true, wantEditing = false,
-                drawnOn = false, drawnEditing = false,
-                failed = true, failedOn = true, failedEditing = false,
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ true, /* failedOn = */ true, /* failedEditing = */ false,
             ),
         )
         // Retries cleanly once target state changes to a different (on, editing) pair!
         assertTrue(
             XrRenderer.shouldSchedulePickerGridRebuild(
-                drawing = false, wantOn = true, wantEditing = true,
-                drawnOn = false, drawnEditing = false,
-                failed = true, failedOn = true, failedEditing = false,
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ true,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ true, /* failedOn = */ true, /* failedEditing = */ false,
             ),
         )
     }
