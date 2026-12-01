@@ -35,6 +35,8 @@ public enum L10n {
         case displayAutomatic = "menu.display.automatic"
         case displayEntry = "menu.display.entry"         // "%@（%d × %d）"
         case displayFallbackName = "menu.display.fallback_name" // "显示器 %u"
+        case virtualDisplayName2 = "virtual_display.name.2"     // "Dreama 屏幕 2"
+        case virtualDisplayName3 = "virtual_display.name.3"     // "Dreama 屏幕 3"
         case permissionScreen = "permission.screen"
         case permissionAccessibility = "permission.accessibility"
         case permissionGranted = "permission.granted"    // "%@：已允许"
