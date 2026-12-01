@@ -106,6 +106,12 @@ private final class ControlledVirtualDisplayBackend: VirtualDisplayBackend, @unc
     var nextID: CGDirectDisplayID = 700
     var mainBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
     var terminationHandlers: [UInt8: @Sendable () -> Void] = [:]
+    private var _configureOriginsCalls = 0
+    private var _lastConfiguredOrigins: [(displayID: CGDirectDisplayID, origin: CGPoint)] = []
+    var configureOriginsCalls: Int { lock.withLock { _configureOriginsCalls } }
+    var lastConfiguredOrigins: [(displayID: CGDirectDisplayID, origin: CGPoint)] {
+        lock.withLock { _lastConfiguredOrigins }
+    }
 
     func createDisplay(config: VirtualDisplayConfig,
                        onTerminated: @escaping @Sendable () -> Void) -> VirtualDisplayHandle? {
@@ -133,6 +139,8 @@ private final class ControlledVirtualDisplayBackend: VirtualDisplayBackend, @unc
 
     func configureOrigins(_ origins: [(displayID: CGDirectDisplayID, origin: CGPoint)]) -> Bool {
         lock.withLock {
+            _configureOriginsCalls += 1
+            _lastConfiguredOrigins = origins
             for item in origins {
                 if var b = boundsByID[item.displayID] {
                     b.origin = item.origin
@@ -632,6 +640,211 @@ final class MultiScreenHostTests: XCTestCase {
         XCTAssertTrue(vdisp.liveIDs.isEmpty)
         XCTAssertEqual(service.pipelineSnapshot()?.bitrateKbps, 20_000)
         XCTAssertTrue(service.isStreaming, "primary stream must keep running when virtual displays are disabled")
+    }
+
+    func testScreenArrangeDebounceCoalescesRapidUpdatesAndCancelsOnStop() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dreama-arrange-debounce-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "dev.dreama.test.arrange.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var opts = HostService.Options()
+        opts.capture = .synthetic(width: 640, height: 360)
+        opts.model = .none
+        opts.requireHardwareEncoder = false
+        opts.stateDirectory = dir
+        opts.virtualDisplayGracePeriodSec = 0
+        // Verify default debounce is exactly 300 ms
+        XCTAssertEqual(opts.screenArrangeDebounceNs, 300_000_000)
+
+        let vdisp = ControlledVirtualDisplayBackend()
+        let service = HostService(options: opts, injector: NoopInputInjector(),
+                                  virtualDisplayBackend: vdisp, defaults: defaults)
+        defer { service.stopStream() }
+
+        // Host capability toggles screenArrange alongside multiScreen
+        XCTAssertNotEqual(service.hostCaps & HostCapabilities.screenArrange, 0)
+        service.allowVirtualDisplays = false
+        XCTAssertEqual(service.hostCaps & HostCapabilities.screenArrange, 0)
+        service.allowVirtualDisplays = true
+        XCTAssertNotEqual(service.hostCaps & HostCapabilities.screenArrange, 0)
+
+        let sink = RecordingSink()
+        let startExp = expectation(description: "stream started")
+        service.startStream(
+            StreamStartRequest(videoCodecs: 0b11, audioCodecs: 0, flags: 0, maxWidth: 640, maxHeight: 360,
+                               fps: 30, maxBitrateKbps: 20_000, depthWidth: 0, depthHeight: 0,
+                               extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 1),
+            generation: 1, deviceName: "Test PICO", sink: sink
+        ) { result in
+            if case .failure(let err) = result { XCTFail("start failed: \(err)") }
+            startExp.fulfill()
+        }
+        await fulfillment(of: [startExp], timeout: 5)
+        let baselineCalls = vdisp.configureOriginsCalls
+
+        // Fire 5 rapid updates within ~100 ms: MUST NOT invoke configureOrigins before 300 ms
+        for step in 1...4 {
+            service.updateScreenArrangement([
+                ScreenDirection(screenIndex: 1, azCentiDeg: Int16(step * 500), elCentiDeg: 0),
+                ScreenDirection(screenIndex: 2, azCentiDeg: -3500, elCentiDeg: 0),
+            ], generation: 1)
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        // Final burst update puts screen 1 ABOVE primary and screen 2 RIGHT of primary
+        service.updateScreenArrangement([
+            ScreenDirection(screenIndex: 1, azCentiDeg: 0, elCentiDeg: 3200),
+            ScreenDirection(screenIndex: 2, azCentiDeg: 3500, elCentiDeg: 0),
+        ], generation: 1)
+        // Still within 300 ms debounce window -> 0 new calls
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(vdisp.configureOriginsCalls, baselineCalls,
+                       "debounce must hold CGConfigureDisplayOrigin for 300 ms")
+
+        // After 300 ms elapses -> exactly ONE coalesced configureOrigins call with the FINAL layout
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && vdisp.configureOriginsCalls == baselineCalls {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(vdisp.configureOriginsCalls, baselineCalls + 1,
+                       "5 rapid updates must coalesce into exactly 1 CGConfigureDisplayOrigin call")
+        let idsSorted = vdisp.activeDisplayIDs()
+        XCTAssertEqual(idsSorted.count, 2)
+        let b1 = vdisp.displayBounds(idsSorted[0])
+        let b2 = vdisp.displayBounds(idsSorted[1])
+        XCTAssertLessThan(b1.maxY, vdisp.mainBounds.minY + 1, "screen 1 should be above primary")
+        XCTAssertEqual(b2.minX, vdisp.mainBounds.maxX, "screen 2 should be right of primary")
+
+        // Schedule another update then immediately stopStream -> timer must be cancelled (0 calls after stop)
+        let callsBeforeStop = vdisp.configureOriginsCalls
+        service.updateScreenArrangement([
+            ScreenDirection(screenIndex: 1, azCentiDeg: -3500, elCentiDeg: 0),
+        ], generation: 1)
+        service.stopStream()
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(vdisp.configureOriginsCalls, callsBeforeStop,
+                       "pending arrange timer must cancel cleanly on stopStream")
+    }
+
+    func testScreenArrangeEndToEndCapabilityGatingOverHostServerBridge() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dreama-arrange-bridge-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "dev.dreama.test.arrange.bridge.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var opts = HostService.Options()
+        opts.capture = .synthetic(width: 640, height: 360)
+        opts.model = .none
+        opts.requireHardwareEncoder = false
+        opts.stateDirectory = dir.appendingPathComponent("state")
+        opts.virtualDisplayGracePeriodSec = 0
+        opts.screenArrangeDebounceNs = 60_000_000 // 60 ms for snappy E2E loopback test
+
+        let vdisp = ControlledVirtualDisplayBackend()
+        let service = HostService(options: opts, injector: NoopInputInjector(),
+                                  virtualDisplayBackend: vdisp, defaults: defaults)
+        let pinBox = PinBox()
+        let bridge = try HostServerBridge.start(
+            service: service, port: 0, stateDirectory: dir.appendingPathComponent("server"),
+            hostName: "Arrange Mac", advertise: false,
+            pairingObserver: { pinBox.set($0) }
+        )
+        defer { bridge.stop() }
+        bridge.openPairing()
+
+        // 1. v1.1 client (multiScreen ONLY, NO screenArrange bit): SCREEN_ARRANGE must be ignored
+        do {
+            let c11 = try DreamaClient(configuration: DreamaClient.Configuration(
+                deviceName: "PICO v1.1",
+                clientCaps: ClientCaps.hevc | ClientCaps.h264 | ClientCaps.sendsInput | ClientCaps.multiScreen,
+                stateDirectory: dir.appendingPathComponent("c11")
+            ))
+            defer { c11.disconnect() }
+            let ack = try await c11.connect(host: "127.0.0.1", port: bridge.controlPort)
+            XCTAssertNotEqual(ack.hostCaps & HostCaps.screenArrange, 0)
+            _ = try await c11.pair { _ in
+                let d = Date().addingTimeInterval(3)
+                while Date() < d {
+                    if let p = pinBox.value { return p }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return nil
+            }
+            _ = try await c11.startStream(StartStreamRequest(
+                videoCodecs: 0b11, audioCodecs: 0, flags: 0, maxWidth: 640, maxHeight: 360,
+                fps: 30, maxBitrateKbps: 20_000, depthWidth: 0, depthHeight: 0,
+                extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 1
+            ))
+            let beforeCalls = vdisp.configureOriginsCalls
+            c11.sendScreenArrange(ScreenArrange(entries: [
+                ScreenArrangeEntry(screenIndex: 1, azCentiDeg: -3500, elCentiDeg: 0),
+                ScreenArrangeEntry(screenIndex: 2, azCentiDeg: 3500, elCentiDeg: 0),
+            ]))
+            try await Task.sleep(nanoseconds: 180_000_000)
+            XCTAssertEqual(vdisp.configureOriginsCalls, beforeCalls,
+                           "v1.1 client without screenArrange bit must not rearrange displays")
+            c11.stopStream()
+        }
+
+        // 2. v1.2 client (multiScreen + screenArrange): swaps screen 1 left & screen 2 right, then empty reset
+        do {
+            bridge.openPairing()
+            pinBox.set(nil)
+            let c12 = try DreamaClient(configuration: DreamaClient.Configuration(
+                deviceName: "PICO v1.2",
+                clientCaps: ClientCaps.hevc | ClientCaps.h264 | ClientCaps.sendsInput | ClientCaps.multiScreen | ClientCaps.screenArrange,
+                stateDirectory: dir.appendingPathComponent("c12")
+            ))
+            defer { c12.disconnect() }
+            _ = try await c12.connect(host: "127.0.0.1", port: bridge.controlPort)
+            _ = try await c12.pair { _ in
+                let d = Date().addingTimeInterval(3)
+                while Date() < d {
+                    if let p = pinBox.value { return p }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return nil
+            }
+            _ = try await c12.startStream(StartStreamRequest(
+                videoCodecs: 0b11, audioCodecs: 0, flags: 0, maxWidth: 640, maxHeight: 360,
+                fps: 30, maxBitrateKbps: 20_000, depthWidth: 0, depthHeight: 0,
+                extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 1
+            ))
+            let beforeCalls = vdisp.configureOriginsCalls
+            c12.sendScreenArrange(ScreenArrange(entries: [
+                ScreenArrangeEntry(screenIndex: 1, azCentiDeg: -3500, elCentiDeg: 0),
+                ScreenArrangeEntry(screenIndex: 2, azCentiDeg: 3500, elCentiDeg: 0),
+            ]))
+            let d1 = Date().addingTimeInterval(2)
+            while Date() < d1 && vdisp.configureOriginsCalls == beforeCalls {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(vdisp.configureOriginsCalls, beforeCalls + 1)
+            let ids12 = vdisp.activeDisplayIDs()
+            XCTAssertEqual(ids12.count, 2)
+            XCTAssertEqual(vdisp.displayBounds(ids12[0]).maxX, vdisp.mainBounds.minX, "screen 1 moved left of primary")
+            XCTAssertEqual(vdisp.displayBounds(ids12[1]).minX, vdisp.mainBounds.maxX, "screen 2 moved right of primary")
+
+            // Empty reset restores screen 1 right & screen 2 left
+            let beforeReset = vdisp.configureOriginsCalls
+            c12.sendScreenArrange(ScreenArrange(entries: []))
+            let d2 = Date().addingTimeInterval(2)
+            while Date() < d2 && vdisp.configureOriginsCalls == beforeReset {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertEqual(vdisp.configureOriginsCalls, beforeReset + 1)
+            XCTAssertEqual(vdisp.displayBounds(ids12[0]).minX, vdisp.mainBounds.maxX, "reset puts screen 1 back right")
+            XCTAssertEqual(vdisp.displayBounds(ids12[1]).maxX, vdisp.mainBounds.minX, "reset puts screen 2 back left")
+            c12.stopStream()
+        }
     }
 }
 

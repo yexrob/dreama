@@ -35,6 +35,8 @@ public final class HostService {
         /// How long to keep virtual displays alive after a disconnect so brief Wi-Fi drops reuse them
         /// without moving macOS windows back to the main screen (0 = destroy immediately).
         public var virtualDisplayGracePeriodSec: TimeInterval = 10.0
+        /// Debounce window before applying `SCREEN_ARRANGE` via `CGConfigureDisplayOrigin` (default 300 ms).
+        public var screenArrangeDebounceNs: UInt64 = 300_000_000
         public init() {}
     }
 
@@ -100,8 +102,9 @@ public final class HostService {
     public let videoCodecs: [VideoCodec]
     public let audioCodecs: [AudioCodec]
     public var hostCaps: UInt32 {
-        HostCapabilities.compute(videoCodecs: videoCodecs, audioCodecs: audioCodecs,
-                                 multiScreen: allowVirtualDisplays && virtualDisplayManager.isAvailable)
+        let canMulti = allowVirtualDisplays && virtualDisplayManager.isAvailable
+        return HostCapabilities.compute(videoCodecs: videoCodecs, audioCodecs: audioCodecs,
+                                        multiScreen: canMulti, screenArrange: canMulti)
     }
 
     /// Advertised max extra screens for `HELLO_ACK` (`0` when disabled or unavailable).
@@ -148,6 +151,9 @@ public final class HostService {
     private static let startQueueKey = DispatchSpecificKey<Bool>()
     /// Serialized on `startQueue`: grace timer keeping virtual displays alive for brief disconnects.
     private var virtualDisplayGraceTimer: DispatchSourceTimer?
+    /// Serialized on `startQueue`: 300 ms debounce timer coalescing rapid `SCREEN_ARRANGE` updates.
+    private var screenArrangeTimer: DispatchSourceTimer?
+    private var pendingScreenArrange: (directions: [ScreenDirection], generation: UInt64)?
     /// Monotonic lease epoch advanced on every stream start/teardown on `startQueue`.
     private var virtualDisplayLeaseEpoch: UInt64 = 0
     /// Optional test/bench hook to customize primary capture source (e.g. slow-stop source in tests).
@@ -192,6 +198,7 @@ public final class HostService {
     deinit {
         timer?.cancel()
         virtualDisplayGraceTimer?.cancel()
+        screenArrangeTimer?.cancel()
         virtualDisplayManager.destroyAllDisplays()
     }
 
@@ -684,6 +691,61 @@ public final class HostService {
         }
     }
 
+    /// Schedules a debounced (300 ms default) macOS display arrangement update matching headset
+    /// VR directions (`SCREEN_ARRANGE`, v1.2). Rapid updates within the debounce window coalesce so
+    /// `CGConfigureDisplayOrigin` runs once with the latest geometry. Serialized on `startQueue`.
+    public func updateScreenArrangement(_ directions: [ScreenDirection], generation: UInt64) {
+        startQueue.async { [weak self] in
+            self?.scheduleScreenArrangeOnStartQueue(directions: directions, generation: generation)
+        }
+    }
+
+    private func cancelScreenArrangeTimerOnStartQueue() {
+        screenArrangeTimer?.cancel()
+        screenArrangeTimer = nil
+        pendingScreenArrange = nil
+    }
+
+    private func scheduleScreenArrangeOnStartQueue(directions: [ScreenDirection], generation: UInt64) {
+        let active: Bool = lock.withLock {
+            pipeline != nil && pipelineGeneration == generation && !secondaryPipelines.isEmpty
+        }
+        guard active else { return }
+
+        pendingScreenArrange = (directions: directions, generation: generation)
+        screenArrangeTimer?.cancel()
+        screenArrangeTimer = nil
+
+        let debounceNs = options.screenArrangeDebounceNs
+        if debounceNs == 0 {
+            applyPendingScreenArrangeOnStartQueue()
+            return
+        }
+        let t = DispatchSource.makeTimerSource(queue: startQueue)
+        t.schedule(deadline: .now() + .nanoseconds(Int(min(debounceNs, UInt64(Int.max)))))
+        t.setEventHandler { [weak self] in
+            self?.applyPendingScreenArrangeOnStartQueue()
+        }
+        screenArrangeTimer = t
+        t.resume()
+    }
+
+    private func applyPendingScreenArrangeOnStartQueue() {
+        screenArrangeTimer?.cancel()
+        screenArrangeTimer = nil
+        guard let pending = pendingScreenArrange else { return }
+        pendingScreenArrange = nil
+
+        let mainID: CGDirectDisplayID? = lock.withLock {
+            guard pipeline != nil, pipelineGeneration == pending.generation, !secondaryPipelines.isEmpty else {
+                return nil
+            }
+            return screenDisplayMap[0] ?? CGMainDisplayID()
+        }
+        guard let mainDisplayID = mainID else { return }
+        _ = virtualDisplayManager.rearrangeDisplays(directions: pending.directions, relativeTo: mainDisplayID)
+    }
+
     /// Stops currently running pipelines (serialized on `startQueue`) and returns the secondary virtual
     /// display IDs owned by the stopped stream, or `nil` if no matching stream was running.
     @discardableResult
@@ -707,6 +769,7 @@ public final class HostService {
             if let generation { DreamaLog.debug("stop of stream \(generation) ignored: not running", category: "service") }
             return nil
         }
+        cancelScreenArrangeTimerOnStartQueue()
         // lift held keys and buttons first: stopping the pipelines can take a while
         injector.releaseAll()
         for sec in secPipelines {

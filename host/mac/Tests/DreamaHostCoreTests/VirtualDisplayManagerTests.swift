@@ -389,4 +389,133 @@ final class VirtualDisplayManagerTests: XCTestCase {
             }
         }
     }
+
+    private func rectsTouch(_ a: CGRect, _ b: CGRect) -> Bool {
+        let touchX = (a.maxX == b.minX || b.maxX == a.minX) && min(a.maxY, b.maxY) > max(a.minY, b.minY)
+        let touchY = (a.maxY == b.minY || b.maxY == a.minY) && min(a.maxX, b.maxX) > max(a.minX, b.minX)
+        return touchX || touchY
+    }
+
+    private func assertConnectedAndNonOverlapping(_ rects: [CGRect], file: StaticString = #filePath, line: UInt = #line) {
+        for i in 0..<rects.count {
+            for j in (i + 1)..<rects.count {
+                XCTAssertFalse(rects[i].intersects(rects[j]),
+                               "rect \(i) (\(rects[i])) overlaps rect \(j) (\(rects[j]))", file: file, line: line)
+            }
+        }
+        // BFS from rect[0] (mainBounds) along touching edges: every display must be reachable
+        guard !rects.isEmpty else { return }
+        var visited: Set<Int> = [0]
+        var queue = [0]
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            for next in 0..<rects.count where !visited.contains(next) {
+                if rectsTouch(rects[cur], rects[next]) {
+                    visited.insert(next)
+                    queue.append(next)
+                }
+            }
+        }
+        XCTAssertEqual(visited.count, rects.count,
+                       "all displays must form one edge-touching connected graph (visited \(visited.count)/\(rects.count): \(rects))",
+                       file: file, line: line)
+    }
+
+    func testDirectionalArrangementMapsDirectionsToRowsColumnsTouchingEdges() {
+        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let size = CGSize(width: 1280, height: 720)
+        let displays: [(screenIndex: UInt8, displayID: CGDirectDisplayID, size: CGSize)] = [
+            (1, 101, size), // left of primary (-35 deg, 0 deg) -> swapped from default!
+            (2, 102, size), // right of primary (+30 deg, 0 deg)
+            (3, 103, size), // far right of primary (+65 deg, 0 deg)
+            (4, 104, size), // above-left (-20 deg, +28 deg)
+            (5, 105, size), // above-right (+20 deg, +30 deg)
+            (6, 106, size), // high above row +2 (0 deg, +62 deg)
+            (7, 107, size), // below primary (0 deg, -30 deg)
+        ]
+        let dirs: [ScreenDirection] = [
+            ScreenDirection(screenIndex: 1, azCentiDeg: -3500, elCentiDeg: 0),
+            ScreenDirection(screenIndex: 2, azCentiDeg: 3000, elCentiDeg: 0),
+            ScreenDirection(screenIndex: 3, azCentiDeg: 6500, elCentiDeg: 0),
+            ScreenDirection(screenIndex: 4, azCentiDeg: -2000, elCentiDeg: 2800),
+            ScreenDirection(screenIndex: 5, azCentiDeg: 2000, elCentiDeg: 3000),
+            ScreenDirection(screenIndex: 6, azCentiDeg: 0, elCentiDeg: 6200),
+            ScreenDirection(screenIndex: 7, azCentiDeg: 0, elCentiDeg: -3000),
+        ]
+
+        let origins = VirtualDisplayManager.computeDirectionalArrangement(
+            mainBounds: main,
+            displays: displays,
+            directions: dirs
+        )
+        let rectByID = Dictionary(uniqueKeysWithValues: origins.map { ($0.displayID, CGRect(origin: $0.origin, size: size)) })
+        XCTAssertEqual(rectByID.count, 7)
+
+        // Screen 1 snapped flush to left of primary; Screen 2 flush to right; Screen 3 flush to right of Screen 2
+        XCTAssertEqual(rectByID[101]!.maxX, main.minX)
+        XCTAssertEqual(rectByID[102]!.minX, main.maxX)
+        XCTAssertEqual(rectByID[103]!.minX, rectByID[102]!.maxX)
+
+        // Row +1: Screen 4 left of Screen 5, touching horizontally and sitting flush on top of main (y = 0)
+        XCTAssertLessThan(rectByID[104]!.minX, rectByID[105]!.minX)
+        XCTAssertEqual(rectByID[104]!.maxX, rectByID[105]!.minX)
+        XCTAssertEqual(rectByID[104]!.maxY, main.minY)
+        XCTAssertEqual(rectByID[105]!.maxY, main.minY)
+
+        // Row +2: Screen 6 stacked flush on top of Row +1 (macOS negative Y)
+        XCTAssertEqual(rectByID[106]!.maxY, rectByID[104]!.minY)
+
+        // Row -1: Screen 7 flush beneath primary (macOS positive Y)
+        XCTAssertEqual(rectByID[107]!.minY, main.maxY)
+
+        // Zero overlaps & fully edge-connected graph from primary
+        assertConnectedAndNonOverlapping([main] + origins.map { CGRect(origin: $0.origin, size: size) })
+    }
+
+    func testDirectionalArrangementNeverOverlapsPhysicalDisplaysAndEmptyRestoresDefault() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let physRight = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let physLeft = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+        let physAbove = CGRect(x: 0, y: -1080, width: 1512, height: 1080)
+        let physBelow = CGRect(x: 0, y: 982, width: 1512, height: 900)
+
+        let backend = MockVirtualDisplayBackend()
+        backend.mainDisplayBounds = main
+        backend.physicalDisplayBounds = [1: main, 2: physRight, 3: physLeft, 4: physAbove, 5: physBelow]
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+        let slots = manager.ensureDisplays(count: 4, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(slots.count, 4)
+
+        // Place virtual displays in all 4 cardinal directions directly behind physical monitors
+        let dirs = [
+            ScreenDirection(screenIndex: 1, azCentiDeg: 3500, elCentiDeg: 0),    // right -> past physRight
+            ScreenDirection(screenIndex: 2, azCentiDeg: -3500, elCentiDeg: 0),   // left -> past physLeft
+            ScreenDirection(screenIndex: 3, azCentiDeg: 0, elCentiDeg: 3000),    // above -> past physAbove
+            ScreenDirection(screenIndex: 4, azCentiDeg: 0, elCentiDeg: -3000),   // below -> past physBelow
+        ]
+        XCTAssertTrue(manager.rearrangeDisplays(directions: dirs, relativeTo: 1))
+        let moved = manager.activeDisplays
+        XCTAssertEqual(moved[0].bounds.minX, physRight.maxX)
+        XCTAssertEqual(moved[1].bounds.maxX, physLeft.minX)
+        XCTAssertEqual(moved[2].bounds.maxY, physAbove.minY)
+        XCTAssertEqual(moved[3].bounds.minY, physBelow.maxY)
+
+        assertConnectedAndNonOverlapping([main, physRight, physLeft, physAbove, physBelow] + moved.map(\.bounds))
+
+        // Empty directions falls back to exact v1.1 computeArrangement
+        let expectedDefault = VirtualDisplayManager.computeArrangement(
+            mainBounds: main,
+            existingDisplayBounds: [main, physRight, physLeft, physAbove, physBelow],
+            displays: moved.map { ($0.screenIndex, $0.displayID, $0.bounds.size) }
+        )
+        XCTAssertTrue(manager.rearrangeDisplays(directions: [], relativeTo: 1))
+        let restored = manager.activeDisplays
+        for (slot, exp) in zip(restored, expectedDefault) {
+            XCTAssertEqual(slot.displayID, exp.displayID)
+            XCTAssertEqual(slot.bounds.origin, exp.origin)
+        }
+    }
 }
