@@ -15,7 +15,12 @@ import org.junit.Test
 class MediaReceiverTest {
 
     /** Feeds a [MediaReceiver] as the Mac would and records everything it sends back. */
-    class Harness(depthW: Int = 8, depthH: Int = 4, val startNs: Long = 1_000_000_000L) {
+    class Harness(
+        depthW: Int = 8,
+        depthH: Int = 4,
+        val startNs: Long = 1_000_000_000L,
+        activeExtraScreens: Set<Int> = emptySet(),
+    ) {
         val key = ByteArray(32) { (it + 1).toByte() }
         val sid = 0x0A0B0C0DL
         var now = startNs
@@ -23,6 +28,7 @@ class MediaReceiverTest {
         private val macOpener = MediaOpener(key, sid, DreamaProtocol.DIRECTION_HEADSET_TO_HOST)
         val sent = ArrayList<Pair<Long, MediaPacket>>()
         val controlKeyframes = ArrayList<Pair<Long, Long>>()
+        val controlScreenKeyframes = ArrayList<Triple<Long, Long, Int>>()
         val video = ArrayList<VideoAccessUnit>()
         val depth = ArrayList<DepthFrame>()
         val audio = ArrayList<AudioPacket>()
@@ -33,7 +39,7 @@ class MediaReceiverTest {
         val depthSeq = SeqCounter()
 
         val rx = MediaReceiver(
-            MediaReceiverConfig(sid, key, depthW, depthH),
+            MediaReceiverConfig(sid, key, depthW, depthH, activeExtraScreens = activeExtraScreens),
             object : MediaOutput {
                 override fun sendDatagram(datagram: ByteArray) {
                     assertTrue(datagram.size <= 1400)
@@ -43,6 +49,9 @@ class MediaReceiverTest {
                 }
                 override fun sendControlKeyframeRequest(lastGoodFrameId: Long, requestId: Long) {
                     controlKeyframes.add(lastGoodFrameId to requestId)
+                }
+                override fun sendControlKeyframeRequestScreen(lastGoodFrameId: Long, requestId: Long, screenIndex: Int) {
+                    controlScreenKeyframes.add(Triple(lastGoodFrameId, requestId, screenIndex))
                 }
             },
             object : MediaListener {
@@ -560,5 +569,57 @@ class MediaReceiverTest {
             val thirdNackRepairs = p.firstDelayNs + 2 * p.retryIntervalNs(rtt) + rtt
             assertTrue("rtt $rttMs ms", thirdNackRepairs <= p.abandonAfterNs(rtt))
         }
+    }
+
+    @Test
+    fun multiScreenRoutingNackScreenKeyframeAndDropBeyondThreeScreens() {
+        // 5 screens total (primary 0 + secondaries 1..4)
+        val h = Harness(depthW = 0, depthH = 0, activeExtraScreens = setOf(1, 2, 3, 4))
+        val seqs = (0..4).associateWith { SeqCounter() }
+
+        for (screen in 0..4) {
+            val frags = fragment(
+                seqs.getValue(screen), 1L, frameBytes(100L + screen, 2500),
+                Fragment.FLAG_KEYFRAME or Fragment.FLAG_PARAMETER_SETS, h.now,
+                maxChunk = 1000, screenIndex = screen,
+            )
+            frags.forEach { h.send(it) }
+        }
+        h.tick()
+        assertEquals((0..4).toList(), h.video.map { it.screenIndex })
+        for (screen in 0..4) {
+            val u = h.video.first { it.screenIndex == screen }
+            assertArrayEquals(frameBytes(100L + screen, 2500), u.data)
+        }
+
+        // Drop fragment 1 of frame 2 on screen 4 -> triggers NACK_SCREEN targeting screen 4 only.
+        val f2s4 = fragment(
+            seqs.getValue(4), 2L, frameBytes(204L, 2500), 0, h.now,
+            maxChunk = 1000, screenIndex = 4,
+        )
+        assertEquals(3, f2s4.size)
+        h.send(f2s4[0])
+        h.send(f2s4[2])
+        h.advance(5)
+        val nacks4 = h.sentOf(MediaType.NACK_SCREEN).map { NackPayload.decodeWithScreen(it.second.payload) }
+        assertTrue("expected NACK_SCREEN for screen 4", nacks4.any { it.screenIndex == 4 && it.ranges.any { r -> r.firstSeq == f2s4[1].streamSeq } })
+
+        // Force resync on screen 3 -> sends KEYFRAME_REQUEST_SCREEN with screenIndex = 3.
+        h.rx.requestResync(3)
+        h.advance(1)
+        val kf3 = h.sentOf(MediaType.KEYFRAME_REQUEST_SCREEN).map { KeyframeRequestPayload.decodeWithScreen(it.second.payload) }
+        assertTrue("expected KEYFRAME_REQUEST_SCREEN for screen 3", kf3.any { it.screenIndex == 3 })
+
+        // Drop screen 4 -> subsequent fragments for screen 4 are ignored cleanly.
+        h.rx.dropSecondaryScreen(4)
+        val beforeCount = h.video.size
+        val f3s4 = fragment(
+            seqs.getValue(4), 3L, frameBytes(304L, 1000),
+            Fragment.FLAG_KEYFRAME or Fragment.FLAG_PARAMETER_SETS, h.now,
+            maxChunk = 1000, screenIndex = 4,
+        )
+        f3s4.forEach { h.send(it) }
+        h.tick()
+        assertEquals(beforeCount, h.video.size)
     }
 }

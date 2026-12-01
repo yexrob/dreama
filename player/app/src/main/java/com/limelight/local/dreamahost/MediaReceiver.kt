@@ -17,6 +17,8 @@ class VideoAccessUnit(
     val data: ByteArray,
     /** Headset clock when the last fragment arrived. */
     val completeNs: Long,
+    /** 0 = primary display, 1..2 = extra virtual screens (v1.1). */
+    val screenIndex: Int = 0,
 )
 
 class AudioPacket(
@@ -65,6 +67,9 @@ data class StreamStats(
 interface MediaOutput {
     fun sendDatagram(datagram: ByteArray)
     fun sendControlKeyframeRequest(lastGoodFrameId: Long, requestId: Long)
+    fun sendControlKeyframeRequestScreen(lastGoodFrameId: Long, requestId: Long, screenIndex: Int) {
+        if (screenIndex == 0) sendControlKeyframeRequest(lastGoodFrameId, requestId)
+    }
 }
 
 interface MediaListener {
@@ -91,6 +96,8 @@ class MediaReceiverConfig(
     /** Media silence after which keyframe requests also go over the control channel. */
     val controlFallbackAfterNs: Long = 250 * NS_PER_MS,
     val statsIntervalNs: Long = NS_PER_S,
+    /** Secondary screen indices (1..2) negotiated via STREAM_STARTED (v1.1). */
+    val activeExtraScreens: Set<Int> = emptySet(),
 ) {
     init {
         StreamStartedCheck.depthProblem(depthWidth, depthHeight)?.let { throw IllegalArgumentException(it) }
@@ -117,16 +124,51 @@ class MediaReceiver(
     private val log: DreamaLog,
     private val startNs: Long,
 ) {
+    private class SecondaryScreenPipeline(
+        val screenIndex: Int,
+        val assembler: StreamAssembler,
+        val sequencer: VideoSequencer,
+    )
+
     private val opener = MediaOpener(config.mediaKey, config.sessionId, DreamaProtocol.DIRECTION_HOST_TO_HEADSET)
     private val sealer = MediaSealer(config.mediaKey, config.sessionId, DreamaProtocol.DIRECTION_HEADSET_TO_HOST)
     private val video = StreamAssembler(NackPayload.STREAM_VIDEO, config.maxVideoFrameBytes,
-        config.maxVideoFramesInFlight, config.nackPolicy)
+        config.maxVideoFramesInFlight, config.nackPolicy, screenIndex = 0)
     private val depth = StreamAssembler(NackPayload.STREAM_DEPTH, maxDepthBytes(config),
-        config.maxDepthFramesInFlight, config.nackPolicy)
-    private val sequencer = VideoSequencer()
+        config.maxDepthFramesInFlight, config.nackPolicy, screenIndex = 0)
+    private val sequencer = VideoSequencer(screenIndex = 0)
+    private val secondaryScreens = LinkedHashMap<Int, SecondaryScreenPipeline>().apply {
+        for (idx in config.activeExtraScreens.sorted()) {
+            if (idx in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) {
+                put(
+                    idx,
+                    SecondaryScreenPipeline(
+                        screenIndex = idx,
+                        assembler = StreamAssembler(
+                            NackPayload.STREAM_VIDEO,
+                            config.maxVideoFrameBytes,
+                            config.maxVideoFramesInFlight,
+                            config.nackPolicy,
+                            screenIndex = idx,
+                        ),
+                        sequencer = VideoSequencer(screenIndex = idx),
+                    ),
+                )
+            }
+        }
+    }
     private val pings = PingSchedule()
     private val inflater = Inflater(true)
     private val owd = OneWayDelayWindow()
+
+    // Monotonic totals retired from secondary screens dropped mid-session.
+    private var retiredReceived = 0L
+    private var retiredLost = 0L
+    private var retiredNacked = 0L
+    private var retiredRetransmits = 0L
+    private var retiredAbandoned = 0L
+    private var retiredDropped = 0L
+    private var retiredKeyframeRequests = 0L
 
     private var firstMediaNs = Long.MIN_VALUE
     private var lastMediaNs = startNs
@@ -164,6 +206,12 @@ class MediaReceiver(
     val depthAssembler: StreamAssembler get() = depth
     val videoSequencer: VideoSequencer get() = sequencer
 
+    fun videoAssemblerFor(screenIndex: Int): StreamAssembler? =
+        if (screenIndex == 0) video else secondaryScreens[screenIndex]?.assembler
+
+    fun videoSequencerFor(screenIndex: Int): VideoSequencer? =
+        if (screenIndex == 0) sequencer else secondaryScreens[screenIndex]?.sequencer
+
     fun onDatagram(buf: ByteArray, off: Int, len: Int, nowNs: Long) {
         if (closed) return
         val packet = opener.open(buf, off, len) ?: return
@@ -190,12 +238,19 @@ class MediaReceiver(
     }
 
     private fun onVideoFragment(f: Fragment, nowNs: Long) {
-        if (f.fragIndex == 0 && !f.isRetransmit) owd.add(nowNs, nowNs - (f.captureTimeNs + f.hostDelayUs * 1000))
-        val done = video.onFragment(f, nowNs) { id -> sequencer.onFrameStarted(id, nowNs) } ?: return
-        deliver(sequencer.onComplete(done, nowNs))
+        if (f.screenIndex == 0) {
+            if (f.fragIndex == 0 && !f.isRetransmit) owd.add(nowNs, nowNs - (f.captureTimeNs + f.hostDelayUs * 1000))
+            val done = video.onFragment(f, nowNs) { id -> sequencer.onFrameStarted(id, nowNs) } ?: return
+            deliver(sequencer.onComplete(done, nowNs))
+            return
+        }
+        val sec = secondaryScreens[f.screenIndex] ?: return
+        val done = sec.assembler.onFragment(f, nowNs) { id -> sec.sequencer.onFrameStarted(id, nowNs) } ?: return
+        deliver(sec.sequencer.onComplete(done, nowNs))
     }
 
     private fun onDepthFragment(f: Fragment, nowNs: Long) {
+        if (f.screenIndex != 0) return
         if (config.depthWidth == 0 || config.depthHeight == 0) return
         val done = depth.onFragment(f, nowNs) ?: return
         val frame = try {
@@ -223,12 +278,14 @@ class MediaReceiver(
     private fun deliver(frames: List<AssembledFrame>) {
         for (fr in frames) {
             val local = clock.hostToLocal(fr.captureTimeNs)
-            winVideoFrames++
-            if (local != null) {
-                winLatencySumNs += fr.completeNs - local; winLatencyCount++
+            if (fr.screenIndex == 0) {
+                winVideoFrames++
+                if (local != null) {
+                    winLatencySumNs += fr.completeNs - local; winLatencyCount++
+                }
             }
             listener.onVideoFrame(VideoAccessUnit(fr.frameId, fr.captureTimeNs, local, fr.isKeyframe,
-                fr.expectsDepth, fr.hasParameterSets, fr.hostDelayUs, fr.data, fr.completeNs))
+                fr.expectsDepth, fr.hasParameterSets, fr.hostDelayUs, fr.data, fr.completeNs, fr.screenIndex))
         }
     }
 
@@ -249,6 +306,21 @@ class MediaReceiver(
             send(MediaType.KEYFRAME_REQUEST, req.encode())
             if (nowNs - lastMediaNs >= config.controlFallbackAfterNs) {
                 output.sendControlKeyframeRequest(req.lastGoodFrameId, req.requestId)
+            }
+        }
+
+        for (sec in secondaryScreens.values) {
+            for (id in sec.assembler.expire(nowNs, rtt)) sec.sequencer.onAbandoned(id)
+            deliver(sec.sequencer.tick(nowNs, abandonAfter))
+            val ranges = sec.assembler.collectNacks(nowNs, rtt)
+            if (ranges.isNotEmpty()) {
+                send(MediaType.NACK_SCREEN, NackPayload(sec.assembler.stream, ranges, sec.screenIndex).encodeWithScreen())
+            }
+            sec.sequencer.keyframeRequestDue(nowNs)?.let { req ->
+                send(MediaType.KEYFRAME_REQUEST_SCREEN, req.encodeWithScreen())
+                if (nowNs - lastMediaNs >= config.controlFallbackAfterNs) {
+                    output.sendControlKeyframeRequestScreen(req.lastGoodFrameId, req.requestId, sec.screenIndex)
+                }
             }
         }
 
@@ -284,6 +356,48 @@ class MediaReceiver(
         if (ranges.isNotEmpty()) send(MediaType.NACK, NackPayload(a.stream, ranges).encode())
     }
 
+    private fun totalVideoReceived(): Long {
+        var total = video.uniqueReceived + retiredReceived
+        for (sec in secondaryScreens.values) total += sec.assembler.uniqueReceived
+        return total
+    }
+
+    private fun totalVideoLost(): Long {
+        var total = video.lost + retiredLost
+        for (sec in secondaryScreens.values) total += sec.assembler.lost
+        return total
+    }
+
+    private fun totalFramesDropped(): Long {
+        var total = sequencer.framesDropped + retiredDropped
+        for (sec in secondaryScreens.values) total += sec.sequencer.framesDropped
+        return total
+    }
+
+    private fun totalFramesAbandoned(): Long {
+        var total = sequencer.framesAbandoned + retiredAbandoned
+        for (sec in secondaryScreens.values) total += sec.sequencer.framesAbandoned
+        return total
+    }
+
+    private fun totalNackedFragments(): Long {
+        var total = video.nackedSeqs + depth.nackedSeqs + retiredNacked
+        for (sec in secondaryScreens.values) total += sec.assembler.nackedSeqs
+        return total
+    }
+
+    private fun totalRetransmitsReceived(): Long {
+        var total = video.retransmitsReceived + depth.retransmitsReceived + retiredRetransmits
+        for (sec in secondaryScreens.values) total += sec.assembler.retransmitsReceived
+        return total
+    }
+
+    private fun totalKeyframeRequests(): Long {
+        var total = sequencer.keyframeRequests + retiredKeyframeRequests
+        for (sec in secondaryScreens.values) total += sec.sequencer.keyframeRequests
+        return total
+    }
+
     private fun sendFeedback(nowNs: Long) {
         val elapsed = if (lastFeedbackNs == Long.MIN_VALUE) config.feedbackIntervalNs else nowNs - lastFeedbackNs
         lastFeedbackNs = nowNs
@@ -292,10 +406,10 @@ class MediaReceiver(
         lastQueueDelayUs = if (clock.isSynced) owd.queueDelayUs(nowNs) else 0
         val fb = FeedbackPayload(
             highestVideoSeq = video.highestSeq,
-            videoReceived = video.uniqueReceived,
-            videoLost = video.lost,
+            videoReceived = totalVideoReceived(),
+            videoLost = totalVideoLost(),
             lastDecodedFrameId = sequencer.lastDelivered,
-            framesDropped = sequencer.framesDropped,
+            framesDropped = totalFramesDropped(),
             queueDelayUs = lastQueueDelayUs,
             receiveKbps = kbps,
         )
@@ -308,19 +422,21 @@ class MediaReceiver(
 
     private fun publishStats(nowNs: Long) {
         val dt = (nowNs - statsWindowStart).toDouble() / NS_PER_S
-        val recv = video.uniqueReceived - winStartReceived
-        val lost = video.lost - winStartLost
+        val totalRecv = totalVideoReceived()
+        val totalLost = totalVideoLost()
+        val recv = totalRecv - winStartReceived
+        val lost = totalLost - winStartLost
         val stats = StreamStats(
             videoFps = winVideoFrames / dt,
             depthFps = winDepthFrames / dt,
             audioPacketsPerSec = winAudio / dt,
             receiveMbps = winBytes * 8 / dt / 1e6,
             videoLossPercent = if (recv + lost > 0) lost * 100.0 / (recv + lost) else 0.0,
-            nackedFragments = video.nackedSeqs + depth.nackedSeqs,
-            retransmitsReceived = video.retransmitsReceived + depth.retransmitsReceived,
-            framesAbandoned = sequencer.framesAbandoned,
-            framesDropped = sequencer.framesDropped,
-            keyframeRequests = sequencer.keyframeRequests,
+            nackedFragments = totalNackedFragments(),
+            retransmitsReceived = totalRetransmitsReceived(),
+            framesAbandoned = totalFramesAbandoned(),
+            framesDropped = totalFramesDropped(),
+            keyframeRequests = totalKeyframeRequests(),
             captureToCompleteMs = if (winLatencyCount > 0) winLatencySumNs.toDouble() / winLatencyCount / 1e6 else null,
             depthCaptureToCompleteMs = if (winDepthLatencyCount > 0) {
                 winDepthLatencySumNs.toDouble() / winDepthLatencyCount / 1e6
@@ -333,12 +449,29 @@ class MediaReceiver(
         statsWindowStart = nowNs
         winVideoFrames = 0; winDepthFrames = 0; winAudio = 0; winBytes = 0
         winLatencySumNs = 0; winLatencyCount = 0; winDepthLatencySumNs = 0; winDepthLatencyCount = 0
-        winStartReceived = video.uniqueReceived; winStartLost = video.lost
+        winStartReceived = totalRecv; winStartLost = totalLost
         listener.onStats(stats)
     }
 
-    /** Gate video and request a keyframe (decoder error on the headset). */
-    fun requestResync() = sequencer.forceResync()
+    /** Gate video and request a keyframe (decoder error on the headset) for [screenIndex]. */
+    fun requestResync(screenIndex: Int = 0) {
+        if (screenIndex == 0) sequencer.forceResync()
+        else secondaryScreens[screenIndex]?.sequencer?.forceResync()
+    }
+
+    /** Stops receiving/retransmitting for a secondary screen that was removed or whose decoder failed. */
+    fun dropSecondaryScreen(screenIndex: Int) {
+        if (screenIndex <= 0) return
+        val sec = secondaryScreens.remove(screenIndex) ?: return
+        sec.assembler.abandonAll()
+        retiredReceived += sec.assembler.uniqueReceived
+        retiredLost += sec.assembler.lost
+        retiredNacked += sec.assembler.nackedSeqs
+        retiredRetransmits += sec.assembler.retransmitsReceived
+        retiredAbandoned += sec.sequencer.framesAbandoned
+        retiredDropped += sec.sequencer.framesDropped
+        retiredKeyframeRequests += sec.sequencer.keyframeRequests
+    }
 
     fun close() {
         if (closed) return

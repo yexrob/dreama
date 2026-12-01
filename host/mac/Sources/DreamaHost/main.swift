@@ -16,12 +16,14 @@ do {
 DreamaLog.enableFileLogging()
 DreamaLog.setEchoToStderr(commandLine.logToStderr || commandLine.headless)
 
-let service = HostService(options: commandLine.options)
-if let display = commandLine.displayOverride { service.displayOverride = display }
-
 /// The identity and trust store live next to the model: ~/Library/Application Support/Dreama Host.
 let stateDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("Dreama Host", isDirectory: true)
+
+var hostOptions = commandLine.options
+hostOptions.stateDirectory = stateDirectory
+let service = HostService(options: hostOptions)
+if let display = commandLine.displayOverride { service.displayOverride = display }
 
 enum LaunchError: Error, CustomStringConvertible {
     case serverNotBuilt

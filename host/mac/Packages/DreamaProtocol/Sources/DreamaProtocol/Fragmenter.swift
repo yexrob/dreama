@@ -27,8 +27,8 @@ public struct Fragmenter {
     }
 
     /// Produces the fragments of one frame. `hostDelayUs` is a placeholder the sender may patch at send time.
-    public mutating func fragment(frameId: UInt32, frameFlags: UInt8, captureTimeNs: UInt64, hostDelayUs: UInt32 = 0,
-                                  data: Data) -> [FragmentPacket] {
+    public mutating func fragment(frameId: UInt32, frameFlags: UInt8, screenIndex: UInt8 = 0, captureTimeNs: UInt64,
+                                  hostDelayUs: UInt32 = 0, data: Data) -> [FragmentPacket] {
         guard let (count, chunk) = Self.layout(frameSize: data.count, maxFragmentData: maxFragmentData) else { return [] }
         let bytes = Data(data) // zero-based indices
         var out: [FragmentPacket] = []
@@ -37,8 +37,8 @@ public struct Fragmenter {
             let start = i * chunk
             let end = min(start + chunk, bytes.count)
             let header = FragmentHeader(streamSeq: nextSeq, frameId: frameId, fragIndex: UInt16(i), fragCount: UInt16(count),
-                                        frameFlags: frameFlags & ~FrameFlags.retransmit, captureTimeNs: captureTimeNs,
-                                        hostDelayUs: hostDelayUs, frameSize: UInt32(bytes.count))
+                                        frameFlags: frameFlags & ~FrameFlags.retransmit, screenIndex: screenIndex,
+                                        captureTimeNs: captureTimeNs, hostDelayUs: hostDelayUs, frameSize: UInt32(bytes.count))
             out.append(FragmentPacket(header: header, data: bytes.subdata(in: start..<end)))
             nextSeq &+= 1
             if nextSeq == 0 { nextSeq = 1 }

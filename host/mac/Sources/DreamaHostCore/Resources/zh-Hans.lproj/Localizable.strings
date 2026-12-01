@@ -7,6 +7,7 @@
 "status.pairing" = "正在与 %@ 配对";
 "status.streaming" = "正在串流到 %@";
 "status.stream_detail" = "%d × %d · %d 帧/秒 · %@ · %@ Mbit/s";
+"status.extra_screen" = "虚拟副屏：%@（%d × %d · %d 帧/秒）";
 "status.depth" = "深度：%@";
 "status.paused" = "头显暂时没有响应，已暂停采集";
 "status.server_failed" = "服务未能启动（端口可能被占用），请查看日志";
@@ -36,6 +37,11 @@
 "menu.display.automatic" = "自动（主屏幕）";
 "menu.display.entry" = "%@（%d × %d）";
 "menu.display.fallback_name" = "显示器 %u";
+"virtual_display.name.2" = "Dreama 屏幕 2";
+"virtual_display.name.3" = "Dreama 屏幕 3";
+"virtual_display.name.n" = "Dreama 屏幕 %u";
+"menu.allow_virtual_displays" = "允许头显创建虚拟屏幕";
+"menu.allow_virtual_displays_unavailable" = "允许头显创建虚拟屏幕（当前系统不支持）";
 
 "permission.screen" = "屏幕录制";
 "permission.accessibility" = "辅助功能";

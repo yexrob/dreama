@@ -878,6 +878,10 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (ctx->alignBlendFbo != 0) glDeleteFramebuffers(1, &ctx->alignBlendFbo);
     if (ctx->alignBlendDepthTex != 0) glDeleteTextures(1, &ctx->alignBlendDepthTex);
     if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
+    if (ctx->extraScreenProgram != 0) {
+        glDeleteProgram(ctx->extraScreenProgram);
+        ctx->extraScreenProgram = 0;
+    }
     if (ctx->depthBlendProgram != 0) glDeleteProgram(ctx->depthBlendProgram);
     if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
     if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
@@ -944,6 +948,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     freeComingRoom(ctx);
 
     immersiveDestroy(ctx);
+    destroyAllExtraScreens(ctx);
     destroyArtSwapchain(ctx, &ctx->swapchain, &ctx->swapchainImages);
     destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
@@ -1202,6 +1207,212 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetAlphaBlendSupported(JNIEnv*
     (void)thiz;
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     return (ctx != NULL && ctx->alphaBlendSupported) ? JNI_TRUE : JNI_FALSE;
+}
+
+void destroyExtraScreen(XrCtx* ctx, int slot) {
+    if (ctx == NULL || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS) {
+        return;
+    }
+    if (ctx->extraScreens[slot].swapchain != XR_NULL_HANDLE) {
+        destroyArtSwapchain(ctx, &ctx->extraScreens[slot].swapchain,
+                            &ctx->extraScreens[slot].images);
+        ctx->extraScreens[slot].imageCount = 0;
+    }
+    if (ctx->extraScreens[slot].oesTexture != 0) {
+        glDeleteTextures(1, &ctx->extraScreens[slot].oesTexture);
+        ctx->extraScreens[slot].oesTexture = 0;
+    }
+    if (ctx->hoverScreenIndex == ctx->extraScreens[slot].screenIndex && ctx->hoverScreenIndex > 0) {
+        ctx->hoverScreenIndex = -1;
+    }
+    ctx->extraScreens[slot].active = 0;
+    ctx->extraScreens[slot].screenIndex = 0;
+    ctx->extraScreens[slot].width = 0;
+    ctx->extraScreens[slot].height = 0;
+    ctx->extraScreens[slot].hasFrame = 0;
+}
+
+void destroyAllExtraScreens(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        destroyExtraScreen(ctx, i);
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetMaxExtraScreens(JNIEnv* env,
+                                                                     jobject thiz,
+                                                                     jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jint)xrSwapchainMaxExtraScreens(ctx->sessionKind);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeCreateExtraScreen(JNIEnv* env,
+                                                                    jobject thiz,
+                                                                    jlong handle,
+                                                                    jint slot,
+                                                                    jint screenIndex,
+                                                                    jint width,
+                                                                    jint height) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || ctx->session == XR_NULL_HANDLE
+            || ctx->sessionKind != SESSION_KIND_DREAMA_HOST
+            || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS
+            || screenIndex <= 0 || width <= 0 || height <= 0) {
+        return 0;
+    }
+    width = (jint)xrMultiScreenClampDim((int)width);
+    height = (jint)xrMultiScreenClampDim((int)height);
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
+    destroyExtraScreen(ctx, slot);
+
+    int maxExtra = xrSwapchainMaxExtraScreens(ctx->sessionKind);
+    int activeCount = 0;
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        if (ctx->extraScreens[i].active) {
+            activeCount++;
+        }
+    }
+    // Preserve headroom for 3D stereo upgrade (+1) and runtime swapchain cap (32).
+    if (activeCount >= maxExtra || ctx->swapchainsAlive >= XR_SWAPCHAIN_PICO_CAP - 1) {
+        LOGW("depth3d: extra screen %d refused by swapchain budget (active=%d/%d, alive=%d/%d)",
+             (int)screenIndex, activeCount, maxExtra, ctx->swapchainsAlive, XR_SWAPCHAIN_PICO_CAP);
+        return 0;
+    }
+
+    XrSwapchain chain = XR_NULL_HANDLE;
+    XrSwapchainImageOpenGLESKHR* images = NULL;
+    uint32_t imageCount = 0;
+    if (!createArtSwapchain(ctx, width, height, "create extra screen swapchain",
+                            &chain, &images, &imageCount)) {
+        return 0;
+    }
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (tex == 0) {
+        destroyArtSwapchain(ctx, &chain, &images);
+        return 0;
+    }
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+
+    ctx->extraScreens[slot].active = 1;
+    ctx->extraScreens[slot].screenIndex = screenIndex;
+    ctx->extraScreens[slot].width = width;
+    ctx->extraScreens[slot].height = height;
+    ctx->extraScreens[slot].oesTexture = tex;
+    ctx->extraScreens[slot].swapchain = chain;
+    ctx->extraScreens[slot].images = images;
+    ctx->extraScreens[slot].imageCount = imageCount;
+    ctx->extraScreens[slot].hasFrame = 0;
+    LOGI("depth3d: created extra screen slot=%d index=%d %dx%d (swapchains alive=%d)",
+         (int)slot, (int)screenIndex, (int)width, (int)height, ctx->swapchainsAlive);
+    return (jint)tex;
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetExtraScreenSize(JNIEnv* env,
+                                                                     jobject thiz,
+                                                                     jlong handle,
+                                                                     jint slot,
+                                                                     jint width,
+                                                                     jint height) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS
+            || !ctx->extraScreens[slot].active || width <= 0 || height <= 0) {
+        return;
+    }
+    width = (jint)xrMultiScreenClampDim((int)width);
+    height = (jint)xrMultiScreenClampDim((int)height);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    if (ctx->extraScreens[slot].width == width && ctx->extraScreens[slot].height == height) {
+        return;
+    }
+    XrSwapchain newChain = XR_NULL_HANDLE;
+    XrSwapchainImageOpenGLESKHR* newImages = NULL;
+    uint32_t newCount = 0;
+    int reshaped = 0;
+    if (ctx->swapchainsAlive < XR_SWAPCHAIN_PICO_CAP) {
+        if (createArtSwapchain(ctx, width, height, "reshape extra screen swapchain",
+                               &newChain, &newImages, &newCount)) {
+            destroyArtSwapchain(ctx, &ctx->extraScreens[slot].swapchain,
+                                &ctx->extraScreens[slot].images);
+            reshaped = 1;
+        }
+    }
+    else {
+        // At swapchain cap: release old swapchain first so reshape fits within cap.
+        destroyArtSwapchain(ctx, &ctx->extraScreens[slot].swapchain,
+                            &ctx->extraScreens[slot].images);
+        ctx->extraScreens[slot].imageCount = 0;
+        ctx->extraScreens[slot].hasFrame = 0;
+        if (createArtSwapchain(ctx, width, height, "reshape extra screen swapchain",
+                               &newChain, &newImages, &newCount)) {
+            reshaped = 1;
+        }
+    }
+    if (reshaped) {
+        ctx->extraScreens[slot].swapchain = newChain;
+        ctx->extraScreens[slot].images = newImages;
+        ctx->extraScreens[slot].imageCount = newCount;
+        ctx->extraScreens[slot].width = width;
+        ctx->extraScreens[slot].height = height;
+        ctx->extraScreens[slot].hasFrame = 0;
+    }
+    else if (ctx->extraScreens[slot].swapchain == XR_NULL_HANDLE) {
+        // Released old swapchain and failed to recreate: deactivate slot cleanly.
+        destroyExtraScreen(ctx, slot);
+    }
+    // Otherwise old swapchain is still intact; keep its existing width/height so
+    // imageRect.extent never exceeds swapchain dimensions.
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeDestroyExtraScreen(JNIEnv* env,
+                                                                     jobject thiz,
+                                                                     jlong handle,
+                                                                     jint slot) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    destroyExtraScreen(ctx, slot);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeBlitExtraScreen(JNIEnv* env,
+                                                                  jobject thiz,
+                                                                  jlong handle,
+                                                                  jint slot,
+                                                                  jfloatArray texMatrixArr) {
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || texMatrixArr == NULL) {
+        return;
+    }
+    float mat[16];
+    (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, mat);
+    blitExtraScreenFrame(ctx, slot, mat);
 }
 
 // Render-thread only (outside acquire/release): lazily upgrades a local 2D
@@ -1543,6 +1754,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->toastDrawnKind = -1;
     // No key under the ray, and zero is a real key
     ctx->kbHoverKey = -1;
+    ctx->hoverScreenIndex = -1;
+    ctx->lastHitScreen = -1;
     ctx->pointerMinCutoff = POINTER_MIN_CUTOFF;
     ctx->pointerBeta = POINTER_BETA;
     ctx->aimMinCutoff = AIM_MIN_CUTOFF;

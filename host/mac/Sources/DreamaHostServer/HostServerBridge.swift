@@ -28,6 +28,8 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         var configuration = ServerConfiguration(hostName: hostName, hostVersion: DreamaHostVersion.string,
                                                 hostCaps: service.hostCaps, stateDirectory: stateDirectory,
                                                 controlPort: port, advertise: advertise)
+        configuration.hostCapsProvider = { [weak service] in service?.hostCaps ?? 0 }
+        configuration.hostMaxExtraScreensProvider = { [weak service] in service?.advertisedMaxExtraScreens ?? 0 }
         configuration.logger = DreamaLogBridge()
         if downlinkLossPct > 0 { configuration.linkConditioner = LinkConditioner(dropRate: downlinkLossPct / 100, seed: 11) }
         let server = try DreamaServer(configuration: configuration)
@@ -37,6 +39,12 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         service.onStopRequest = { [weak bridge] reason, generation in
             // Only the stream that failed: a newer one may already have replaced it.
             bridge?.server.stopStream(reason: StopReason(rawValue: reason.rawValue), generation: generation)
+        }
+        service.onScreenStatus = { [weak bridge] update, generation in
+            let state: ScreenState = update.available ? .active : .unavailable
+            let reason = ScreenStatusReason(rawValue: update.reason.rawValue)
+            bridge?.server.sendScreenStatus(ScreenStatus(screenIndex: update.screenIndex, state: state, reason: reason),
+                                            generation: generation)
         }
         try server.start()
         server.updateStatus(snapshot(service.statusInfo()))
@@ -78,8 +86,9 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
     // MARK: MediaSink (pipeline output queue)
 
     public func submitVideo(_ frame: EncodedVideoFrame) {
-        server.submitVideo(VideoFrameOut(frameId: frame.frameId, captureTimeNs: frame.captureNs, isKeyframe: frame.isKeyframe,
-                                         hasDepth: frame.hasDepth, hasParameterSets: frame.hasParameterSets, data: frame.data))
+        server.submitVideo(VideoFrameOut(screenIndex: frame.screenIndex, frameId: frame.frameId, captureTimeNs: frame.captureNs,
+                                         isKeyframe: frame.isKeyframe, hasDepth: frame.hasDepth,
+                                         hasParameterSets: frame.hasParameterSets, data: frame.data))
     }
 
     public func submitDepth(_ frame: DepthFrameOutput) {
@@ -118,7 +127,9 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
                                          maxWidth: Int(req.maxWidth), maxHeight: Int(req.maxHeight), fps: Int(req.fps),
                                          maxBitrateKbps: req.maxBitrateKbps, displayId: req.displayId,
                                          depthWidth: Int(req.depthWidth), depthHeight: Int(req.depthHeight),
-                                         depthFps: Int(req.depthFps), depthKind: req.depthKind, depthCodec: req.depthCodec)
+                                         depthFps: Int(req.depthFps), depthKind: req.depthKind, depthCodec: req.depthCodec,
+                                         extraScreens: Int(req.extraScreens), extraScreenFps: Int(req.extraScreenFps),
+                                         extraScreenFlags: req.extraScreenFlags)
         service.startStream(request, generation: generation, deviceName: streamingDeviceName(), sink: self) { result in
             switch result {
             case .success(let setup): respond(.success(Self.setup(setup)))
@@ -143,12 +154,22 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
                                                depthFps: Int(p.depthFps), flags: p.flags))
     }
 
-    public func serverKeyframeRequested(_ s: DreamaServer) { service.keyframeRequested() }
+    public func serverKeyframeRequested(_ s: DreamaServer) { service.keyframeRequested(screenIndex: 0) }
+
+    public func server(_ s: DreamaServer, keyframeRequestedForScreen screenIndex: UInt8) {
+        service.keyframeRequested(screenIndex: screenIndex)
+    }
 
     public func server(_ s: DreamaServer, targetBitrateKbps kbps: UInt32) { service.setTargetBitrate(kbps) }
 
     public func server(_ s: DreamaServer, input e: DreamaProtocol.InputEvent) {
         service.handleInput(Self.input(e))
+    }
+
+    public func server(_ s: DreamaServer, screenStatusChanged status: ScreenStatus, generation: UInt64) {
+        guard status.screenIndex > 0, status.state == .unavailable else { return }
+        let reason = ScreenStatusUpdate.Reason(rawValue: status.reason.rawValue) ?? .decoderFailed
+        service.dropSecondaryScreen(status.screenIndex, reason: reason, generation: generation, notifyClient: false)
     }
 
     // MARK: Mapping
@@ -168,13 +189,18 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
     static func setup(_ s: StreamSetupInfo) -> StreamSetup {
         func u16(_ v: Int) -> UInt16 { UInt16(clamping: v) }
         func u32(_ v: Int) -> UInt32 { UInt32(clamping: v) }
+        let extras = s.extraScreens.map {
+            ExtraScreenInfo(screenIndex: $0.screenIndex, created: $0.created, videoCodec: $0.videoCodec,
+                            fps: UInt8(clamping: $0.fps), width: u16($0.width), height: u16($0.height),
+                            displayWidth: u32($0.displayWidth), displayHeight: u32($0.displayHeight))
+        }
         return StreamSetup(videoCodec: s.videoCodec, audioCodec: s.audioCodec, width: u16(s.width), height: u16(s.height),
                            fps: u16(s.fps), initialBitrateKbps: s.initialBitrateKbps,
                            displayWidth: u32(s.displayWidth), displayHeight: u32(s.displayHeight),
                            audioSampleRate: u32(s.audioSampleRate), audioChannels: UInt8(clamping: s.audioChannels),
                            audioFrameSamples: u16(s.audioFrameSamples), depthWidth: u16(s.depthWidth),
                            depthHeight: u16(s.depthHeight), depthFps: u16(s.depthFps), depthKind: s.depthKind,
-                           depthCodec: s.depthCodec, audioConfig: s.audioConfig)
+                           depthCodec: s.depthCodec, audioConfig: s.audioConfig, extraScreens: extras)
     }
 
     static func startError(_ f: StreamStartFailure) -> StreamStartError {
@@ -194,6 +220,7 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         case let .key(vk, down, modifiers): return .key(vk: vk, down: down, modifiers: InputModifiers(rawValue: modifiers))
         case let .text(text): return .text(text)
         case let .modifiers(m): return .modifiers(InputModifiers(rawValue: m))
+        case let .pointerMoveScreen(screen, x, y): return .pointerMoveScreen(screen: screen, x: x, y: y)
         }
     }
 }

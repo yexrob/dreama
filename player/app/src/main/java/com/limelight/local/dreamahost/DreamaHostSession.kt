@@ -20,6 +20,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -40,8 +41,12 @@ data class HostInfo(
     val fingerprint: ByteArray,
     /** True when this connection paired with a PIN (as opposed to an existing trust record). */
     val pairedNow: Boolean,
+    val minorVersion: Int = 0,
+    /** Mac-reported max extra virtual screens (`0` = no fixed Mac cap / unavailable). */
+    val maxExtraScreens: Int = 0,
 ) {
     fun hasCap(bit: Int) = (hostCaps ushr bit) and 1L != 0L
+    val supportsMultiScreen: Boolean get() = hasCap(DreamaCaps.HOST_MULTI_SCREEN)
     override fun equals(other: Any?) = other is HostInfo && hostId == other.hostId &&
         fingerprint.contentEquals(other.fingerprint)
     override fun hashCode() = hostId.hashCode()
@@ -73,6 +78,9 @@ data class StartStreamRequest(
     val depthFps: Int = 0,
     val depthKind: Int = 0,
     val depthCodec: Int = DepthDataHeader.CODEC_DEFLATE_UP,
+    val extraScreens: Int = 0,
+    val extraScreenFps: Int = 0,
+    val extraScreenFlags: Int = 0,
 ) {
     fun toMessage(): ControlMessage.StartStream {
         var flags = 0
@@ -81,7 +89,8 @@ data class StartStreamRequest(
         if (muteHost) flags = flags or ControlMessage.StartStream.FLAG_MUTE_HOST
         if (aligned) flags = flags or ControlMessage.StartStream.FLAG_ALIGNED
         return ControlMessage.StartStream(videoCodecs, audioCodecs, flags, maxWidth, maxHeight, fps,
-            maxBitrateKbps, displayId, depthWidth, depthHeight, depthFps, depthKind, depthCodec)
+            maxBitrateKbps, displayId, depthWidth, depthHeight, depthFps, depthKind, depthCodec,
+            extraScreens, extraScreenFps, extraScreenFlags)
     }
 }
 
@@ -105,8 +114,13 @@ data class StreamInfo(
     val depthKind: Int,
     val depthCodec: Int,
     val audioConfig: ByteArray,
+    val extraScreens: List<ExtraScreenInfo> = emptyList(),
 ) {
     val hasDepth get() = depthWidth > 0 && depthHeight > 0
+    val activeExtraScreens: List<ExtraScreenInfo>
+        get() = extraScreens.filter {
+            it.created && it.screenIndex in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE && it.width > 0 && it.height > 0
+        }
     override fun equals(other: Any?) = other is StreamInfo && sessionId == other.sessionId
     override fun hashCode() = sessionId.hashCode()
 
@@ -114,7 +128,7 @@ data class StreamInfo(
         fun of(m: ControlMessage.StreamStarted) = StreamInfo(m.sessionId, m.videoCodec, m.audioCodec, m.width,
             m.height, m.fps, m.initialBitrateKbps, m.displayWidth, m.displayHeight, m.audioSampleRate,
             m.audioChannels, m.audioFrameSamples, m.depthWidth, m.depthHeight, m.depthFps, m.depthKind,
-            m.depthCodec, m.audioConfig)
+            m.depthCodec, m.audioConfig, m.extraScreens)
     }
 }
 
@@ -156,10 +170,12 @@ sealed class SessionState {
 
 class DreamaHostException(val reason: EndReason) : IOException(reason.toString())
 
-/** Headset input, mapped onto the 0x40–0x46 control messages. */
+/** Headset input, mapped onto the 0x40–0x47 control messages. */
 sealed class InputEvent {
-    /** Absolute position on the streamed display, u and v in 0..1 (top-left origin). */
+    /** Absolute position on the streamed primary display, u and v in 0..1 (top-left origin). */
     data class PointerAbsolute(val u: Float, val v: Float) : InputEvent()
+    /** Absolute position on a specific screen (0 = primary, 1..2 = virtual screens, v1.1). */
+    data class PointerAbsoluteScreen(val screen: Int, val u: Float, val v: Float) : InputEvent()
     /** Relative move in display pixels, right/down positive (head-aim mode). */
     data class PointerRelative(val dx: Int, val dy: Int) : InputEvent()
     /** 0 left, 1 right, 2 middle. */
@@ -174,6 +190,7 @@ sealed class InputEvent {
 
     fun toMessages(): List<ControlMessage> = when (this) {
         is PointerAbsolute -> listOf(ControlMessage.PointerMove(unit16(u), unit16(v)))
+        is PointerAbsoluteScreen -> listOf(ControlMessage.PointerMoveScreen(screen.coerceIn(0, 0xFF), unit16(u), unit16(v)))
         is PointerRelative -> listOf(ControlMessage.PointerMoveRel(clamp16(dx), clamp16(dy)))
         is Button -> listOf(ControlMessage.PointerButton(button.coerceIn(0, 2), down))
         is Scroll -> listOf(ControlMessage.Scroll(clamp16((dxClicks * 120).roundToInt()),
@@ -202,6 +219,7 @@ interface DreamaHostListener {
     fun onAudioPacket(packet: AudioPacket) {}
     fun onStatus(status: ControlMessage.Status) {}
     fun onStats(stats: StreamStats) {}
+    fun onScreenStatus(status: ControlMessage.ScreenStatus) {}
 }
 
 /**
@@ -326,14 +344,16 @@ class DreamaHostSession(
         val trusted = known != null
         val info: HostInfo
         if (trusted && ack.paired) {
-            info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = false)
+            info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = false,
+                minorVersion = ack.minorVersion, maxExtraScreens = ack.maxExtraScreens)
         } else if (trusted && !repair) {
             // The Mac removed this headset. Pairing again needs the user (and pairing opened on the Mac).
             log.info("host ${ack.hostId} no longer knows this headset; not pairing without the user")
             throw fail(EndReason.HostForgotHeadset, ByeReason.NORMAL)
         } else {
             pair(conn, ack, fp, pinProvider)
-            info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = true)
+            info = HostInfo(ack.hostId, ack.hostName, ack.hostVersion, ack.hostCaps, fp, pairedNow = true,
+                minorVersion = ack.minorVersion, maxExtraScreens = ack.maxExtraScreens)
         }
         awaitingReplies = false
         host = info
@@ -426,10 +446,16 @@ class DreamaHostSession(
                 }
             }
         }
+        val activeExtra = ExtraScreenInfo.sanitizeActive(
+            streamInfo.extraScreens,
+            maxRequested = request.extraScreens,
+            maxRenderer = DreamaProtocol.MAX_EXTRA_SCREENS_WIRE,
+        ).map { it.screenIndex }.toSet()
         val thread = try {
             MediaThread(socket, address, reply.udpPort,
-                MediaReceiverConfig(reply.sessionId, reply.mediaKey, reply.depthWidth, reply.depthHeight), info,
-                streamInfo)
+                MediaReceiverConfig(reply.sessionId, reply.mediaKey, reply.depthWidth, reply.depthHeight,
+                    activeExtraScreens = activeExtra),
+                info, streamInfo)
         } catch (e: Exception) {
             socket.close()
             throw fail(EndReason.ConnectionFailed("media: ${e.javaClass.simpleName}"), ByeReason.NORMAL)
@@ -457,9 +483,36 @@ class DreamaHostSession(
 
     fun setParams(params: ControlMessage.SetStreamParams): Boolean = control?.send(params) ?: false
 
-    /** Forces a decoder resync (e.g. after a MediaCodec error): gate and request a keyframe. */
-    fun requestKeyframe() {
-        media?.resyncRequested?.set(true)
+    /** Forces a decoder resync (e.g. after a MediaCodec error): gate and request a keyframe for [screenIndex]. */
+    fun requestKeyframe(screenIndex: Int = 0) {
+        if (screenIndex in 0..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) {
+            media?.requestResync(screenIndex)
+        }
+    }
+
+    /**
+     * Stops media reassembly for a secondary screen that failed locally (e.g. MediaCodec or swapchain
+     * failure) and, when [notifyHost] is true, notifies the Mac via `SCREEN_STATUS` so it releases
+     * that virtual display, capture, encoder, and bitrate share.
+     */
+    fun dropSecondaryScreen(
+        screenIndex: Int,
+        reason: Int = ControlMessage.ScreenStatus.REASON_DECODER_FAILED,
+        notifyHost: Boolean = true,
+    ) {
+        if (screenIndex !in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) return
+        media?.dropSecondaryScreen(screenIndex)
+        if (!notifyHost) return
+        val st = stateCell.value
+        if ((st is SessionState.Streaming || st is SessionState.Reconnecting) && host?.supportsMultiScreen == true) {
+            control?.send(
+                ControlMessage.ScreenStatus(
+                    screenIndex = screenIndex,
+                    state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+                    reason = reason,
+                ),
+            )
+        }
     }
 
     /** Ends everything: STOP_STREAM (if streaming), BYE, close. Safe to call from any thread, repeatedly. */
@@ -548,6 +601,12 @@ class DreamaHostSession(
                 _status.value = m
                 listener.onStatus(m)
             }
+            is ControlMessage.ScreenStatus -> {
+                if (!m.isActive && m.screenIndex in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) {
+                    media?.dropSecondaryScreen(m.screenIndex)
+                }
+                listener.onScreenStatus(m)
+            }
             is ControlMessage.Bye -> {
                 log.info("host said BYE(${m.reason}): ${m.message.take(120)}")
                 end(if (m.reason == ByeReason.VERSION_MISMATCH) EndReason.VersionMismatch
@@ -600,7 +659,17 @@ class DreamaHostSession(
         private val streamInfo: StreamInfo,
     ) : Thread("dreama-media") {
         private val running = AtomicBoolean(true)
-        val resyncRequested = AtomicBoolean(false)
+        private val pendingResyncs = ConcurrentLinkedQueue<Int>()
+        private val pendingDrops = ConcurrentLinkedQueue<Int>()
+
+        fun requestResync(screenIndex: Int) {
+            pendingResyncs.offer(screenIndex)
+        }
+
+        fun dropSecondaryScreen(screenIndex: Int) {
+            pendingDrops.offer(screenIndex)
+        }
+
         private val receiver = MediaReceiver(config, object : MediaOutput {
             override fun sendDatagram(datagram: ByteArray) {
                 try {
@@ -612,6 +681,14 @@ class DreamaHostSession(
 
             override fun sendControlKeyframeRequest(lastGoodFrameId: Long, requestId: Long) {
                 control?.send(ControlMessage.RequestKeyframe(lastGoodFrameId, requestId))
+            }
+
+            override fun sendControlKeyframeRequestScreen(lastGoodFrameId: Long, requestId: Long, screenIndex: Int) {
+                if (screenIndex == 0) {
+                    control?.send(ControlMessage.RequestKeyframe(lastGoodFrameId, requestId))
+                } else {
+                    control?.send(ControlMessage.RequestKeyframeScreen(lastGoodFrameId, requestId, screenIndex))
+                }
             }
         }, object : MediaListener {
             override fun onVideoFrame(unit: VideoAccessUnit) = listener.onVideoFrame(unit)
@@ -651,7 +728,14 @@ class DreamaHostSession(
                         receiver.onDatagram(buf, 0, packet.length, clock.nowNs())
                     } catch (_: SocketTimeoutException) {
                     }
-                    if (resyncRequested.getAndSet(false)) receiver.requestResync()
+                    while (true) {
+                        val idx = pendingDrops.poll() ?: break
+                        receiver.dropSecondaryScreen(idx)
+                    }
+                    while (true) {
+                        val idx = pendingResyncs.poll() ?: break
+                        receiver.requestResync(idx)
+                    }
                     val now = clock.nowNs()
                     if (lastTick == Long.MIN_VALUE || now - lastTick >= 2 * NS_PER_MS) {
                         lastTick = now

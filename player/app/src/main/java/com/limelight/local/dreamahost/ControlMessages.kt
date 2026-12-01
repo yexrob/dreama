@@ -1,5 +1,51 @@
 package com.limelight.local.dreamahost
 
+/** One secondary screen entry inside STREAM_STARTED's trailing multi-screen block (v1.1). */
+data class ExtraScreenInfo(
+    val screenIndex: Int,
+    val created: Boolean,
+    val videoCodec: Int,
+    val fps: Int,
+    val width: Int,
+    val height: Int,
+    val displayWidth: Long,
+    val displayHeight: Long,
+) {
+    companion object {
+        const val FLAG_CREATED = 1
+        const val ENTRY_BYTES = 16
+        /** Hard per-axis pixel ceiling for secondary virtual displays (M2). */
+        const val MAX_DIM = 4096
+
+        /**
+         * Filters and sanitizes a peer-supplied STREAM_STARTED extra-screens list:
+         * - keeps only `created` entries with `screenIndex > 0` and positive dimensions
+         * - deduplicates by `screenIndex` (first entry wins)
+         * - clamps `width` and `height` to `1..MAX_DIM`
+         * - caps total entries to `min(maxRequested, maxRenderer)` (>= 0).
+         */
+        fun sanitizeActive(
+            extras: List<ExtraScreenInfo>,
+            maxRequested: Int,
+            maxRenderer: Int,
+        ): List<ExtraScreenInfo> {
+            val limit = minOf(maxRequested, maxRenderer).coerceAtLeast(0)
+            if (limit == 0 || extras.isEmpty()) return emptyList()
+            val seen = HashSet<Int>()
+            val out = ArrayList<ExtraScreenInfo>(minOf(extras.size, limit))
+            for (sc in extras) {
+                if (!sc.created || sc.screenIndex <= 0 || sc.width <= 0 || sc.height <= 0) continue
+                if (!seen.add(sc.screenIndex)) continue
+                val w = sc.width.coerceIn(1, MAX_DIM)
+                val h = sc.height.coerceIn(1, MAX_DIM)
+                out.add(if (w == sc.width && h == sc.height) sc else sc.copy(width = w, height = h))
+                if (out.size >= limit) break
+            }
+            return out
+        }
+    }
+}
+
 /**
  * Control-channel messages (spec "控制通道", "配对", "会话", "输入", "时钟同步").
  * Every message encodes to its payload only; [ControlCodec.frame] adds `u32 length + u8 type`.
@@ -29,11 +75,17 @@ sealed class ControlMessage {
         val hostId: String,
         val hostName: String,
         val hostVersion: String,
+        val minorVersion: Int = 0,
+        /** Protocol v1.1: Mac-reported max extra virtual screens (`0` = no fixed Mac cap / unavailable). */
+        val maxExtraScreens: Int = 0,
     ) : ControlMessage() {
         override val type get() = ControlType.HELLO_ACK
         override fun writePayload(w: ByteWriter) {
-            w.u32(DreamaProtocol.MAGIC).u16(version).u32(hostCaps).u8(if (paired) 1 else 0).u8(0)
+            w.u32(DreamaProtocol.MAGIC).u16(version).u32(hostCaps).u8(if (paired) 1 else 0).u8(minorVersion)
                 .string(hostId).string(hostName).string(hostVersion)
+            if (minorVersion >= 1 && DreamaCaps.has(hostCaps, DreamaCaps.HOST_MULTI_SCREEN)) {
+                w.u16(1).u8(maxExtraScreens)
+            }
         }
     }
 
@@ -104,12 +156,16 @@ sealed class ControlMessage {
         val depthFps: Int,
         val depthKind: Int,
         val depthCodec: Int,
+        val extraScreens: Int = 0,
+        val extraScreenFps: Int = 0,
+        val extraScreenFlags: Int = 0,
     ) : ControlMessage() {
         override val type get() = ControlType.START_STREAM
         override fun writePayload(w: ByteWriter) {
             w.u8(videoCodecs).u8(audioCodecs).u8(flags).u8(0)
                 .u16(maxWidth).u16(maxHeight).u16(fps).u32(maxBitrateKbps).u32(displayId)
-                .u16(depthWidth).u16(depthHeight).u16(depthFps).u8(depthKind).u8(depthCodec).u32(0)
+                .u16(depthWidth).u16(depthHeight).u16(depthFps).u8(depthKind).u8(depthCodec)
+                .u8(extraScreens).u8(extraScreenFps).u8(extraScreenFlags).u8(0)
         }
 
         companion object {
@@ -122,6 +178,7 @@ sealed class ControlMessage {
             const val FLAG_INPUT = 2
             const val FLAG_MUTE_HOST = 4
             const val FLAG_ALIGNED = 8
+            const val EXTRA_FLAG_NORMAL_RES = 1
         }
     }
 
@@ -146,23 +203,39 @@ sealed class ControlMessage {
         val depthKind: Int,
         val depthCodec: Int,
         val audioConfig: ByteArray,
+        val extraScreens: List<ExtraScreenInfo> = emptyList(),
     ) : ControlMessage() {
         init {
             require(mediaKey.size == DreamaProtocol.MEDIA_KEY_BYTES)
         }
         override val type get() = ControlType.STREAM_STARTED
         override fun writePayload(w: ByteWriter) {
+            val flags = if (extraScreens.isNotEmpty()) FLAG_HAS_EXTRA_SCREENS else 0
             w.u32(sessionId).u16(udpPort).raw(mediaKey).u8(videoCodec).u8(audioCodec)
                 .u16(width).u16(height).u16(fps).u32(initialBitrateKbps)
                 .u32(displayWidth).u32(displayHeight).u32(audioSampleRate)
-                .u8(audioChannels).u8(0).u16(audioFrameSamples)
+                .u8(audioChannels).u8(flags).u16(audioFrameSamples)
                 .u16(depthWidth).u16(depthHeight).u16(depthFps).u8(depthKind).u8(depthCodec)
                 .lengthPrefixed(audioConfig)
+            if (extraScreens.isNotEmpty()) {
+                val blockLen = 1 + extraScreens.size * ExtraScreenInfo.ENTRY_BYTES
+                w.u16(blockLen).u8(extraScreens.size)
+                for (s in extraScreens) {
+                    w.u8(s.screenIndex)
+                        .u8(if (s.created) ExtraScreenInfo.FLAG_CREATED else 0)
+                        .u8(s.videoCodec)
+                        .u8(s.fps)
+                        .u16(s.width)
+                        .u16(s.height)
+                        .u32(s.displayWidth)
+                        .u32(s.displayHeight)
+                }
+            }
         }
         // The media key must never reach a log line.
         override fun toString() =
             "StreamStarted(session=${java.lang.Long.toHexString(sessionId)}, port=$udpPort, video=$videoCodec, " +
-                "audio=$audioCodec, ${width}x$height@$fps, depth=${depthWidth}x$depthHeight)"
+                "audio=$audioCodec, ${width}x$height@$fps, depth=${depthWidth}x$depthHeight, extra=${extraScreens.size})"
 
         companion object {
             const val VIDEO_HEVC = 1
@@ -171,6 +244,7 @@ sealed class ControlMessage {
             const val AUDIO_OPUS = 1
             const val AUDIO_AAC_LC = 2
             const val AUDIO_AAC_ELD = 3
+            const val FLAG_HAS_EXTRA_SCREENS = 1
         }
     }
 
@@ -205,6 +279,39 @@ sealed class ControlMessage {
         override val type get() = ControlType.REQUEST_KEYFRAME
         override fun writePayload(w: ByteWriter) {
             w.u32(lastGoodFrameId).u32(requestId)
+        }
+    }
+
+    /** Reports a secondary screen becoming unavailable or active mid-session (v1.1, bidirectional). */
+    data class ScreenStatus(val screenIndex: Int, val state: Int, val reason: Int) : ControlMessage() {
+        override val type get() = ControlType.SCREEN_STATUS
+        override fun writePayload(w: ByteWriter) {
+            w.u8(screenIndex).u8(state).u8(reason)
+        }
+
+        val isActive get() = state == STATE_ACTIVE
+
+        companion object {
+            const val STATE_UNAVAILABLE = 0
+            const val STATE_ACTIVE = 1
+            const val REASON_DISPLAY_REMOVED = 0
+            const val REASON_CAPTURE_FAILED = 1
+            const val REASON_ENCODE_FAILED = 2
+            const val REASON_DECODER_FAILED = 3
+            const val REASON_SURFACE_FAILED = 4
+            const val REASON_OPTION_DISABLED = 5
+        }
+    }
+
+    /** Control-channel keyframe request targeting a specific screen index (v1.1). */
+    data class RequestKeyframeScreen(
+        val lastGoodFrameId: Long,
+        val requestId: Long,
+        val screenIndex: Int,
+    ) : ControlMessage() {
+        override val type get() = ControlType.REQUEST_KEYFRAME_SCREEN
+        override fun writePayload(w: ByteWriter) {
+            w.u32(lastGoodFrameId).u32(requestId).u8(screenIndex)
         }
     }
 
@@ -291,6 +398,14 @@ sealed class ControlMessage {
         }
     }
 
+    /** Absolute pointer move on a specific screen (0 = primary, 1..2 = virtual screens, v1.1). */
+    data class PointerMoveScreen(val screen: Int, val x: Int, val y: Int) : ControlMessage() {
+        override val type get() = ControlType.POINTER_MOVE_SCREEN
+        override fun writePayload(w: ByteWriter) {
+            w.u8(screen).u16(x).u16(y)
+        }
+    }
+
     data class Bye(val reason: Int, val message: String) : ControlMessage() {
         override val type get() = ControlType.BYE
         override fun writePayload(w: ByteWriter) {
@@ -320,6 +435,8 @@ object ControlType {
     const val STOP_STREAM = 0x12
     const val SET_STREAM_PARAMS = 0x14
     const val REQUEST_KEYFRAME = 0x15
+    const val SCREEN_STATUS = 0x16
+    const val REQUEST_KEYFRAME_SCREEN = 0x17
     const val PING = 0x20
     const val PONG = 0x21
     const val STATUS = 0x30
@@ -330,6 +447,7 @@ object ControlType {
     const val KEY = 0x44
     const val TEXT = 0x45
     const val MODIFIERS = 0x46
+    const val POINTER_MOVE_SCREEN = 0x47
     const val BYE = 0x7F
 }
 
@@ -385,6 +503,8 @@ object ControlCodec {
         ControlType.STOP_STREAM to 1,
         ControlType.SET_STREAM_PARAMS to 20,
         ControlType.REQUEST_KEYFRAME to 8,
+        ControlType.SCREEN_STATUS to 3,
+        ControlType.REQUEST_KEYFRAME_SCREEN to 9,
         ControlType.PING to 12,
         ControlType.PONG to 28,
         ControlType.STATUS to 16,
@@ -395,6 +515,7 @@ object ControlCodec {
         ControlType.KEY to 4,
         ControlType.TEXT to 2,
         ControlType.MODIFIERS to 1,
+        ControlType.POINTER_MOVE_SCREEN to 5,
         ControlType.BYE to 3,
     )
 
@@ -423,8 +544,22 @@ object ControlCodec {
                 val version = r.u16()
                 val caps = r.u32()
                 val paired = r.u8() == 1
-                r.u8()
-                ControlMessage.HelloAck(version, caps, paired, r.string(), r.string(), r.string())
+                val minorVersion = r.u8()
+                val hostId = r.string()
+                val hostName = r.string()
+                val hostVersion = r.string()
+                val maxExtra = if (minorVersion >= 1 && DreamaCaps.has(caps, DreamaCaps.HOST_MULTI_SCREEN)) {
+                    val extLen = r.u16()
+                    if (extLen < 1 || r.remaining < extLen) {
+                        throw ProtocolException("HELLO_ACK multiScreen extLen $extLen (remaining ${r.remaining})")
+                    }
+                    val v = r.u8()
+                    if (extLen > 1) r.skip(extLen - 1)
+                    v
+                } else {
+                    0
+                }
+                ControlMessage.HelloAck(version, caps, paired, hostId, hostName, hostVersion, minorVersion, maxExtra)
             }
             ControlType.PAIR_START -> ControlMessage.PairStart(r.string())
             ControlType.PAIR_READY -> ControlMessage.PairReady(r.u8(), r.u16())
@@ -436,10 +571,16 @@ object ControlCodec {
             ControlType.PAIR_RESULT -> ControlMessage.PairResult(r.u8(), r.u16())
             ControlType.START_STREAM -> {
                 val vc = r.u8(); val ac = r.u8(); val flags = r.u8(); r.u8()
+                val maxW = r.u16(); val maxH = r.u16(); val fps = r.u16()
+                val bitrate = r.u32(); val displayId = r.u32()
+                val depthW = r.u16(); val depthH = r.u16(); val depthFps = r.u16()
+                val depthKind = r.u8(); val depthCodec = r.u8()
+                val extraScreens = r.u8(); val extraScreenFps = r.u8(); val extraScreenFlags = r.u8(); r.u8()
                 ControlMessage.StartStream(
-                    vc, ac, flags, r.u16(), r.u16(), r.u16(), r.u32(), r.u32(),
-                    r.u16(), r.u16(), r.u16(), r.u8(), r.u8(),
-                ).also { r.u32() }
+                    vc, ac, flags, maxW, maxH, fps, bitrate, displayId,
+                    depthW, depthH, depthFps, depthKind, depthCodec,
+                    extraScreens, extraScreenFps, extraScreenFlags,
+                )
             }
             ControlType.STREAM_STARTED -> {
                 val sessionId = r.u32()
@@ -450,14 +591,44 @@ object ControlCodec {
                 val bitrate = r.u32()
                 val dw = r.u32(); val dh = r.u32()
                 val rate = r.u32()
-                val ch = r.u8(); r.u8()
+                val ch = r.u8(); val ssFlags = r.u8()
                 val frameSamples = r.u16()
                 val depthW = r.u16(); val depthH = r.u16(); val depthFps = r.u16()
                 val depthKind = r.u8(); val depthCodec = r.u8()
                 val config = r.lengthPrefixed()
+                val extras = if (ssFlags and ControlMessage.StreamStarted.FLAG_HAS_EXTRA_SCREENS != 0) {
+                    val blockLen = r.u16()
+                    if (blockLen < 1 || r.remaining < blockLen) {
+                        throw ProtocolException("STREAM_STARTED extra screens block $blockLen (remaining ${r.remaining})")
+                    }
+                    val blockStart = r.position
+                    val count = r.u8()
+                    val needed = 1 + count * ExtraScreenInfo.ENTRY_BYTES
+                    if (blockLen < needed) {
+                        throw ProtocolException("STREAM_STARTED extra screens block $blockLen < $needed")
+                    }
+                    val list = ArrayList<ExtraScreenInfo>(count)
+                    repeat(count) {
+                        val idx = r.u8()
+                        val sFlags = r.u8()
+                        val sCodec = r.u8()
+                        val sFps = r.u8()
+                        val sW = r.u16().coerceAtMost(ExtraScreenInfo.MAX_DIM)
+                        val sH = r.u16().coerceAtMost(ExtraScreenInfo.MAX_DIM)
+                        val sDw = r.u32()
+                        val sDh = r.u32()
+                        list.add(ExtraScreenInfo(idx, (sFlags and ExtraScreenInfo.FLAG_CREATED) != 0,
+                            sCodec, sFps, sW, sH, sDw, sDh))
+                    }
+                    val pad = blockLen - (r.position - blockStart)
+                    if (pad > 0) r.skip(pad)
+                    list
+                } else {
+                    emptyList()
+                }
                 ControlMessage.StreamStarted(
                     sessionId, port, key, vc, ac, w, h, fps, bitrate, dw, dh, rate, ch, frameSamples,
-                    depthW, depthH, depthFps, depthKind, depthCodec, config,
+                    depthW, depthH, depthFps, depthKind, depthCodec, config, extras,
                 )
             }
             ControlType.STOP_STREAM -> ControlMessage.StopStream(r.u8())
@@ -467,6 +638,8 @@ object ControlCodec {
                 ControlMessage.SetStreamParams(bitrate, fps, dfps, flags, r.f32(), r.f32())
             }
             ControlType.REQUEST_KEYFRAME -> ControlMessage.RequestKeyframe(r.u32(), r.u32())
+            ControlType.SCREEN_STATUS -> ControlMessage.ScreenStatus(r.u8(), r.u8(), r.u8())
+            ControlType.REQUEST_KEYFRAME_SCREEN -> ControlMessage.RequestKeyframeScreen(r.u32(), r.u32(), r.u8())
             ControlType.PING -> ControlMessage.Ping(r.u32(), r.u64())
             ControlType.PONG -> ControlMessage.Pong(r.u32(), r.u64(), r.u64(), r.u64())
             ControlType.STATUS -> {
@@ -480,6 +653,7 @@ object ControlCodec {
             ControlType.KEY -> ControlMessage.Key(r.u16(), r.u8() == 1, r.u8())
             ControlType.TEXT -> ControlMessage.Text(r.string(DreamaProtocol.MAX_TEXT_BYTES))
             ControlType.MODIFIERS -> ControlMessage.Modifiers(r.u8())
+            ControlType.POINTER_MOVE_SCREEN -> ControlMessage.PointerMoveScreen(r.u8(), r.u16(), r.u16())
             ControlType.BYE -> ControlMessage.Bye(r.u8(), r.string())
             else -> ControlMessage.Unknown(type, len)
         }

@@ -13,36 +13,40 @@ public struct FragmentHeader: Equatable, Sendable {
     public static let size = WireLimits.fragmentHeaderSize
     /// Byte offset of `frameFlags` inside the header (retransmits patch it in place).
     public static let frameFlagsOffset = 12
+    /// Byte offset of `screenIndex` inside the header (0 = primary, 1 = screen 2, 2 = screen 3).
+    public static let screenIndexOffset = 13
 
     public var streamSeq: UInt32
     public var frameId: UInt32
     public var fragIndex: UInt16
     public var fragCount: UInt16
     public var frameFlags: UInt8
+    public var screenIndex: UInt8
     public var captureTimeNs: UInt64
     public var hostDelayUs: UInt32
     public var frameSize: UInt32
 
     public init(streamSeq: UInt32, frameId: UInt32, fragIndex: UInt16, fragCount: UInt16, frameFlags: UInt8,
-                captureTimeNs: UInt64, hostDelayUs: UInt32, frameSize: UInt32) {
+                screenIndex: UInt8 = 0, captureTimeNs: UInt64, hostDelayUs: UInt32, frameSize: UInt32) {
         self.streamSeq = streamSeq; self.frameId = frameId; self.fragIndex = fragIndex; self.fragCount = fragCount
-        self.frameFlags = frameFlags; self.captureTimeNs = captureTimeNs; self.hostDelayUs = hostDelayUs
-        self.frameSize = frameSize
+        self.frameFlags = frameFlags; self.screenIndex = screenIndex; self.captureTimeNs = captureTimeNs
+        self.hostDelayUs = hostDelayUs; self.frameSize = frameSize
     }
 
     public var isKeyframe: Bool { frameFlags & FrameFlags.keyframe != 0 }
     public var isRetransmit: Bool { frameFlags & FrameFlags.retransmit != 0 }
 
     public func encode(into w: inout ByteWriter) {
-        w.u32(streamSeq); w.u32(frameId); w.u16(fragIndex); w.u16(fragCount); w.u8(frameFlags); w.u8(0); w.u16(0)
+        w.u32(streamSeq); w.u32(frameId); w.u16(fragIndex); w.u16(fragCount); w.u8(frameFlags); w.u8(screenIndex); w.u16(0)
         w.u64(captureTimeNs); w.u32(hostDelayUs); w.u32(frameSize)
     }
 
     public static func decode(_ r: inout ByteReader) throws -> FragmentHeader {
         let seq = try r.u32(), fid = try r.u32(), idx = try r.u16(), cnt = try r.u16(), flags = try r.u8()
-        _ = try r.u8(); _ = try r.u16()
+        let screen = try r.u8(); _ = try r.u16()
         return FragmentHeader(streamSeq: seq, frameId: fid, fragIndex: idx, fragCount: cnt, frameFlags: flags,
-                              captureTimeNs: try r.u64(), hostDelayUs: try r.u32(), frameSize: try r.u32())
+                              screenIndex: screen, captureTimeNs: try r.u64(), hostDelayUs: try r.u32(),
+                              frameSize: try r.u32())
     }
 
     /// Payload length every fragment except the last must have: ceil(frameSize / fragCount).
@@ -125,7 +129,7 @@ public struct UdpHello: Equatable, Sendable {
     }
 }
 
-/// `NACK` payload.
+/// `NACK` (0x11, screen 0) and `NACK_SCREEN` (0x15, per screen) payload.
 public struct NackPacket: Equatable, Sendable {
     public static let maxRanges = 64
     public struct Range: Equatable, Sendable {
@@ -136,14 +140,28 @@ public struct NackPacket: Equatable, Sendable {
 
     /// 1 video, 2 depth.
     public var stream: UInt8
+    /// 0 = primary, 1 = screen 2, 2 = screen 3.
+    public var screenIndex: UInt8
     public var ranges: [Range]
 
-    public init(stream: UInt8, ranges: [Range]) { self.stream = stream; self.ranges = ranges }
+    public init(stream: UInt8, screenIndex: UInt8 = 0, ranges: [Range]) {
+        self.stream = stream; self.screenIndex = screenIndex; self.ranges = ranges
+    }
 
+    /// v1 `NACK` (0x11) payload (screen 0).
     public func encoded() -> Data {
         let rs = ranges.prefix(Self.maxRanges)
         var w = ByteWriter(capacity: 2 + rs.count * 6)
         w.u8(stream); w.u8(UInt8(rs.count))
+        for r in rs { w.u32(r.firstSeq); w.u16(r.count) }
+        return w.data
+    }
+
+    /// v1.1 `NACK_SCREEN` (0x15) payload carrying `screenIndex`.
+    public func encodedWithScreen() -> Data {
+        let rs = ranges.prefix(Self.maxRanges)
+        var w = ByteWriter(capacity: 3 + rs.count * 6)
+        w.u8(stream); w.u8(screenIndex); w.u8(UInt8(rs.count))
         for r in rs { w.u32(r.firstSeq); w.u16(r.count) }
         return w.data
     }
@@ -155,11 +173,21 @@ public struct NackPacket: Equatable, Sendable {
         var ranges: [Range] = []
         ranges.reserveCapacity(count)
         for _ in 0..<count { ranges.append(Range(firstSeq: try r.u32(), count: try r.u16())) }
-        return NackPacket(stream: stream, ranges: ranges)
+        return NackPacket(stream: stream, screenIndex: 0, ranges: ranges)
+    }
+
+    public static func decodeWithScreen(_ payload: Data) throws -> NackPacket {
+        var r = ByteReader(payload)
+        let stream = try r.u8(), screen = try r.u8(), count = Int(try r.u8())
+        guard (1...maxRanges).contains(count) else { throw WireError.invalidField("nack count \(count)") }
+        var ranges: [Range] = []
+        ranges.reserveCapacity(count)
+        for _ in 0..<count { ranges.append(Range(firstSeq: try r.u32(), count: try r.u16())) }
+        return NackPacket(stream: stream, screenIndex: screen, ranges: ranges)
     }
 
     /// Coalesces sorted-or-not sequence numbers into NACK packets of at most 64 ranges each.
-    public static func make(stream: UInt8, seqs: [UInt32]) -> [NackPacket] {
+    public static func make(stream: UInt8, screenIndex: UInt8 = 0, seqs: [UInt32]) -> [NackPacket] {
         let sorted = Array(Set(seqs)).sorted()
         var ranges: [Range] = []
         var i = 0
@@ -174,7 +202,7 @@ public struct NackPacket: Equatable, Sendable {
         var start = 0
         while start < ranges.count {
             let end = min(start + maxRanges, ranges.count)
-            out.append(NackPacket(stream: stream, ranges: Array(ranges[start..<end])))
+            out.append(NackPacket(stream: stream, screenIndex: screenIndex, ranges: Array(ranges[start..<end])))
             start = end
         }
         return out

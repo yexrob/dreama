@@ -99,6 +99,111 @@ final class VectorTests: XCTestCase {
         XCTAssertNil(PairingPIN.parse("12345a"))
         XCTAssertNil(PairingPIN.parse("１２３４５６")) // full-width digits are not ASCII
     }
+
+    func testMultiScreenVectorsV1_1() throws {
+        // HELLO_ACK with multiScreen capability and maxExtraScreens=14
+        let helloAck = ControlMessage.helloAck(HelloAck(
+            version: 1, hostCaps: 0x0000_083f, paired: true, minorVersion: 1,
+            hostId: "h1", hostName: "Mac", hostVersion: "1.1", maxExtraScreens: 14
+        ))
+        let helloAckExpected = hex("""
+            00 00 00 1e 02
+            44 52 4d 48 00 01 00 00 08 3f 01 01
+            00 02 68 31 00 03 4d 61 63 00 03 31 2e 31
+            00 01 0e
+            """)
+        XCTAssertEqual(helloAck.encoded(), helloAckExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.helloAck, payload: helloAck.payload()), helloAck)
+
+        // START_STREAM with extraScreens=2, extraScreenFps=30, extraScreenFlags=0
+        let start = ControlMessage.startStream(StartStreamRequest(
+            videoCodecs: 0x01, audioCodecs: 0x01, flags: 0x03,
+            maxWidth: 1920, maxHeight: 1080, fps: 60, maxBitrateKbps: 40_000,
+            displayId: 0, depthWidth: 512, depthHeight: 288, depthFps: 30,
+            depthKind: 0, depthCodec: 1, extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 0
+        ))
+        let startExpected = hex("""
+            00 00 00 1f 10
+            01 01 03 00
+            07 80 04 38 00 3c
+            00 00 9c 40 00 00 00 00
+            02 00 01 20 00 1e 00 01
+            02 1e 00 00
+            """)
+        XCTAssertEqual(start.encoded(), startExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.startStream, payload: start.payload()), start)
+
+        // POINTER_MOVE_SCREEN (0x47): screen=1, x=32768, y=16384
+        let move = ControlMessage.input(.pointerMoveScreen(screen: 1, x: 32768, y: 16384))
+        XCTAssertEqual(move.encoded(), hex("00 00 00 06 47 01 80 00 40 00"))
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.pointerMoveScreen, payload: move.payload()), move)
+
+        // SCREEN_STATUS (0x16): Mac → headset (screen=2, state=0, reason=displayRemoved=0)
+        // and headset → Mac (screen=1, state=0, reason=decoderFailed=3)
+        let status = ControlMessage.screenStatus(ScreenStatus(screenIndex: 2, state: .unavailable, reason: .displayRemoved))
+        XCTAssertEqual(status.encoded(), hex("00 00 00 04 16 02 00 00"))
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenStatus, payload: status.payload()), status)
+
+        let clientDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 1, state: .unavailable, reason: .decoderFailed))
+        XCTAssertEqual(clientDrop.encoded(), hex("00 00 00 04 16 01 00 03"))
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenStatus, payload: clientDrop.payload()), clientDrop)
+
+        let surfaceDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 3, state: .unavailable, reason: .surfaceFailed))
+        XCTAssertEqual(surfaceDrop.encoded(), hex("00 00 00 04 16 03 00 04"))
+        let optionDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 1, state: .unavailable, reason: .optionDisabled))
+        XCTAssertEqual(optionDrop.encoded(), hex("00 00 00 04 16 01 00 05"))
+
+        // REQUEST_KEYFRAME_SCREEN (control 0x17) / KEYFRAME_REQUEST_SCREEN (media 0x16)
+        let kf = KeyframeRequest(lastGoodFrameId: 42, requestId: 7, screenIndex: 1)
+        XCTAssertEqual(ControlMessage.requestKeyframeScreen(kf).encoded(),
+                       hex("00 00 00 0a 17 00 00 00 2a 00 00 00 07 01"))
+        XCTAssertEqual(kf.encodedWithScreen(), hex("00 00 00 2a 00 00 00 07 01"))
+        XCTAssertEqual(try KeyframeRequest.decodeWithScreen(kf.encodedWithScreen()), kf)
+
+        // NACK_SCREEN (media 0x15): stream=1, screenIndex=1, count=1, firstSeq=10, n=2
+        let nack = NackPacket(stream: 1, screenIndex: 1, ranges: [.init(firstSeq: 10, count: 2)])
+        XCTAssertEqual(nack.encodedWithScreen(), hex("01 01 01 00 00 00 0a 00 02"))
+        XCTAssertEqual(try NackPacket.decodeWithScreen(nack.encodedWithScreen()), nack)
+
+        // VIDEO fragment header with screenIndex=1 (byte 13)
+        let fh = FragmentHeader(streamSeq: 1, frameId: 1, fragIndex: 0, fragCount: 1,
+                                frameFlags: FrameFlags.keyframe | FrameFlags.parameterSets, screenIndex: 1,
+                                captureTimeNs: 1_000_000_000, hostDelayUs: 1500, frameSize: 4)
+        let fp = FragmentPacket(header: fh, data: Data([0x00, 0x00, 0x00, 0x01]))
+        XCTAssertEqual(fp.encoded(), hex("""
+            00 00 00 01 00 00 00 01 00 00 00 01 05 01 00 00
+            00 00 00 00 3b 9a ca 00 00 00 05 dc 00 00 00 04
+            00 00 00 01
+            """))
+
+        // STREAM_STARTED trailing extra-screens block (flags byte 63 = 0x01)
+        let started = StreamStarted(
+            sessionId: 0x0102_0304, udpPort: 50000, mediaKey: Data((0..<32).map { UInt8($0) }),
+            setup: StreamSetup(
+                videoCodec: 1, audioCodec: 1, width: 1920, height: 1080, fps: 60,
+                initialBitrateKbps: 20_000, displayWidth: 1920, displayHeight: 1080,
+                audioSampleRate: 48_000, audioChannels: 2, audioFrameSamples: 480,
+                depthWidth: 0, depthHeight: 0, depthFps: 0, depthKind: 0, depthCodec: 0,
+                audioConfig: Data(),
+                extraScreens: [
+                    ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                                    width: 2560, height: 1440, displayWidth: 2560, displayHeight: 1440),
+                    ExtraScreenInfo(screenIndex: 2, created: false, videoCodec: 0, fps: 0,
+                                    width: 0, height: 0, displayWidth: 0, displayHeight: 0),
+                ]
+            )
+        )
+        let payload = ControlMessage.streamStarted(started).payload()
+        XCTAssertEqual(payload[63], StreamStarted.Flag.hasExtraScreens)
+        let expectedBlock = hex("""
+            00 21 02
+            01 01 01 1e 0a 00 05 a0 00 00 0a 00 00 00 05 a0
+            02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+            """)
+        XCTAssertEqual(payload.suffix(expectedBlock.count), expectedBlock)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.streamStarted, payload: payload),
+                       .streamStarted(started))
+    }
 }
 
 /// Raw DEFLATE (RFC 1951) decoding with the Compression framework (COMPRESSION_ZLIB is raw deflate).

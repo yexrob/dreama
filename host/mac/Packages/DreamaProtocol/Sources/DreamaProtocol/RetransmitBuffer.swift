@@ -18,6 +18,11 @@ public final class RetransmitBuffer {
         var lastResentNs: UInt64?
     }
 
+    private struct StreamKey: Hashable {
+        var stream: UInt8
+        var screenIndex: UInt8
+    }
+
     private struct Stream {
         var entries: [UInt32: Entry] = [:]
         var order: [(seq: UInt32, sentAt: UInt64)] = []
@@ -26,7 +31,7 @@ public final class RetransmitBuffer {
 
     public let retentionNs: UInt64
     public let maxEntriesPerStream: Int
-    private var streams: [UInt8: Stream] = [:]
+    private var streams: [StreamKey: Stream] = [:]
 
     public private(set) var retransmitCount: UInt64 = 0
 
@@ -35,11 +40,14 @@ public final class RetransmitBuffer {
         self.maxEntriesPerStream = maxEntriesPerStream
     }
 
-    public func count(stream: UInt8) -> Int { streams[stream]?.entries.count ?? 0 }
+    public func count(stream: UInt8, screenIndex: UInt8 = 0) -> Int {
+        streams[StreamKey(stream: stream, screenIndex: screenIndex)]?.entries.count ?? 0
+    }
 
     /// Records a fragment payload (fragment header + data, exactly as first sent).
-    public func store(stream: UInt8, seq: UInt32, frameId: UInt32, payload: Data, nowNs: UInt64) {
-        var s = streams[stream] ?? Stream()
+    public func store(stream: UInt8, screenIndex: UInt8 = 0, seq: UInt32, frameId: UInt32, payload: Data, nowNs: UInt64) {
+        let key = StreamKey(stream: stream, screenIndex: screenIndex)
+        var s = streams[key] ?? Stream()
         purge(&s, nowNs: nowNs)
         if s.entries.count >= maxEntriesPerStream, s.head < s.order.count {
             s.entries.removeValue(forKey: s.order[s.head].seq)
@@ -48,13 +56,14 @@ public final class RetransmitBuffer {
         s.entries[seq] = Entry(payload: payload, frameId: frameId, sentAtNs: nowNs, lastResentNs: nil)
         s.order.append((seq, nowNs))
         compact(&s)
-        streams[stream] = s
+        streams[key] = s
     }
 
     /// Returns patched payloads (retransmit flag set) for every requested fragment still retained and not
     /// re-sent within `max(10 ms, rtt)`. `minFrameId`: fragments of older frames are skipped (depth rule).
     public func retransmits(for nack: NackPacket, rttNs: UInt64, nowNs: UInt64, minFrameId: UInt32? = nil) -> [Data] {
-        guard var s = streams[nack.stream] else { return [] }
+        let key = StreamKey(stream: nack.stream, screenIndex: nack.screenIndex)
+        guard var s = streams[key] else { return [] }
         purge(&s, nowNs: nowNs)
         let interval = max(Self.minResendIntervalNs, rttNs)
         var out: [Data] = []
@@ -80,7 +89,7 @@ public final class RetransmitBuffer {
             }
         }
         retransmitCount &+= UInt64(out.count)
-        streams[nack.stream] = s
+        streams[key] = s
         return out
     }
 

@@ -190,4 +190,64 @@ class DreamaInputMapperTest {
         assertEquals(InputEvent.MOD_SHIFT, DreamaInputMapper.modifiersFromKeyboardPacket(1))
         assertEquals(InputEvent.MOD_CTRL, DreamaInputMapper.modifiersFromKeyboardPacket(2))
     }
+
+    @Test
+    fun multiScreenPointerUsesPointerAbsoluteScreenAndResetsAnchorOnSwitch() {
+        val m = mapper()
+        m.multiScreenActive = true
+        m.setScreenSize(1, 2560, 1440)
+        m.setScreenSize(2, 2560, 1440)
+
+        m.pointerMoveScreen(0, 0.5f, 0.5f)
+        assertEquals(listOf<InputEvent>(InputEvent.PointerAbsoluteScreen(0, 0.5f, 0.5f)), sent)
+
+        // Click on screen 0 engages post-click drift hold on screen 0...
+        now += 20 * NS_PER_MS
+        m.button(0, true)
+        // ...but switching immediately to screen 1 (even within coalesce window or small delta) sends right away.
+        now += 1 * NS_PER_MS
+        m.pointerMoveScreen(1, 0.5f, 0.5f)
+        assertEquals(InputEvent.PointerAbsoluteScreen(1, 0.5f, 0.5f), sent.last())
+
+        // Same screen within coalesce interval is coalesced.
+        now += 2 * NS_PER_MS
+        m.pointerMoveScreen(1, 0.6f, 0.4f)
+        assertEquals(InputEvent.PointerAbsoluteScreen(1, 0.5f, 0.5f), sent.last())
+        m.flush()
+        assertEquals(InputEvent.PointerAbsoluteScreen(1, 0.6f, 0.4f), sent.last())
+
+        // Moving to screen 2 sends screen 2 immediately.
+        now += 1 * NS_PER_MS
+        m.pointerMoveScreen(2, 0.25f, 0.75f)
+        assertEquals(InputEvent.PointerAbsoluteScreen(2, 0.25f, 0.75f), sent.last())
+
+        // High screen indices beyond 3 (e.g. screen 11 for a 12-screen setup) map cleanly.
+        m.setScreenSize(11, 1920, 1080)
+        now += 1 * NS_PER_MS
+        m.pointerMoveScreen(11, 0.4f, 0.6f)
+        assertEquals(InputEvent.PointerAbsoluteScreen(11, 0.4f, 0.6f), sent.last())
+
+        // Single-screen v1 fallback: when multiScreenActive is false, screen 0 uses PointerAbsolute.
+        m.multiScreenActive = false
+        now += 20 * NS_PER_MS
+        m.pointerMoveScreen(0, 0.3f, 0.3f)
+        assertEquals(InputEvent.PointerAbsolute(0.3f, 0.3f), sent.last())
+    }
+
+    @Test
+    fun settingsGateMultiScreenByHostCapability() {
+        val settings = DreamaHostSettings()
+        val v1Caps = DreamaCaps.bit(DreamaCaps.HOST_HEVC) or DreamaCaps.bit(DreamaCaps.HOST_INPUT)
+        val reqV1 = settings.toStartStreamRequest(DecoderSupport.ALL, v1Caps, extraScreens = 2, extraScreenFps = 60)
+        assertEquals(0, reqV1.extraScreens)
+        assertEquals(0, reqV1.extraScreenFps)
+        assertEquals(0, reqV1.extraScreenFlags)
+
+        val v11Caps = v1Caps or DreamaCaps.bit(DreamaCaps.HOST_MULTI_SCREEN)
+        val reqV11 = settings.toStartStreamRequest(DecoderSupport.ALL, v11Caps, extraScreens = 2, extraScreenFps = 60,
+            normalExtraResolution = true)
+        assertEquals(2, reqV11.extraScreens)
+        assertEquals(60, reqV11.extraScreenFps)
+        assertEquals(ControlMessage.StartStream.EXTRA_FLAG_NORMAL_RES, reqV11.extraScreenFlags)
+    }
 }

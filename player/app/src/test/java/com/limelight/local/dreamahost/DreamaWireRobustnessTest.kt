@@ -29,6 +29,9 @@ class DreamaWireRobustnessTest {
         ControlMessage.StopStream(3),
         ControlMessage.SetStreamParams(30000, 60, 30, 1, Float.NaN, 0.5f),
         ControlMessage.RequestKeyframe(41, 7),
+        ControlMessage.ScreenStatus(2, ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            ControlMessage.ScreenStatus.REASON_DISPLAY_REMOVED),
+        ControlMessage.RequestKeyframeScreen(41, 7, 1),
         ControlMessage.Ping(1, 2),
         ControlMessage.Pong(1, 2, 3, 4),
         ControlMessage.Status(0x1F, 20000, 600, 300, 42, 180),
@@ -39,6 +42,7 @@ class DreamaWireRobustnessTest {
         ControlMessage.Key(0x0D, true, 3),
         ControlMessage.Text("你好 world"),
         ControlMessage.Modifiers(9),
+        ControlMessage.PointerMoveScreen(1, 32768, 16384),
         ControlMessage.Bye(3, "protocol error"),
     )
 
@@ -359,6 +363,103 @@ class DreamaWireRobustnessTest {
         }
         assertTrue(MediaReceiver.maxDepthBytes(MediaReceiverConfig(1, key, 4096, 4096)) < 17 * 1024 * 1024)
         assertFalse(MediaReceiverConfig(1, key, 0, 0).hasDepth)
+    }
+
+    @Test
+    fun streamStartedExtraScreensBlockLengthIsValidated() {
+        val extras = listOf(
+            ExtraScreenInfo(1, true, 1, 30, 2560, 1440, 2560, 1440),
+        )
+        val msg = ControlMessage.StreamStarted(
+            1, 50000, ByteArray(32) { 1 }, 1, 1, 1920, 1080, 60, 20000, 1920, 1080, 48000, 2, 480,
+            0, 0, 0, 0, 0, byteArrayOf(), extras,
+        )
+        val framed = ControlCodec.frame(msg)
+        val payload = framed.copyOfRange(5, framed.size)
+        // Valid with extra trailing bytes after the declared block.
+        val withTrailing = payload + byteArrayOf(9, 9, 9, 9)
+        val dec = ControlCodec.decode(ControlType.STREAM_STARTED, withTrailing, 0, withTrailing.size) as ControlMessage.StreamStarted
+        assertEquals(extras, dec.extraScreens)
+        // Truncated inside the extra-screens block must throw.
+        val truncated = payload.copyOf(payload.size - 1)
+        expectProtocolError { ControlCodec.decode(ControlType.STREAM_STARTED, truncated, 0, truncated.size) }
+        // Declared blockLen too small for count=1 (needs 17, say 5) must throw.
+        val badBlockLen = payload.copyOf()
+        val blockLenOffset = payload.size - (2 + 1 + 16)
+        badBlockLen[blockLenOffset] = 0
+        badBlockLen[blockLenOffset + 1] = 5
+        expectProtocolError { ControlCodec.decode(ControlType.STREAM_STARTED, badBlockLen, 0, badBlockLen.size) }
+
+        // Arbitrary length list (11 extra screens -> 12 total screens) round-trips cleanly.
+        val eleven = (1..11).map { idx ->
+            ExtraScreenInfo(idx, created = idx <= 9, videoCodec = if (idx <= 9) 1 else 0,
+                fps = if (idx <= 9) 30 else 0, width = if (idx <= 9) 2560 else 0,
+                height = if (idx <= 9) 1440 else 0, displayWidth = if (idx <= 9) 2560 else 0,
+                displayHeight = if (idx <= 9) 1440 else 0)
+        }
+        val manyMsg = ControlMessage.StreamStarted(
+            1, 50000, ByteArray(32) { 1 }, 1, 1, 1920, 1080, 60, 20000, 1920, 1080, 48000, 2, 480,
+            0, 0, 0, 0, 0, byteArrayOf(), eleven,
+        )
+        val manyFrame = ControlCodec.frame(manyMsg)
+        val manyDec = ControlFrameDecoder().feed(manyFrame).single() as ControlMessage.StreamStarted
+        assertEquals(eleven, manyDec.extraScreens)
+    }
+
+    @Test
+    fun helloAckMultiScreenExtensionIsValidated() {
+        val ack = ControlMessage.HelloAck(
+            version = 1, hostCaps = DreamaCaps.bit(DreamaCaps.HOST_MULTI_SCREEN) or 0x3FL,
+            paired = true, hostId = "h1", hostName = "Mac", hostVersion = "1.1",
+            minorVersion = 1, maxExtraScreens = 15,
+        )
+        val framed = ControlCodec.frame(ack)
+        val payload = framed.copyOfRange(5, framed.size)
+        val dec = ControlCodec.decode(ControlType.HELLO_ACK, payload, 0, payload.size) as ControlMessage.HelloAck
+        assertEquals(15, dec.maxExtraScreens)
+        // Truncated extension block throws.
+        expectProtocolError { ControlCodec.decode(ControlType.HELLO_ACK, payload.copyOf(payload.size - 1), 0, payload.size - 1) }
+    }
+
+    @Test
+    fun streamStartedClampsExtraScreenDimsTo4096AndSanitizes() {
+        // Wire decoder clamps oversized extra screen dimensions to 4096 (M2).
+        val oversized = listOf(
+            ExtraScreenInfo(1, created = true, videoCodec = 1, fps = 30,
+                width = 8192, height = 65535, displayWidth = 8192, displayHeight = 65535),
+        )
+        val msg = ControlMessage.StreamStarted(
+            1, 50000, ByteArray(32) { 1 }, 1, 1, 1920, 1080, 60, 20000, 1920, 1080, 48000, 2, 480,
+            0, 0, 0, 0, 0, byteArrayOf(), oversized,
+        )
+        val dec = ControlFrameDecoder().feed(ControlCodec.frame(msg)).single() as ControlMessage.StreamStarted
+        assertEquals(1, dec.extraScreens.size)
+        assertEquals(ExtraScreenInfo.MAX_DIM, dec.extraScreens[0].width)
+        assertEquals(ExtraScreenInfo.MAX_DIM, dec.extraScreens[0].height)
+
+        // sanitizeActive drops screenIndex<=0, created=false, zero dims, duplicates, clamps 4096, and caps by min(req, renderer).
+        val dirty = listOf(
+            ExtraScreenInfo(0, created = true, videoCodec = 1, fps = 30, width = 1920, height = 1080, displayWidth = 1920, displayHeight = 1080),
+            ExtraScreenInfo(1, created = true, videoCodec = 1, fps = 30, width = 7680, height = 4320, displayWidth = 7680, displayHeight = 4320),
+            ExtraScreenInfo(1, created = true, videoCodec = 1, fps = 60, width = 1280, height = 720, displayWidth = 1280, displayHeight = 720), // duplicate
+            ExtraScreenInfo(2, created = false, videoCodec = 0, fps = 0, width = 0, height = 0, displayWidth = 0, displayHeight = 0),
+            ExtraScreenInfo(3, created = true, videoCodec = 1, fps = 30, width = 0, height = 1080, displayWidth = 0, displayHeight = 1080), // zero width
+            ExtraScreenInfo(4, created = true, videoCodec = 1, fps = 30, width = 2560, height = 1440, displayWidth = 2560, displayHeight = 1440),
+            ExtraScreenInfo(5, created = true, videoCodec = 1, fps = 30, width = 1920, height = 1080, displayWidth = 1920, displayHeight = 1080),
+        )
+        val cleaned = ExtraScreenInfo.sanitizeActive(dirty, maxRequested = 3, maxRenderer = 2)
+        assertEquals(2, cleaned.size)
+        assertEquals(1, cleaned[0].screenIndex)
+        assertEquals(4096, cleaned[0].width)
+        assertEquals(4096, cleaned[0].height)
+        assertEquals(30, cleaned[0].fps) // first entry won over duplicate
+        assertEquals(4, cleaned[1].screenIndex)
+        assertEquals(2560, cleaned[1].width)
+        assertEquals(1440, cleaned[1].height)
+
+        // Zero requested or zero renderer cap yields empty list.
+        assertTrue(ExtraScreenInfo.sanitizeActive(dirty, maxRequested = 0, maxRenderer = 15).isEmpty())
+        assertTrue(ExtraScreenInfo.sanitizeActive(dirty, maxRequested = 5, maxRenderer = 0).isEmpty())
     }
 
     private fun expectProtocolError(block: () -> Unit) {

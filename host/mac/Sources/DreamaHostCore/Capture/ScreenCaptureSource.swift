@@ -103,8 +103,21 @@ public final class ScreenCaptureSource: NSObject, CaptureSource, SCStreamOutput,
 
     private func open(_ request: CaptureRequest, generation: Int) async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == request.displayID }) else {
+            // A newly created CGVirtualDisplay can take a brief moment to appear in SCShareableContent.
+            var foundDisplay: SCDisplay?
+            for attempt in 0..<8 {
+                let stillCurrent: Bool = control.sync { self.generation == generation }
+                guard stillCurrent else { return }
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                if let d = content.displays.first(where: { $0.displayID == request.displayID }) {
+                    foundDisplay = d
+                    break
+                }
+                if attempt < 7 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            guard let display = foundDisplay else {
                 emit(.failed(.displayNotFound(request.displayID)), generation: generation)
                 return
             }

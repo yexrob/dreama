@@ -360,6 +360,20 @@ data class DreamaHostPaletteStrings(
     val depthSrcDevice: String = "本机模型",
     val depthSrcLoading: String = "本机模型加载中…",
     val depthSrcOff: String = "已关闭",
+    // Multi-screen virtual displays ("多屏")
+    val rowMultiScreen: String = "多屏",
+    val rowExtraScreenFps: String = "副屏帧率",
+    val multiScreenCountFmt: String = "%1\$d 屏",
+    val multiScreenFps30: String = "30 fps",
+    val multiScreenFps60: String = "60 fps",
+    val multiScreenApplying: String = "正在添加屏幕…",
+    val multiScreenUpdating: String = "正在调整屏幕…",
+    val multiScreenSoftHint: String = "屏幕较多时可能影响流畅度",
+    val multiScreenLimitHintFmt: String = "当前最多支持 %1\$d 屏（受 Mac 与头显上限限制）",
+    val multiScreenUnsupportedMac: String = "当前 Mac 端暂不支持多屏",
+    val multiScreenDisabledOnMac: String = "Mac 端未开启允许创建虚拟屏幕",
+    val multiScreenVirtualUnavailable: String = "当前 Mac 无法创建虚拟屏幕",
+    val multiScreenHeadsetLimit: String = "当前头显画面资源不足，暂不可添加更多屏幕",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -513,6 +527,8 @@ sealed class PaletteHover {
     data object ScreenMoreFooter : PaletteHover()
     /** The 「透视键盘区 ›」 link on the 屏幕 tab's first page footer (hidden without ALPHA_BLEND). */
     data object ScreenPtWinFooter : PaletteHover()
+    /** The 「多屏 ›」 link on the Dreama Host 屏幕 tab's first page footer. */
+    data object ScreenMultiScreenFooter : PaletteHover()
     data class Row(
         val index: Int,
         val chipIndex: Int = -1,
@@ -569,6 +585,10 @@ data class PaletteActionResult(
     val ptWindowToggleChanged: Boolean = false,
     /** Passthrough window edit command (XrShared.PT_WIN_EDIT_CMD_*). */
     val ptWindowEditCommand: Int = XrShared.PT_WIN_EDIT_CMD_NONE,
+    /** Dreama Host 「多屏」 screen count changed (triggers graceful stream restart). */
+    val multiScreenChanged: Boolean = false,
+    /** Dreama Host 「副屏帧率」 (30 / 60) changed (triggers graceful stream restart when multi-screen is active). */
+    val extraScreenFpsChanged: Boolean = false,
 )
 
 /**
@@ -624,8 +644,144 @@ class PaletteController @JvmOverloads constructor(
     val isDreamaHost: Boolean
         get() = sessionKind == PaletteSessionKind.DREAMA_HOST
 
+    /** True when the Dreama Host 「多屏」 page and footer link are offered (flat desktop mode). */
+    val canShowMultiScreen: Boolean
+        get() = isDreamaHost && !immersiveActive
+
+    fun isMultiScreenPage(page: Int): Boolean = canShowMultiScreen && page == SCREEN_PAGE_MULTI_SCREEN
+
+    val onMultiScreenPage: Boolean
+        get() = activeTab == XrShared.PALETTE_TAB_SCREEN && isMultiScreenPage(activePage)
+
+    /** Dynamic X bounds of the 「多屏 ›」 footer pill on 屏幕 tab page 0. */
+    fun screenMultiBtnX0(): Float = if (canShowPtWindow) SCREEN_MULTI_BTN_X0 else SCREEN_MULTI_BTN_NO_PT_X0
+    fun screenMultiBtnX1(): Float = if (canShowPtWindow) SCREEN_MULTI_BTN_X1 else SCREEN_MULTI_BTN_NO_PT_X1
+
     /** Localized strings for Dreama Host streaming rows/tabs (mirrors [immersiveStrings]). */
     var hostStrings: DreamaHostPaletteStrings = DreamaHostPaletteStrings()
+
+    // Dreama Host multi-screen state (unused in LOCAL_FILE sessions)
+    var hostMultiScreenCount: Int = DreamaHostPaletteStore.DEFAULT_MULTI_SCREEN_COUNT
+        private set
+    var hostExtraScreenFps: Int = DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS
+        private set
+    var hostMultiScreenSupportedByMac: Boolean = false
+        private set
+    var hostMacMaxExtraScreens: Int = 0
+        private set
+    var hostHeadsetMaxExtraScreens: Int = XrShared.XR_MAX_EXTRA_SCREENS
+        private set
+    var hostMultiScreenApplying: Boolean = false
+        private set
+    var hostMultiScreenAdding: Boolean = true
+        private set
+    var hostMultiScreenDisabledReasonOverride: String? = null
+        private set
+
+    /** Effective runtime upper bound on total screens = min(Mac max, headset swapchain budget max). */
+    val hostMultiScreenMaxTotal: Int
+        get() = DreamaHostPaletteStore.effectiveMaxTotalScreens(
+            macSupportsMultiScreen = hostMultiScreenSupportedByMac,
+            macMaxExtraScreens = hostMacMaxExtraScreens,
+            headsetMaxExtraScreens = hostHeadsetMaxExtraScreens,
+        )
+
+    /** Currently selected total screen count clamped to the live runtime max. */
+    val hostMultiScreenDisplayCount: Int
+        get() = hostMultiScreenCount.coerceIn(1, hostMultiScreenMaxTotal)
+
+    /** Why 「多屏」 is greyed out right now, or null when adjustable. */
+    val hostMultiScreenDisabledMessage: String?
+        get() = when {
+            !hostMultiScreenSupportedByMac ->
+                hostMultiScreenDisabledReasonOverride ?: hostStrings.multiScreenUnsupportedMac
+            hostMacMaxExtraScreens <= 0 ->
+                hostMultiScreenDisabledReasonOverride ?: hostStrings.multiScreenDisabledOnMac
+            hostHeadsetMaxExtraScreens <= 0 -> hostStrings.multiScreenHeadsetLimit
+            else -> null
+        }
+
+    /** Soft smoothness hint shown whenever the user selects more than 3 total screens. */
+    val hostMultiScreenShowSoftHint: Boolean
+        get() = hostMultiScreenDisabledMessage == null &&
+            hostMultiScreenDisplayCount > DreamaHostPaletteStore.SOFT_HINT_SCREEN_THRESHOLD
+
+    fun syncHostMultiScreenCaps(
+        macSupported: Boolean,
+        macMaxExtra: Int,
+        headsetMaxExtra: Int,
+        disabledReason: String? = null,
+    ) {
+        hostMultiScreenSupportedByMac = macSupported
+        hostMacMaxExtraScreens = macMaxExtra.coerceAtLeast(0)
+        hostHeadsetMaxExtraScreens = headsetMaxExtra.coerceAtLeast(0)
+        hostMultiScreenDisabledReasonOverride = disabledReason
+    }
+
+    fun setHostMultiScreenApplying(applying: Boolean, adding: Boolean = true) {
+        hostMultiScreenApplying = applying
+        hostMultiScreenAdding = adding
+    }
+
+    fun formatMultiScreenCount(): String =
+        String.format(Locale.CHINA, hostStrings.multiScreenCountFmt, hostMultiScreenDisplayCount)
+
+    fun formatMultiScreenLimitHint(): String =
+        String.format(Locale.CHINA, hostStrings.multiScreenLimitHintFmt, hostMultiScreenMaxTotal)
+
+    /** Sets desired total screen count (clamped to runtime 1..min(Mac, headset)) and persists it. */
+    fun setHostMultiScreenCount(count: Int): PaletteActionResult {
+        if (!canShowMultiScreen || hostMultiScreenDisabledMessage != null) {
+            return PaletteActionResult()
+        }
+        val maxTotal = hostMultiScreenMaxTotal
+        val cur = hostMultiScreenDisplayCount
+        val target = count.coerceIn(1, maxTotal)
+        if (target == cur && hostMultiScreenCount == target) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
+        hostMultiScreenAdding = target > cur
+        hostMultiScreenCount = target
+        return PaletteActionResult(
+            changed = true,
+            multiScreenChanged = true,
+            saveGlobalSettings = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
+    }
+
+    fun stepHostMultiScreenCount(steps: Int): PaletteActionResult {
+        if (steps == 0) return PaletteActionResult()
+        if (!canShowMultiScreen || hostMultiScreenDisabledMessage != null) {
+            return PaletteActionResult()
+        }
+        val maxTotal = hostMultiScreenMaxTotal
+        val cur = hostMultiScreenDisplayCount
+        val target = (cur + steps).coerceIn(1, maxTotal)
+        if (target == cur) {
+            return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        }
+        return setHostMultiScreenCount(target)
+    }
+
+    fun setHostExtraScreenFps(fps: Int): PaletteActionResult {
+        if (!canShowMultiScreen || hostMultiScreenDisabledMessage != null) {
+            return PaletteActionResult()
+        }
+        val target = DreamaHostPaletteStore.sanitizeExtraScreenFps(fps)
+        if (target == hostExtraScreenFps) {
+            return PaletteActionResult()
+        }
+        hostExtraScreenFps = target
+        return PaletteActionResult(
+            changed = true,
+            extraScreenFpsChanged = true,
+            saveGlobalSettings = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
+    }
 
     // Dreama Host live state (unused in LOCAL_FILE sessions)
     var hostRoomEnvId: Int = PreferenceConfiguration.VR_ENV_HOME_THEATER
@@ -1311,7 +1467,8 @@ class PaletteController @JvmOverloads constructor(
      * True for the 「手模式」 page's last row, "‹ 返回" to the first page of the 屏幕 tab (round
      * the viewer the 舒适 tab).
      */
-    private fun isScreenBackRow(row: Int): Boolean = (onHandModePage || onPtWindowPage) && row == 3
+    private fun isScreenBackRow(row: Int): Boolean =
+        (onHandModePage || onPtWindowPage || onMultiScreenPage) && row == 3
 
     /** Page a click on subtitle-tab nav row [row] leads to, or -1 when the row is not a live nav row. */
     private fun subtitleNavTarget(row: Int, splitSide: Int): Int {
@@ -1463,6 +1620,8 @@ class PaletteController @JvmOverloads constructor(
         )
         hostDepthAlign = depthAlign
         hostStatsOverlay = statsOverlay
+        hostMultiScreenCount = ui.multiScreenCount.coerceIn(1, DreamaHostPaletteStore.MAX_STORED_SCREENS)
+        hostExtraScreenFps = DreamaHostPaletteStore.sanitizeExtraScreenFps(ui.extraScreenFps)
     }
 
     /** Updates live read-only depth-source and connection telemetry shown in Dreama Host tabs 0 & 3. */
@@ -1498,6 +1657,8 @@ class PaletteController @JvmOverloads constructor(
         pictureGamma = hostPictureGamma,
         pictureSaturation = hostPictureSaturation,
         paletteOnRightHand = global.paletteOnRightHand,
+        multiScreenCount = hostMultiScreenCount,
+        extraScreenFps = hostExtraScreenFps,
     )
 
     /** Picture comfort grade array in `XrShared.PICTURE_*` order for `XrRenderer.setPicture`. */
@@ -1785,6 +1946,9 @@ class PaletteController @JvmOverloads constructor(
                     row == SCREEN_HAND_MODE_ROW || row == HOST_SCREEN_ROOM_ROW
                 } else if (isPtWindowPage(page)) {
                     row == SCREEN_PT_WIN_TOGGLE_ROW
+                } else if (isMultiScreenPage(page)) {
+                    hostMultiScreenDisabledMessage == null &&
+                        (row == SCREEN_MULTI_COUNT_ROW || row == SCREEN_MULTI_FPS_ROW)
                 } else when (row) {
                     0 -> screenSizeDisabledMessage == null
                     1 -> screenDistDisabledMessage == null
@@ -1883,6 +2047,14 @@ class PaletteController @JvmOverloads constructor(
                     }
                 } else if (isPtWindowPage(page)) {
                     row == SCREEN_PT_WIN_TOGGLE_ROW && ptWindowEnabled
+                } else if (isMultiScreenPage(page)) {
+                    when (row) {
+                        SCREEN_MULTI_COUNT_ROW -> hostMultiScreenDisabledMessage == null &&
+                            hostMultiScreenDisplayCount > 1
+                        SCREEN_MULTI_FPS_ROW -> hostMultiScreenDisabledMessage == null &&
+                            hostExtraScreenFps != DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS
+                        else -> false
+                    }
                 } else when (row) {
                     0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
                     1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
@@ -2034,17 +2206,25 @@ class PaletteController @JvmOverloads constructor(
     fun stepPage(dir: Int): PaletteActionResult {
         if (dir == 0) return PaletteActionResult()
         if (activeTab == XrShared.PALETTE_TAB_SCREEN) {
-            val last = when {
-                immersiveActive -> COMFORT_PAGE_HAND_MODE
-                alphaBlendSupported -> SCREEN_PAGE_PT_WINDOW
-                else -> SCREEN_PAGE_HAND_MODE
+            if (immersiveActive) {
+                val cur = activePage
+                val target = (cur + if (dir < 0) 1 else -1).coerceIn(0, COMFORT_PAGE_HAND_MODE)
+                if (target == cur) {
+                    return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                }
+                return setScreenPage(target)
             }
-            val cur = activePage
-            val target = (cur + if (dir < 0) 1 else -1).coerceIn(0, last)
-            if (target == cur) {
+            val pages = ArrayList<Int>(4)
+            pages.add(0)
+            pages.add(SCREEN_PAGE_HAND_MODE)
+            if (canShowPtWindow) pages.add(SCREEN_PAGE_PT_WINDOW)
+            if (canShowMultiScreen) pages.add(SCREEN_PAGE_MULTI_SCREEN)
+            val idx = pages.indexOf(activePage).let { if (it >= 0) it else 0 }
+            val nextIdx = (idx + if (dir < 0) 1 else -1).coerceIn(0, pages.lastIndex)
+            if (nextIdx == idx) {
                 return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
             }
-            return setScreenPage(target)
+            return setScreenPage(pages[nextIdx])
         }
         if (isDreamaHost) {
             // Only the 屏幕 tab has a second page (手模式 & 影院房间) in Dreama Host.
@@ -2244,7 +2424,7 @@ class PaletteController @JvmOverloads constructor(
         ) {
             return PaletteHover.StoragePermAction
         }
-        // 屏幕 tab page 0: 「透视键盘区 ›」 (when ALPHA_BLEND available) and 「手模式 ›」 links
+        // 屏幕 tab page 0: 「多屏 ›」 (Dreama Host), 「透视键盘区 ›」 (ALPHA_BLEND), and 「手模式 ›」 links
         if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 &&
             py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1
         ) {
@@ -2253,6 +2433,9 @@ class PaletteController @JvmOverloads constructor(
             }
             if (canShowPtWindow && px >= SCREEN_PT_WIN_BTN_X0 && px <= SCREEN_PT_WIN_BTN_X1) {
                 return PaletteHover.ScreenPtWinFooter
+            }
+            if (canShowMultiScreen && px >= screenMultiBtnX0() && px <= screenMultiBtnX1()) {
+                return PaletteHover.ScreenMultiScreenFooter
             }
         }
         // Rows 0..3
@@ -2457,6 +2640,13 @@ class PaletteController @JvmOverloads constructor(
                 PaletteActionResult()
             }
         }
+        PaletteHover.ScreenMultiScreenFooter -> {
+            if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 && canShowMultiScreen) {
+                setScreenPage(SCREEN_PAGE_MULTI_SCREEN)
+            } else {
+                PaletteActionResult()
+            }
+        }
         is PaletteHover.Row -> {
             val row = target.index
             val page = activePage
@@ -2562,6 +2752,13 @@ class PaletteController @JvmOverloads constructor(
                 } else if (onPtWindowPage) {
                     if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(chipIdx == 0)
                     else PaletteActionResult()
+                } else if (onMultiScreenPage) {
+                    if (row == SCREEN_MULTI_FPS_ROW) {
+                        setHostExtraScreenFps(
+                            if (chipIdx == 1) DreamaHostPaletteStore.EXTRA_SCREEN_FPS_HIGH
+                            else DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS,
+                        )
+                    } else PaletteActionResult()
                 } else if (row == 3) {
                     setEnvironment(PaletteEnvironment.fromOrdinal(chipIdx))
                 } else {
@@ -2689,6 +2886,21 @@ class PaletteController @JvmOverloads constructor(
                         val res = setPassthroughWindowEnabled(wantOn)
                         if (res.changed) res else PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                     } else PaletteActionResult()
+                } else if (onMultiScreenPage) {
+                    when (row) {
+                        SCREEN_MULTI_COUNT_ROW -> stepHostMultiScreenCount(steps)
+                        SCREEN_MULTI_FPS_ROW -> {
+                            val want60 = steps > 0
+                            val targetFps = if (want60) DreamaHostPaletteStore.EXTRA_SCREEN_FPS_HIGH
+                                else DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS
+                            if (targetFps == hostExtraScreenFps) {
+                                PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                            } else {
+                                setHostExtraScreenFps(targetFps)
+                            }
+                        }
+                        else -> PaletteActionResult()
+                    }
                 } else when (row) {
                     0 -> stepScreenFov(steps)
                     1 -> stepScreenDist(steps)
@@ -2878,7 +3090,7 @@ class PaletteController @JvmOverloads constructor(
                     setHostConvergence(pct)
                 } else PaletteActionResult()
                 XrShared.PALETTE_TAB_DANMAKU -> setHostPictureNormalized(row, sliderFrac(localX))
-                XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) PaletteActionResult() else {
+                XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage || onPtWindowPage || onMultiScreenPage) PaletteActionResult() else {
                     val frac = if (row == 1) floatSliderFrac(localX) else sliderFrac(localX)
                     when (row) {
                         0 -> dragScreenSize(frac)
@@ -2994,6 +3206,12 @@ class PaletteController @JvmOverloads constructor(
                 } else if (onPtWindowPage) {
                     if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(false)
                     else PaletteActionResult()
+                } else if (onMultiScreenPage) {
+                    when (row) {
+                        SCREEN_MULTI_COUNT_ROW -> setHostMultiScreenCount(DreamaHostPaletteStore.DEFAULT_MULTI_SCREEN_COUNT)
+                        SCREEN_MULTI_FPS_ROW -> setHostExtraScreenFps(DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS)
+                        else -> PaletteActionResult()
+                    }
                 } else when (row) {
                     0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
                     1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
@@ -4181,6 +4399,7 @@ class PaletteController @JvmOverloads constructor(
             PaletteHover.StoragePermAction -> mixInt(5)
             PaletteHover.ScreenMoreFooter -> mixInt(6)
             PaletteHover.ScreenPtWinFooter -> mixInt(7)
+            PaletteHover.ScreenMultiScreenFooter -> mixInt(8)
         }
 
         if (isDreamaHost) {
@@ -4202,6 +4421,14 @@ class PaletteController @JvmOverloads constructor(
                     mixInt(global.screenCurvaturePct)
                     mixBool(global.screenGiant)
                     mixInt(global.environment.ordinal)
+                    mixInt(hostMultiScreenCount)
+                    mixInt(hostExtraScreenFps)
+                    mixBool(hostMultiScreenSupportedByMac)
+                    mixInt(hostMacMaxExtraScreens)
+                    mixInt(hostHeadsetMaxExtraScreens)
+                    mixBool(hostMultiScreenApplying)
+                    mixBool(hostMultiScreenAdding)
+                    mixInt(hostMultiScreenDisabledReasonOverride?.hashCode() ?: 0)
                 }
                 XrShared.PALETTE_TAB_DANMAKU -> { // 舒适
                     mixInt(hostPictureBrightness)
@@ -4337,6 +4564,12 @@ class PaletteController @JvmOverloads constructor(
                     else RowControlKind.NONE
                 } else if (isPtWindowPage(page)) {
                     if (row == SCREEN_PT_WIN_TOGGLE_ROW) RowControlKind.CHIPS else RowControlKind.NONE
+                } else if (isMultiScreenPage(page)) {
+                    when (row) {
+                        SCREEN_MULTI_COUNT_ROW -> if (hostMultiScreenDisabledMessage == null) RowControlKind.STEPPER else RowControlKind.NONE
+                        SCREEN_MULTI_FPS_ROW -> if (hostMultiScreenDisabledMessage == null) RowControlKind.CHIPS else RowControlKind.NONE
+                        else -> RowControlKind.NONE
+                    }
                 } else when (row) {
                     0, 2 -> RowControlKind.SLIDER
                     1 -> RowControlKind.FLOAT_SLIDER
@@ -4430,6 +4663,8 @@ class PaletteController @JvmOverloads constructor(
                     }
                 } else if (isPtWindowPage(page)) {
                     if (row == SCREEN_PT_WIN_TOGGLE_ROW) 2 else 0
+                } else if (isMultiScreenPage(page)) {
+                    if (row == SCREEN_MULTI_FPS_ROW && hostMultiScreenDisabledMessage == null) 2 else 0
                 } else if (row == 3) 4 else 0
                 XrShared.PALETTE_TAB_SUBTITLE -> if (row == 0 || row == 1) 2 else 0
                 else -> 0
@@ -4557,7 +4792,11 @@ class PaletteController @JvmOverloads constructor(
         const val SUB_MORE_FOOTER_Y1 = 764f
         const val STORAGE_PERM_BTN_X0 = 804f
         const val STORAGE_PERM_BTN_X1 = 984f
-        // 屏幕 tab page 0: 「透视键盘区 ›」 and 「手模式 ›」 footer links
+        // 屏幕 tab page 0: 「多屏 ›」 (Dreama Host), 「透视键盘区 ›」, and 「手模式 ›」 footer links
+        const val SCREEN_MULTI_BTN_X0 = 408f
+        const val SCREEN_MULTI_BTN_X1 = 552f
+        const val SCREEN_MULTI_BTN_NO_PT_X0 = 648f
+        const val SCREEN_MULTI_BTN_NO_PT_X1 = 792f
         const val SCREEN_PT_WIN_BTN_X0 = 564f
         const val SCREEN_PT_WIN_BTN_X1 = 792f
         const val SCREEN_MORE_BTN_X0 = 804f
@@ -4569,6 +4808,11 @@ class PaletteController @JvmOverloads constructor(
         const val SCREEN_PAGE_PT_WINDOW = 2
         const val SCREEN_PT_WIN_TOGGLE_ROW = 0
         const val SCREEN_PT_WIN_ACTION_ROW = 1
+        /** Dreama Host 屏幕 tab's multi-screen virtual displays page (「多屏」). */
+        const val SCREEN_PAGE_MULTI_SCREEN = 3
+        const val SCREEN_MULTI_COUNT_ROW = 0
+        const val SCREEN_MULTI_FPS_ROW = 1
+        const val SCREEN_MULTI_INFO_ROW = 2
         /** Dreama Host 屏幕 page 1 row 2: 「影院房间」 (家庭影院 / 巨幕影厅 / 霓虹空间). */
         const val HOST_SCREEN_ROOM_ROW = 2
         /** Dreama Host 串流 tab row 3: full-width 「断开连接」 action button. */
@@ -4668,6 +4912,8 @@ class PaletteController @JvmOverloads constructor(
                 } else {
                     a.ptWindowEditCommand
                 },
+                multiScreenChanged = a.multiScreenChanged || b.multiScreenChanged,
+                extraScreenFpsChanged = a.extraScreenFpsChanged || b.extraScreenFpsChanged,
             )
     }
 }

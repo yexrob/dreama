@@ -16,6 +16,8 @@ import com.limelight.local.dreamahost.VideoAccessUnit
 import com.limelight.local.dreamahost.VideoFrameLog
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -24,38 +26,42 @@ import kotlin.concurrent.withLock
  * The Mac's picture: Annex B access units into a MediaCodec decoder that draws into the renderer's input
  * surface.
  *
- * - The codec runs asynchronously; its callbacks live on their own thread. [feed] is called on the session's
- *   media thread and never waits: it takes an input buffer the codec has already offered, or drops the
- *   frame, waits for the next keyframe and asks for one ([onNeedKeyframe]).
+ * - The codec is created, configured, and started asynchronously on its own [callbackThread] ([handler]),
+ *   buffering initial units until buffers arrive so [feed] on the shared `dreama-media` thread never stalls
+ *   primary video reassembly (M7).
  * - The decoder is (re)started from the parameter sets of an IDR frame, so a size or codec change restarts it.
  * - Every frame gets presentationTimeUs from [ptsMap]; the output side tells the renderer that time just
  *   before releasing the buffer to the surface, so the render thread maps the latched picture back to its
  *   frameId exactly (FrameMetadataMatcher pass 2: surface timestamp = pts × 1000).
  */
 class HostVideoDecoder(
-    private val surface: Surface,
+    internal val surface: Surface,
     private val hevc: Boolean,
     private val ptsMap: FramePtsMap,
     private val frames: VideoFrameLog,
     private val onFrameShown: (presentationTimeUs: Long, releaseNs: Long) -> Unit,
     private val onNeedKeyframe: () -> Unit,
     private val onPictureSize: (Int, Int) -> Unit = { _, _ -> },
+    private val tagLabel: String = "primary",
+    private val onStartFailed: ((Exception) -> Unit)? = null,
 ) {
     private val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-    private val callbackThread = HandlerThread("dreama-host-decode").apply { start() }
+    private val callbackThread = HandlerThread("dreama-host-decode-$tagLabel").apply { start() }
     private val handler = Handler(callbackThread.looper)
     private val lock = ReentrantLock()
 
     // Under lock
     private var codec: MediaCodec? = null
     private var config: AnnexB.ParameterSets? = null
+    /** Non-zero while [handler] is asynchronously creating/starting this generation's MediaCodec. */
+    private var startingGeneration = 0
     @Volatile private var generation = 0
     private var restarts = 0
     @Volatile private var closed = false
 
     // Input buffer indices of the current codec only; an index never carries over to a restarted codec.
     private val freeInputs = CodecInputSlots()
-    // Under lock: units held while a just-started codec has no input buffer yet
+    // Under lock: units held while a codec is starting asynchronously or has not offered input buffers yet
     private val starting = ArrayDeque<VideoAccessUnit>()
     private var startedAtFrames = -1L
     @Volatile private var failedGeneration = -1
@@ -72,66 +78,90 @@ class HostVideoDecoder(
 
     fun setStreamSize(w: Int, h: Int) {
         if (w > 0 && h > 0) {
-            width = w
-            height = h
+            lock.withLock {
+                width = w
+                height = h
+            }
         }
     }
 
-    /** Media thread: one access unit. Never waits for the codec. */
+    /** Media thread: one access unit. Never waits for MediaCodec creation, configure, or buffers. */
     fun feed(unit: VideoAccessUnit) {
         if (closed) return
+        var fatalError: Exception? = null
         lock.withLock {
             if (closed) return
-            if (failedGeneration == generation && codec != null) failedLocked("codec", failedError)
-            if (unit.keyframe && unit.hasParameterSets) {
+            if (failedGeneration == generation && codec != null) {
+                fatalError = failedLocked("codec", failedError)
+            }
+            if (fatalError == null && unit.keyframe && unit.hasParameterSets) {
                 val ps = AnnexB.parameterSets(unit.data, hevc)
-                if (ps != null && (codec == null || !ps.sameAs(config))) {
+                val activeOrStarting = codec != null || startingGeneration == generation
+                if (ps != null && (!activeOrStarting || !ps.sameAs(config))) {
                     stopLocked()
                     restarts = 0
-                    startLocked(ps)
+                    scheduleStartLocked(ps)
                 }
             }
-            val mc = codec
-            if (mc == null) {
-                dropped.incrementAndGet()
-                return
-            }
-            if (needKeyframe && !unit.keyframe && starting.isEmpty()) {
-                dropped.incrementAndGet()
-                return
-            }
-            // Just after a start the codec has not offered its input buffers yet: hold the first few units
-            // (the keyframe that started it and what follows) instead of dropping them.
-            if (starting.isNotEmpty() || (freeInputs.isEmpty() && startedAtFrames == queued.get())) {
-                if (starting.size >= START_HOLD) {
-                    starting.clear()
-                    dropLocked(unit)
+            if (fatalError == null) {
+                val mc = codec
+                if (mc == null) {
+                    if (startingGeneration == generation) {
+                        // Codec is starting asynchronously on callbackThread: buffer units until ready.
+                        if (starting.size >= START_HOLD) {
+                            starting.clear()
+                            dropLocked(unit)
+                        } else {
+                            starting.addLast(unit)
+                        }
+                    } else {
+                        dropped.incrementAndGet()
+                    }
                     return
                 }
-                starting.addLast(unit)
-                while (starting.isNotEmpty() && freeInputs.isNotEmpty()) {
-                    if (!queueLocked(mc, starting.removeFirst())) {
+                if (needKeyframe && !unit.keyframe && starting.isEmpty()) {
+                    dropped.incrementAndGet()
+                    return
+                }
+                // Just after a start the codec has not offered its input buffers yet: hold the first few units
+                // (the keyframe that started it and what follows) instead of dropping them.
+                if (starting.isNotEmpty() || (freeInputs.isEmpty() && startedAtFrames == queued.get())) {
+                    if (starting.size >= START_HOLD) {
                         starting.clear()
+                        dropLocked(unit)
                         return
                     }
+                    starting.addLast(unit)
+                    while (starting.isNotEmpty() && freeInputs.isNotEmpty()) {
+                        val err = queueLocked(mc, starting.removeFirst())
+                        if (err != null) {
+                            starting.clear()
+                            fatalError = err
+                            break
+                        }
+                    }
+                } else {
+                    fatalError = queueLocked(mc, unit)
                 }
-                return
             }
-            queueLocked(mc, unit)
         }
+        fatalError?.let { onStartFailed?.invoke(it) }
     }
 
-    /** Queues [unit] into a free input buffer, or drops it; false when the codec failed. */
-    private fun queueLocked(mc: MediaCodec, unit: VideoAccessUnit): Boolean {
+    /**
+     * Queues [unit] into a free input buffer, or drops it. Returns a fatal [Exception] when the
+     * codec failed and exhausted restarts (caller invokes [onStartFailed] outside [lock]).
+     */
+    private fun queueLocked(mc: MediaCodec, unit: VideoAccessUnit): Exception? {
         if (needKeyframe && !unit.keyframe) {
             dropped.incrementAndGet()
-            return true
+            return null
         }
         val index = freeInputs.poll()
         if (index == null) {
             // The decoder is behind: drop rather than wait, and restart from the next keyframe.
             dropLocked(unit)
-            return true
+            return null
         }
         try {
             val buf = mc.getInputBuffer(index)
@@ -139,7 +169,7 @@ class HostVideoDecoder(
             if (buf == null || unit.data.size > buf.capacity()) {
                 mc.queueInputBuffer(index, 0, 0, pts, 0)
                 dropLocked(unit)
-                return true
+                return null
             }
             buf.clear()
             buf.put(unit.data)
@@ -148,10 +178,9 @@ class HostVideoDecoder(
                 if (unit.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
             queued.incrementAndGet()
             if (unit.keyframe) needKeyframe = false
-            return true
+            return null
         } catch (e: IllegalStateException) {
-            failedLocked("queue", e)
-            return false
+            return failedLocked("queue", e)
         }
     }
 
@@ -176,18 +205,45 @@ class HostVideoDecoder(
         lock.withLock {
             stopLocked()
         }
+        // Drain any in-flight async codec creation/teardown on callbackThread before returning so
+        // the caller can safely destroy the backing Surface immediately afterward.
+        if (Thread.currentThread() !== callbackThread) {
+            val drained = CountDownLatch(1)
+            if (handler.post { drained.countDown() }) {
+                try {
+                    drained.await(1500, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
         callbackThread.quitSafely()
     }
 
-    private fun startLocked(ps: AnnexB.ParameterSets) {
-        val f = MediaFormat.createVideoFormat(mime, width, height)
+    /** Schedules MediaCodec creation, configure, and start asynchronously on [handler] (M7). */
+    private fun scheduleStartLocked(ps: AnnexB.ParameterSets) {
+        val gen = ++generation
+        freeInputs.restart(gen)
+        config = ps
+        startingGeneration = gen
+        needKeyframe = true
+        val startW = width
+        val startH = height
+        if (!handler.post { startCodecOnHandler(gen, ps, startW, startH) }) {
+            startingGeneration = 0
+            config = null
+        }
+    }
+
+    /** Runs strictly on [callbackThread]: creates, configures, and starts MediaCodec off dreama-media. */
+    private fun startCodecOnHandler(gen: Int, ps: AnnexB.ParameterSets, w: Int, h: Int) {
+        if (closed || generation != gen) return
+        val f = MediaFormat.createVideoFormat(mime, w, h)
         f.setByteBuffer("csd-0", ByteBuffer.wrap(ps.csd0))
         ps.csd1?.let { f.setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT)
         f.setInteger(MediaFormat.KEY_PRIORITY, 0)
         var mc: MediaCodec? = null
-        val gen = ++generation
-        freeInputs.restart(gen)
         try {
             mc = MediaCodec.createDecoderByType(mime)
             if (Build.VERSION.SDK_INT >= 30 && lowLatency(mc)) {
@@ -197,18 +253,54 @@ class HostVideoDecoder(
             mc.configure(f, surface, null, 0)
             mc.start()
         } catch (e: Exception) {
-            LimeLog.severe("depth3d: dreama-host: decoder $mime ${width}x$height did not start: $e")
+            LimeLog.severe("depth3d: dreama-host: decoder[$tagLabel] $mime ${w}x$h did not start: $e")
             mc?.release()
-            // Anything the released codec offered before it failed is not ours to use.
-            freeInputs.restart(++generation)
+            var notifyFailure = false
+            lock.withLock {
+                if (!closed && generation == gen) {
+                    startingGeneration = 0
+                    config = null
+                    starting.clear()
+                    freeInputs.restart(++generation)
+                    notifyFailure = true
+                }
+            }
+            if (notifyFailure) {
+                onStartFailed?.invoke(e)
+            }
             return
         }
-        codecName = mc.name
-        startedAtFrames = queued.get()
-        LimeLog.info("depth3d: dreama-host: decoder ${mc.name} for $mime ${width}x$height")
-        codec = mc
-        config = ps
-        needKeyframe = true
+
+        var stale = false
+        var fatalError: Exception? = null
+        lock.withLock {
+            if (closed || generation != gen) {
+                stale = true
+            } else {
+                codecName = mc.name
+                startedAtFrames = queued.get()
+                codec = mc
+                startingGeneration = 0
+                LimeLog.info("depth3d: dreama-host: decoder[$tagLabel] ${mc.name} for $mime ${w}x$h")
+                while (starting.isNotEmpty() && freeInputs.isNotEmpty()) {
+                    val err = queueLocked(mc, starting.removeFirst())
+                    if (err != null) {
+                        starting.clear()
+                        fatalError = err
+                        break
+                    }
+                }
+            }
+        }
+        if (stale) {
+            try {
+                mc.stop()
+            } catch (_: RuntimeException) {
+            }
+            mc.release()
+        } else {
+            fatalError?.let { onStartFailed?.invoke(it) }
+        }
     }
 
     private fun lowLatency(mc: MediaCodec): Boolean = try {
@@ -219,26 +311,39 @@ class HostVideoDecoder(
     }
 
     private fun stopLocked() {
-        val mc = codec ?: return
+        val mc = codec
+        val wasStarting = startingGeneration != 0
+        if (mc == null && !wasStarting) return
         freeInputs.restart(++generation)
         codec = null
+        startingGeneration = 0
         config = null
         starting.clear()
-        try {
-            mc.stop()
-        } catch (_: RuntimeException) {
+        if (mc != null) {
+            try {
+                mc.stop()
+            } catch (_: RuntimeException) {
+            }
+            mc.release()
+            LimeLog.info("depth3d: dreama-host: decoder[$tagLabel] stopped after ${queued.get()} frames, ${dropped.get()} dropped")
         }
-        mc.release()
-        LimeLog.info("depth3d: dreama-host: decoder stopped after ${queued.get()} frames, ${dropped.get()} dropped")
     }
 
-    private fun failedLocked(where: String, e: Exception?) {
-        LimeLog.warning("depth3d: dreama-host: decoder failed ($where): $e")
+    private fun failedLocked(where: String, e: Exception?): Exception? {
+        LimeLog.warning("depth3d: dreama-host: decoder[$tagLabel] failed ($where): $e")
         val ps = config
         stopLocked()
-        if (ps != null && restarts++ < MAX_RESTARTS) startLocked(ps)
         needKeyframe = true
         onNeedKeyframe()
+        if (ps != null && restarts++ < MAX_RESTARTS) {
+            scheduleStartLocked(ps)
+            return null
+        }
+        return if (ps != null) {
+            e ?: IllegalStateException("decoder[$tagLabel] failed after $MAX_RESTARTS restarts")
+        } else {
+            null
+        }
     }
 
     private inner class Callback(private val gen: Int) : MediaCodec.Callback() {
@@ -250,13 +355,16 @@ class HostVideoDecoder(
             if (!current() || !freeInputs.offer(gen, index)) return
             // Units held at start go in as soon as buffers appear (the screen may be still, so no next feed
             // may come for a while). Only tryLock: stop() runs under the lock and must not wait for us.
-            if (starting.isNotEmpty() && lock.tryLock()) {
+            var fatalError: Exception? = null
+            if (lock.tryLock()) {
                 try {
                     val c = codec
-                    if (current() && c != null) {
+                    if (current() && c != null && starting.isNotEmpty()) {
                         while (starting.isNotEmpty() && freeInputs.isNotEmpty()) {
-                            if (!queueLocked(c, starting.removeFirst())) {
+                            val err = queueLocked(c, starting.removeFirst())
+                            if (err != null) {
                                 starting.clear()
+                                fatalError = err
                                 break
                             }
                         }
@@ -265,6 +373,7 @@ class HostVideoDecoder(
                     lock.unlock()
                 }
             }
+            fatalError?.let { onStartFailed?.invoke(it) }
         }
 
         override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
@@ -309,7 +418,7 @@ class HostVideoDecoder(
     companion object {
         private const val MAX_INPUT = 4 * 1024 * 1024
         private const val MAX_RESTARTS = 3
-        private const val START_HOLD = 4
+        private const val START_HOLD = 8
 
         /** Which decoders this headset has (hardware video, any audio). */
         fun probe(): com.limelight.local.dreamahost.DecoderSupport {

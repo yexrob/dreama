@@ -724,4 +724,157 @@ class DreamaHostPaletteTest {
         )
         assertEquals(10, reloaded.pictureBrightness)
     }
+
+    @Test
+    fun hostTab1_multiScreen_stepperBoundsSoftHintFpsAndPersistence() {
+        val store = MapPrefsStore()
+        val c = newHostController(ui = DreamaHostPaletteStore.read(store))
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+
+        // Mac reports up to 5 extra screens (6 total), headset swapchain budget allows 15 -> max = 6
+        c.syncHostMultiScreenCaps(macSupported = true, macMaxExtra = 5, headsetMaxExtra = 15)
+        assertEquals(6, c.hostMultiScreenMaxTotal)
+        assertEquals(null, c.hostMultiScreenDisabledMessage)
+        assertFalse(c.hostMultiScreenShowSoftHint)
+
+        // Click 「多屏 ›」 footer pill on 屏幕 tab page 0
+        val multiX = (c.screenMultiBtnX0() + c.screenMultiBtnX1()) * 0.5f
+        val footerY = (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f
+        val openPage = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = multiX, hoverY = footerY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(openPage.changed)
+        assertEquals(PaletteController.SCREEN_PAGE_MULTI_SCREEN, c.activePage)
+        assertTrue(c.onMultiScreenPage)
+
+        // Stepper right button clicks up through 2, 3, 4, 5, 6 and clamps at 6 with LIMIT haptic
+        val stepperPlusX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X +
+            XrShared.PALETTE_CTRL_W - PaletteController.STEPPER_BTN_W * 0.5f
+        val stepperMinusX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X +
+            PaletteController.STEPPER_BTN_W * 0.5f
+
+        for (expected in 2..6) {
+            val step = c.processFrameInput(
+                open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+                hoverX = stepperPlusX, hoverY = rowCy(0), clickState = 1,
+                rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+            )
+            assertTrue(step.multiScreenChanged)
+            assertTrue(step.saveGlobalSettings)
+            assertEquals(expected, c.hostMultiScreenDisplayCount)
+            assertEquals("$expected 屏", c.formatMultiScreenCount())
+            // Soft hint 「屏幕较多时可能影响流畅度」 appears strictly above 3 screens
+            assertEquals(expected > 3, c.hostMultiScreenShowSoftHint)
+        }
+        assertEquals("屏幕较多时可能影响流畅度", c.hostStrings.multiScreenSoftHint)
+
+        // Pushing past max (6) hits LIMIT haptic and does not change count
+        val overMax = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = stepperPlusX, hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(overMax.multiScreenChanged)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, overMax.hapticKind)
+        assertEquals(6, c.hostMultiScreenDisplayCount)
+
+        // Stepper minus drops 6 -> 5
+        val minus = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = stepperMinusX, hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(minus.multiScreenChanged)
+        assertEquals(5, c.hostMultiScreenDisplayCount)
+
+        // Row 1: 「副屏帧率」 switch 30 -> 60 fps (chip 1)
+        val fps60 = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(fps60.extraScreenFpsChanged)
+        assertTrue(fps60.saveGlobalSettings)
+        assertEquals(60, c.hostExtraScreenFps)
+
+        // Persist via snapshotDreamaHostUiState -> DreamaHostPaletteStore -> reload
+        DreamaHostPaletteStore.save(store, c.snapshotDreamaHostUiState())
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(5, reloaded.multiScreenCount)
+        assertEquals(60, reloaded.extraScreenFps)
+
+        // Reset Row 0 -> back to 1 screen; Reset Row 1 -> back to 30 fps
+        val resetCount = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(resetCount.multiScreenChanged)
+        assertEquals(1, c.hostMultiScreenDisplayCount)
+        assertFalse(c.hostMultiScreenShowSoftHint)
+
+        val resetFps = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(1), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(resetFps.extraScreenFpsChanged)
+        assertEquals(30, c.hostExtraScreenFps)
+
+        // Row 3: 「‹ 返回」 returns to Screen tab page 0
+        val back = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(3), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(back.changed)
+        assertEquals(0, c.activePage)
+    }
+
+    @Test
+    fun hostTab1_multiScreen_greyedWithReasonWhenMacUnsupported_andHiddenInLocalPlayback() {
+        // Unsupported Mac -> greyed with Chinese reason, rows non-adjustable
+        val c = newHostController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        c.syncHostMultiScreenCaps(macSupported = false, macMaxExtra = 0, headsetMaxExtra = 15)
+        assertEquals(1, c.hostMultiScreenMaxTotal)
+        assertEquals("当前 Mac 端暂不支持多屏", c.hostMultiScreenDisabledMessage)
+
+        val multiX = (c.screenMultiBtnX0() + c.screenMultiBtnX1()) * 0.5f
+        val footerY = (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = multiX, hoverY = footerY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(c.onMultiScreenPage)
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, PaletteController.SCREEN_PAGE_MULTI_SCREEN, 0))
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, PaletteController.SCREEN_PAGE_MULTI_SCREEN, 1))
+
+        // Mac supports protocol but disabled virtual display creation -> clear Mac-side reason
+        c.syncHostMultiScreenCaps(macSupported = true, macMaxExtra = 0, headsetMaxExtra = 15)
+        assertEquals("Mac 端未开启允许创建虚拟屏幕", c.hostMultiScreenDisabledMessage)
+
+        // Render hash changes when applying state toggles
+        c.syncHostMultiScreenCaps(macSupported = true, macMaxExtra = 10, headsetMaxExtra = 15)
+        val hBefore = LongArray(2)
+        val hAfter = LongArray(2)
+        c.computeRenderHash(hBefore)
+        c.setHostMultiScreenApplying(true, adding = true)
+        c.computeRenderHash(hAfter)
+        assertFalse(hBefore.contentEquals(hAfter))
+
+        // Local playback NEVER shows multi-screen footer or page
+        val local = PaletteController(sessionKind = PaletteSessionKind.LOCAL_FILE)
+        local.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertFalse(local.canShowMultiScreen)
+        local.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = multiX, hoverY = footerY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(0, local.activePage)
+    }
 }

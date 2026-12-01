@@ -1,10 +1,12 @@
 import ApplicationServices
 import CoreGraphics
 
-/// Input from the headset (spec「输入」, control messages 0x40–0x46).
+/// Input from the headset (spec「输入」, control messages 0x40–0x47).
 public enum InputEvent: Equatable, Sendable {
-    /// Absolute position on the streamed display, 0...65535 = left/top ... right/bottom.
+    /// Absolute position on the streamed primary display, 0...65535 = left/top ... right/bottom.
     case pointerMove(x: UInt16, y: UInt16)
+    /// Protocol v1.1: absolute position on `screen` (0 = primary, 1 = screen 2, 2 = screen 3).
+    case pointerMoveScreen(screen: UInt8, x: UInt16, y: UInt16)
     /// Relative move in display pixels, right/down positive.
     case pointerMoveRel(dx: Int16, dy: Int16)
     /// 0 left, 1 right, 2 middle.
@@ -57,8 +59,16 @@ public protocol InputInjector: AnyObject {
     func handle(_ event: InputEvent)
     /// Releases every held button and modifier (stream stop, disconnect).
     func releaseAll()
-    /// The display absolute coordinates refer to.
+    /// The primary display absolute coordinates refer to.
     func setDisplay(_ id: CGDirectDisplayID)
+    /// Maps screen indices (0 = primary, 1 = screen 2, 2 = screen 3) to their macOS display IDs.
+    func setScreenDisplays(_ displays: [UInt8: CGDirectDisplayID])
+}
+
+public extension InputInjector {
+    func setScreenDisplays(_ displays: [UInt8: CGDirectDisplayID]) {
+        if let primary = displays[0] { setDisplay(primary) }
+    }
 }
 
 /// Accessibility (input injection) permission. `isTrusted` never shows UI; `prompt()` shows the

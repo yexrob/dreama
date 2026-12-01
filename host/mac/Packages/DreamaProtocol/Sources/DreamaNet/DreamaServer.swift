@@ -69,9 +69,14 @@ public final class DreamaServer: @unchecked Sendable {
         var fingerprintHex = ""
         var helloDone = false
         var deviceName = ""
+        var clientCaps: UInt32 = 0
+        var advertisedHostCaps: UInt32 = 0
         var pairing: HostPairingSession?
         init(id: Int, conn: ControlConnection, now: UInt64) {
             self.id = id; self.conn = conn; createdNs = now; lastRxNs = now
+        }
+        var multiScreenNegotiated: Bool {
+            (clientCaps & ClientCaps.multiScreen) != 0 && (advertisedHostCaps & HostCaps.multiScreen) != 0
         }
     }
 
@@ -343,6 +348,21 @@ public final class DreamaServer: @unchecked Sendable {
         queue.async { [self] in endStream(sendStop: reason, notify: reason) }
     }
 
+    /// Reports a mid-session secondary screen availability change to the streaming headset.
+    /// When `generation` is provided, the message is sent only if that generation is still active.
+    public func sendScreenStatus(_ status: ScreenStatus, generation: UInt64? = nil) {
+        queue.async { [self] in
+            guard let st = stream else { return }
+            if let g = generation, st.generation != g { return }
+            guard let p = peers[st.peerId], p.multiScreenNegotiated else { return }
+            if status.state == .unavailable {
+                st.media.markScreenInactive(status.screenIndex)
+            }
+            p.conn.send(.screenStatus(status))
+            logger.log(.info, "server", "screen \(status.screenIndex) status=\(status.state) reason=\(status.reason)")
+        }
+    }
+
     /// Ends the stream of `generation` only (a pipeline reporting its own failure): a no-op when a
     /// newer stream has replaced it. A start of that generation still pending is answered with
     /// STOP_STREAM(`reason`) instead of STREAM_STARTED.
@@ -542,7 +562,7 @@ public final class DreamaServer: @unchecked Sendable {
             guard let st = stream, st.peerId == p.id else { return }
             if params.maxBitrateKbps != 0 { st.media.setMaxBitrate(kbps: params.maxBitrateKbps) }
             notifyDelegate { $1.server($0, paramsChanged: params) }
-        case let .requestKeyframe(r):
+        case let .requestKeyframe(r), let .requestKeyframeScreen(r):
             guard requirePaired(p) else { return }
             guard let st = stream, st.peerId == p.id else { return }
             st.media.handleKeyframeRequest(r)
@@ -551,6 +571,13 @@ public final class DreamaServer: @unchecked Sendable {
             // Input only from the paired, streaming connection.
             guard let st = stream, st.peerId == p.id else { return }
             notifyDelegate { $1.server($0, input: e) }
+        case let .screenStatus(status):
+            guard requirePaired(p) else { return }
+            guard let st = stream, st.peerId == p.id else { return }
+            guard p.multiScreenNegotiated, status.screenIndex > 0, status.state == .unavailable else { return }
+            st.media.markScreenInactive(status.screenIndex)
+            let gen = st.generation
+            notifyDelegate { $1.server($0, screenStatusChanged: status, generation: gen) }
         case .helloAck, .pairReady, .pairCommitH, .pairRevealH, .pairResult, .streamStarted, .status:
             disconnect(p, .protocolError, "unexpected \(m.name)")
         }
@@ -575,8 +602,16 @@ public final class DreamaServer: @unchecked Sendable {
         }
         p.helloDone = true
         p.deviceName = h.deviceName
-        let ack = HelloAck(version: DreamaConstants.protocolVersion, hostCaps: configuration.hostCaps, paired: isPaired(p),
-                           hostId: identity.hostId, hostName: configuration.hostName, hostVersion: configuration.hostVersion)
+        p.clientCaps = h.clientCaps
+        let hostCaps = configuration.hostCapsProvider?() ?? configuration.hostCaps
+        p.advertisedHostCaps = hostCaps
+        let maxExtra: UInt8 = (hostCaps & HostCaps.multiScreen) != 0
+            ? (configuration.hostMaxExtraScreensProvider?() ?? configuration.maxExtraScreens)
+            : 0
+        let ack = HelloAck(version: DreamaConstants.protocolVersion, hostCaps: hostCaps, paired: isPaired(p),
+                           minorVersion: DreamaConstants.protocolMinorVersion,
+                           hostId: identity.hostId, hostName: configuration.hostName, hostVersion: configuration.hostVersion,
+                           maxExtraScreens: maxExtra)
         p.conn.send(.helloAck(ack))
         if isPaired(p) { p.conn.send(.status(status)) }
     }
@@ -712,13 +747,27 @@ public final class DreamaServer: @unchecked Sendable {
                 endStream(sendStop: nil, notify: .normal)
             }
         }
+        var effectiveReq = req
+        if !p.multiScreenNegotiated {
+            effectiveReq.extraScreens = 0
+            effectiveReq.extraScreenFps = 0
+            effectiveReq.extraScreenFlags = 0
+        } else {
+            let maxExtra = configuration.hostMaxExtraScreensProvider?() ?? configuration.maxExtraScreens
+            if maxExtra > 0 {
+                effectiveReq.extraScreens = min(effectiveReq.extraScreens, maxExtra)
+            } else if configuration.hostMaxExtraScreensProvider != nil {
+                // Provider explicitly reported 0 (e.g. virtual displays disabled or unavailable).
+                effectiveReq.extraScreens = 0
+            }
+        }
         let generation = nextGeneration
         nextGeneration += 1
         let pid = p.id
         pendingStart = (pid, generation)
         notifyDelegate { server, d in
-            d.server(server, startStream: req, generation: generation) { [weak server] result in
-                server?.queue.async { server?.finishStart(result, req: req, peerId: pid, generation: generation) }
+            d.server(server, startStream: effectiveReq, generation: generation) { [weak server] result in
+                server?.queue.async { server?.finishStart(result, req: effectiveReq, peerId: pid, generation: generation) }
             }
         }
     }
@@ -737,14 +786,19 @@ public final class DreamaServer: @unchecked Sendable {
         case let .failure(err):
             logger.log(.warning, "server", "stream start failed: \(err)")
             p.conn.send(.stopStream(err.stopReason))
-        case let .success(setup):
+        case var .success(setup):
+            if !p.multiScreenNegotiated {
+                setup.extraScreens = []
+            }
             var sid: UInt32 = 0
             while sid == 0 { sid = configuration.random.bytes(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
             let key = configuration.random.bytes(32)
+            let activeScreens = [UInt8(0)] + setup.extraScreens.filter(\.created).map(\.screenIndex)
             do {
                 let m = try HostMediaSession(sessionId: sid, key: key, port: configuration.mediaPort,
                                              initialBitrateKbps: setup.initialBitrateKbps,
                                              maxBitrateKbps: req.maxBitrateKbps == 0 ? setup.initialBitrateKbps : req.maxBitrateKbps,
+                                             activeScreens: activeScreens,
                                              clock: clock, logger: logger, conditioner: configuration.linkConditioner)
                 m.callbacks = mediaCallbacks(sessionId: sid)
                 m.start()
@@ -753,7 +807,7 @@ public final class DreamaServer: @unchecked Sendable {
                 p.conn.send(.streamStarted(StreamStarted(sessionId: sid, udpPort: m.udpPort, mediaKey: key, setup: setup)))
                 p.conn.send(.status(status))
                 lastStatusSentNs = clock.nowNs()
-                logger.log(.info, "server", "stream started \(setup.width)x\(setup.height)@\(setup.fps) udp=\(m.udpPort)")
+                logger.log(.info, "server", "stream started \(setup.width)x\(setup.height)@\(setup.fps) extra=\(setup.extraScreens.filter(\.created).count) udp=\(m.udpPort)")
             } catch {
                 logger.log(.error, "server", "cannot open media socket: \(error)")
                 p.conn.send(.stopStream(.encodeFailed))
@@ -776,10 +830,10 @@ public final class DreamaServer: @unchecked Sendable {
                 self.endStream(sendStop: .mediaTimeout, notify: .mediaTimeout)
             }
         }
-        cb.keyframeRequested = { [weak self] in
+        cb.keyframeRequested = { [weak self] screenIndex in
             self?.queue.async {
                 guard let self, self.stream?.sessionId == sid else { return }
-                self.notifyDelegate { $1.serverKeyframeRequested($0) }
+                self.notifyDelegate { $1.server($0, keyframeRequestedForScreen: screenIndex) }
             }
         }
         cb.bitrateChanged = { [weak self] kbps in

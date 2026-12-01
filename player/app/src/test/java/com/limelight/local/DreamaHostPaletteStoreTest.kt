@@ -143,4 +143,43 @@ class DreamaHostPaletteStoreTest {
         assertFalse(store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING))
         assertFalse(store.contains(PreferenceConfiguration.VR_DISTANCE_PREF_STRING))
     }
+
+    @Test
+    fun multiScreenCountAndExtraFpsPersistIsolatedFromLocalAndMoonlight() {
+        val store = MapPrefsStore()
+        val initial = DreamaHostPaletteStore.read(store)
+        assertEquals(1, initial.multiScreenCount)
+        assertEquals(30, initial.extraScreenFps)
+
+        DreamaHostPaletteStore.save(
+            store,
+            initial.copy(multiScreenCount = 5, extraScreenFps = 60),
+        )
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(5, reloaded.multiScreenCount)
+        assertEquals(60, reloaded.extraScreenFps)
+        assertEquals(5, store.getInt(DreamaHostPaletteStore.KEY_MULTI_SCREEN_COUNT, -1))
+        assertEquals(60, store.getInt(DreamaHostPaletteStore.KEY_EXTRA_SCREEN_FPS, -1))
+
+        // Invalid / out-of-range values sanitize cleanly
+        store.putInt(DreamaHostPaletteStore.KEY_MULTI_SCREEN_COUNT, 0)
+        store.putInt(DreamaHostPaletteStore.KEY_EXTRA_SCREEN_FPS, 45)
+        val sanitized = DreamaHostPaletteStore.read(store)
+        assertEquals(1, sanitized.multiScreenCount)
+        assertEquals(30, sanitized.extraScreenFps)
+
+        // Never touches local-film or Moonlight keys
+        assertFalse(store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING))
+        assertFalse(store.contains(PreferenceConfiguration.VR_DISTANCE_PREF_STRING))
+    }
+
+    @Test
+    fun effectiveMaxTotalScreensRespectsMinOfMacAndHeadsetLimits() {
+        assertEquals(1, DreamaHostPaletteStore.effectiveMaxTotalScreens(false, 255, 15))
+        assertEquals(1, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 0, 15))
+        assertEquals(1, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 10, 0))
+        assertEquals(5, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 4, 15))
+        assertEquals(16, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 255, 15))
+        assertEquals(9, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 12, 8))
+    }
 }

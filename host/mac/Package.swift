@@ -23,7 +23,17 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CGVirtualDisplayShim",
+            path: "Sources/CGVirtualDisplayShim",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation")
+            ]
+        ),
+        .target(
             name: "DreamaHostCore",
+            dependencies: ["CGVirtualDisplayShim"],
             path: "Sources/DreamaHostCore",
             resources: [
                 // .strings rather than .xcstrings, so the native and the swiftbuild build systems

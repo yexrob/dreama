@@ -44,6 +44,8 @@ data class DreamaHostUiState(
     val pictureGamma: Int = XrShared.PICTURE_GAMMA_DEFAULT,
     val pictureSaturation: Int = XrShared.PICTURE_SATURATION_DEFAULT,
     val paletteOnRightHand: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
+    val multiScreenCount: Int = DreamaHostPaletteStore.DEFAULT_MULTI_SCREEN_COUNT,
+    val extraScreenFps: Int = DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS,
 ) {
     /** Native `ENV_CELL_*` index for this state's environment & room choice. */
     fun envCell(): Int = when (environment) {
@@ -87,6 +89,11 @@ data class DreamaHostUiState(
 
 object DreamaHostPaletteStore {
     const val DEFAULT_CONVERGENCE_PCT = 50
+    const val DEFAULT_MULTI_SCREEN_COUNT = 1
+    const val DEFAULT_EXTRA_SCREEN_FPS = 30
+    const val EXTRA_SCREEN_FPS_HIGH = 60
+    const val SOFT_HINT_SCREEN_THRESHOLD = 3
+    const val MAX_STORED_SCREENS = 256
 
     const val KEY_ENV = "vr_dreama_host_env"
     const val KEY_ROOM_ENV_ID = "vr_dreama_host_room_env_id"
@@ -105,6 +112,28 @@ object DreamaHostPaletteStore {
     const val KEY_PICTURE_CONTRAST = "vr_dreama_host_picture_contrast"
     const val KEY_PICTURE_GAMMA = "vr_dreama_host_picture_gamma"
     const val KEY_PICTURE_SATURATION = "vr_dreama_host_picture_saturation"
+    const val KEY_MULTI_SCREEN_COUNT = "vr_dreama_host_multi_screen_count"
+    const val KEY_EXTRA_SCREEN_FPS = "vr_dreama_host_extra_screen_fps"
+
+    /**
+     * Effective maximum total screens (primary + extra virtual screens) allowed by the
+     * runtime limits reported by Mac (`HELLO_ACK`) and headset (`xr_swapchain_budget`).
+     */
+    @JvmStatic
+    fun effectiveMaxTotalScreens(
+        macSupportsMultiScreen: Boolean,
+        macMaxExtraScreens: Int,
+        headsetMaxExtraScreens: Int,
+    ): Int {
+        if (!macSupportsMultiScreen || macMaxExtraScreens <= 0 || headsetMaxExtraScreens <= 0) {
+            return 1
+        }
+        return 1 + minOf(macMaxExtraScreens, headsetMaxExtraScreens).coerceAtMost(255)
+    }
+
+    @JvmStatic
+    fun sanitizeExtraScreenFps(fps: Int): Int =
+        if (fps >= EXTRA_SCREEN_FPS_HIGH) EXTRA_SCREEN_FPS_HIGH else DEFAULT_EXTRA_SCREEN_FPS
 
     /** Ordered list of selectable 3D room environment IDs for Dreama Host's room picker. */
     @JvmField
@@ -203,6 +232,11 @@ object DreamaHostPaletteStore {
             PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING,
             PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
         )
+        val multiScreenCount = store.getInt(KEY_MULTI_SCREEN_COUNT, DEFAULT_MULTI_SCREEN_COUNT)
+            .coerceIn(1, MAX_STORED_SCREENS)
+        val extraScreenFps = sanitizeExtraScreenFps(
+            store.getInt(KEY_EXTRA_SCREEN_FPS, DEFAULT_EXTRA_SCREEN_FPS),
+        )
 
         return DreamaHostUiState(
             environment = env,
@@ -223,6 +257,8 @@ object DreamaHostPaletteStore {
             pictureGamma = gamma,
             pictureSaturation = saturation,
             paletteOnRightHand = rightHand,
+            multiScreenCount = multiScreenCount,
+            extraScreenFps = extraScreenFps,
         )
     }
 
@@ -273,6 +309,8 @@ object DreamaHostPaletteStore {
                 KEY_PICTURE_SATURATION,
                 PreferenceConfiguration.clampPicture(XrShared.PICTURE_SATURATION, state.pictureSaturation),
             )
+            b.putInt(KEY_MULTI_SCREEN_COUNT, state.multiScreenCount.coerceIn(1, MAX_STORED_SCREENS))
+            b.putInt(KEY_EXTRA_SCREEN_FPS, sanitizeExtraScreenFps(state.extraScreenFps))
         }
     }
 

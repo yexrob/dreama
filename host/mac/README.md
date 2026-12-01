@@ -74,6 +74,24 @@ open "build/Dreama Host Streaming Preview.app"
 
 串流停止、头显断开或暂停时，所有按住的键和鼠标键都会被抬起。
 
+## 多屏虚拟显示器（v1.1）
+
+头显在调色板「屏幕 › 多屏」中请求额外屏幕时，Mac 会通过运行期动态检查的 CoreGraphics `CGVirtualDisplay` 接口按需创建虚拟显示器（命名为「Dreama 屏幕 2」「Dreama 屏幕 3」…），并在系统显示器排列里沿主屏右侧、左侧交替排布，窗口和鼠标指针可直接跨屏拖移。
+
+- **分辨率与帧率**：默认 2560×1440 HiDPI（提供 `2560×1440 @ 1x` 与 `1280×720 @ 2x`），可选普通模式 `1920×1080 @ 1x`；副屏默认 30 fps（头显可切 60 fps），仅 2D HEVC、不算深度；画面静止时不发帧并每 2 秒经私有副本/缓存 IDR 发一次关键帧心跳（不钉住 ScreenCaptureKit 缓冲）。
+- **数量上限与容错**：不设硬编码 3 屏上限，按 `maxExtraScreensLimit` 钳位并逐个创建，遇到显示器、采集或硬件编码器上限即停止并向头显汇报实际创建数；单块副屏在 Mac 或头显任一侧失效时双向经 `SCREEN_STATUS` 同步释放，不影响主屏和其他副屏。
+- **码率分配**：总屏数 ≤ 3 时主屏保留 60% 码率，> 3 屏时主屏至少保留 40%，其余码率由存活副屏均分；低码率时按比例缩放下限，确保总和永不超过目标码率，并随带宽自适应和副屏增减动态重算。
+- **生命周期与开关**：系统排列自动避开所有物理显示器的外接边界；断线后保留虚拟屏 10 秒宽限期，短时重连或增减屏数直接复用既有虚拟屏并仅差量增删（窗口留在原屏），应用退出、停止服务或中途关闭「允许头显创建虚拟屏幕」时立即销毁（并向头显发送 `SCREEN_STATUS`），同时落盘恢复标记防止异常崩溃残留幽灵屏。
+- **本机无副作用测试**：使用 `--capture synthetic` 时自动切换为内存 `SyntheticVirtualDisplayBackend`，绝不在当前 Mac 上创建真实虚拟屏：
+
+```sh
+B="$(swift build -c release --show-bin-path)"
+"$B/dreama-host-bench" serve --capture synthetic --fake-model 5 --port 48119 --state-dir /tmp/dreama-ms-state \
+    --pin-file /tmp/dreama-ms-pin --no-mdns --duration 30 &
+"$B/dreama-fake-client" --host 127.0.0.1 --port 48119 --pin-file /tmp/dreama-ms-pin \
+    --duration 10 --extra-screens 2 --extra-fps 30
+```
+
 ## 配对
 
 1. 在 Mac 的菜单里选「配对新头显…」。Mac 打开配对 120 s，屏幕上显示「正在等待头显配对（还剩 1:42）」，可以随时点「停止配对」。没有打开配对时，头显的配对请求一律被拒绝（协议里的结果 5），Mac 上什么也不弹。
