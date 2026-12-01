@@ -219,7 +219,7 @@ public class LocalPlayerXR extends Activity
     private String activeSubtitleTrackIdOnWorker;
     private boolean activeSubtitleIsExternalOnWorker;
     private boolean activeSubtitleIsUnsupportedOnWorker;
-    private volatile PassthroughWindowConfig ptWindowConfigOnWorker = new PassthroughWindowConfig();
+    private volatile PassthroughWindowConfig ptWindowConfigOnWorker;
     private final TransportScrubCoordinator scrubCoordinator = new TransportScrubCoordinator();
     private final TransportScrubCoordinator.Listener scrubListener =
             new TransportScrubCoordinator.Listener() {
@@ -3326,17 +3326,10 @@ public class LocalPlayerXR extends Activity
                 r.setPassthroughWindowEnabled(false);
             } else {
                 if (res.getPtWindowToggleChanged()) {
+                    // L3: Persist only after native applies the toggle and echoes
+                    // dirty=true (appliedSeq >= sentSeq), so we never save an unapplied
+                    // enabled value or clobber a preserved STAGE rect during L1 temp-local.
                     r.setPassthroughWindowEnabled(wantOn);
-                    PassthroughWindowConfig prev = ptWindowConfigOnWorker;
-                    PassthroughWindowConfig next = new PassthroughWindowConfig(
-                            wantOn, prev.getHasRegion(),
-                            prev.getCenterX(), prev.getCenterY(), prev.getCenterZ(),
-                            prev.getWidth(), prev.getDepth(), prev.getYawRad(),
-                            prev.getReferenceFrame());
-                    ptWindowConfigOnWorker = next;
-                    if (globalPaletteStore != null) {
-                        PaletteStore.savePassthroughWindow(globalPaletteStore, next);
-                    }
                 }
                 if (editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT) {
                     r.commitPassthroughWindowEdit();
@@ -3769,7 +3762,9 @@ public class LocalPlayerXR extends Activity
                     depthModelUnavailableUi, danmakuGlUnavailableUi,
                     PaletteSessionKind.LOCAL_FILE, alphaOk);
             if (globalPaletteStore != null) {
-                PassthroughWindowConfig ptCfg = PaletteStore.readPassthroughWindow(globalPaletteStore);
+                PassthroughWindowConfig ptCfg = (curRenderer != null && ptWindowConfigOnWorker != null)
+                        ? ptWindowConfigOnWorker
+                        : PaletteStore.readPassthroughWindow(globalPaletteStore);
                 ptWindowConfigOnWorker = ptCfg;
                 palette.syncPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(),
                         curRenderer != null && curRenderer.isPassthroughWindowEditing());

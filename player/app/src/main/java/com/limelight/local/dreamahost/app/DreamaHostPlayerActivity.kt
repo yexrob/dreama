@@ -153,7 +153,6 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var palette: PaletteController? = null
     private var paletteRenderer: PaletteRenderer? = null
     private var sessionStrip: HostSessionStrip? = null
-    private var ptWindowConfigOnWorker: PassthroughWindowConfig = PassthroughWindowConfig()
     private var lastPaletteRowMask = -1
     private var stripHotDisconnectRender = false
     private var stripDimFallbackRender = false
@@ -943,7 +942,6 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             ctrl.hostStrings = buildHostPaletteStrings()
             ctrl.seedDreamaHostState(ui, settings.depthAlign, settings.statsOverlay, defaultConvPct)
             val ptCfg = DreamaHostPaletteStore.readPassthroughWindow(prefsStore)
-            ptWindowConfigOnWorker = ptCfg
             ctrl.syncPassthroughWindow(ptCfg.enabled, ptCfg.hasRegion, false)
             if (r.isAlphaBlendSupported) {
                 val frameKind = if (ptCfg.referenceFrame == PassthroughWindowConfig.FRAME_STAGE) {
@@ -1047,10 +1045,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 r.setPassthroughWindowEnabled(false)
             } else {
                 if (res.ptWindowToggleChanged) {
+                    // L3: Persist only after native applies the toggle and echoes
+                    // dirty=true (appliedSeq >= sentSeq), so we never save an unapplied
+                    // enabled value or overwrite a preserved STAGE rect during L1 temp-local.
                     r.setPassthroughWindowEnabled(wantOn)
-                    val next = ptWindowConfigOnWorker.copy(enabled = wantOn)
-                    ptWindowConfigOnWorker = next
-                    DreamaHostPaletteStore.savePassthroughWindow(prefsStore, next)
                 }
                 when (editCmd) {
                     XrShared.PT_WIN_EDIT_CMD_COMMIT -> r.commitPassthroughWindowEdit()
@@ -1443,7 +1441,6 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 yawRad = yawRad,
                 referenceFrame = refFrame,
             )
-            ptWindowConfigOnWorker = cfg
             if (dirty) {
                 DreamaHostPaletteStore.savePassthroughWindow(prefsStore, cfg)
             }

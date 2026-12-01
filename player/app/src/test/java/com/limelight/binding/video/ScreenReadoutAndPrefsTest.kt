@@ -1097,4 +1097,54 @@ class ScreenReadoutAndPrefsTest {
             }
         }
     }
+
+    @Test
+    fun passthroughWindowCatchUpAndPickerRebuildBackoffL3L4() {
+        // L3: Native echo is gated until appliedSeq >= sentSeq so unapplied toggles
+        // are never adopted or persisted from stale native state.
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(0, 0))
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(5, 5))
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(6, 5))
+        assertFalse(XrRenderer.isPtWinNativeCaughtUp(4, 5))
+
+        // L4: Picker rebuild schedules when state differs and not drawing/failed.
+        assertTrue(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                drawing = false, wantOn = true, wantEditing = false,
+                drawnOn = false, drawnEditing = false,
+                failed = false, failedOn = false, failedEditing = false,
+            ),
+        )
+        // Never schedules while already drawing or already matching drawn state.
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                drawing = true, wantOn = true, wantEditing = false,
+                drawnOn = false, drawnEditing = false,
+                failed = false, failedOn = false, failedEditing = false,
+            ),
+        )
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                drawing = false, wantOn = true, wantEditing = false,
+                drawnOn = true, drawnEditing = false,
+                failed = false, failedOn = false, failedEditing = false,
+            ),
+        )
+        // Backs off when (wantOn, wantEditing) matches the previously failed state!
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                drawing = false, wantOn = true, wantEditing = false,
+                drawnOn = false, drawnEditing = false,
+                failed = true, failedOn = true, failedEditing = false,
+            ),
+        )
+        // Retries cleanly once target state changes to a different (on, editing) pair!
+        assertTrue(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                drawing = false, wantOn = true, wantEditing = true,
+                drawnOn = false, drawnEditing = false,
+                failed = true, failedOn = true, failedEditing = false,
+            ),
+        )
+    }
 }

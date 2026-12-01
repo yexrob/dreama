@@ -204,8 +204,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private float ptWinD = com.limelight.local.PassthroughWindowConfig.DEFAULT_DEPTH_M;
     private float ptWinYaw;
     private int ptWinFrameKind = PT_WIN_FRAME_LOCAL;
-    private boolean pickerPtWinDrawnOn;
-    private boolean pickerPtWinDrawnEditing;
+    private boolean ptWinPendingDirty;
+    private boolean ptWinPendingCommitToast;
+    private int ptWinPendingPickerAct = PT_WIN_PICKER_ACT_NONE;
+    private volatile boolean pickerPtWinDrawnOn;
+    private volatile boolean pickerPtWinDrawnEditing;
+    // L4: Remember failed (on, editing) state so picker rebuild thread backs off
+    // instead of retrying every frame while the target state is unchanged.
+    private volatile boolean pickerPtWinFailed;
+    private boolean pickerPtWinFailedOn;
+    private boolean pickerPtWinFailedEditing;
     // L5: Off-render-thread Moonlight picker grid rebuild state (drained on render thread).
     private final AtomicReference<PickerGridDrawing> pendingPickerGrid = new AtomicReference<>();
     private boolean pickerPtWinDrawing;
@@ -3825,6 +3833,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         pickerPtWinDrawnOn = ptWinEnabled;
         pickerPtWinDrawnEditing = ptWinEditing;
+        pickerPtWinFailed = false;
         if (!stageSheet(staging, artPanels::buildEnvButtonInto,
                 (buf, btn) -> sink.uploadEnvButton(buf, ENV_CELL_COUNT))) {
             return;
@@ -4451,8 +4460,34 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
-    // L5: Builds the Moonlight picker bitmap on a lightweight daemon thread so
-    // toggling or editing the passthrough window never stalls the render thread.
+    // L3: Gate native passthrough-window echoes behind appliedSeq >= sentSeq so
+    // Java never adopts or persists a stale pre-command enabled state while a
+    // toggle/edit command is still in flight.
+    static boolean isPtWinNativeCaughtUp(int appliedSeq, int sentSeq) {
+        return appliedSeq >= sentSeq;
+    }
+
+    // L4: Back off the picker rebuild thread on failure — remember the failed
+    // (on, editing) pair and never retry every frame while target state matches.
+    static boolean shouldSchedulePickerGridRebuild(
+            boolean drawing, boolean wantOn, boolean wantEditing,
+            boolean drawnOn, boolean drawnEditing,
+            boolean failed, boolean failedOn, boolean failedEditing) {
+        if (drawing) {
+            return false;
+        }
+        if (wantOn == drawnOn && wantEditing == drawnEditing) {
+            return false;
+        }
+        if (failed && wantOn == failedOn && wantEditing == failedEditing) {
+            return false;
+        }
+        return true;
+    }
+
+    // L5/L4: Builds the Moonlight picker bitmap on a lightweight daemon thread so
+    // toggling or editing the passthrough window never stalls the render thread,
+    // and records failed (on, editing) pairs to back off on failure.
     private void schedulePickerGridRebuild(final boolean reqOn, final boolean reqEditing) {
         final XrPanels artPanels = panels;
         if (artPanels == null || stopping) {
@@ -4475,12 +4510,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             }
         };
         draw.setDaemon(true);
-        draw.start();
+        try {
+            draw.start();
+        } catch (RuntimeException | OutOfMemoryError e) {
+            pickerPtWinDrawing = false;
+            pickerPtWinFailed = true;
+            pickerPtWinFailedOn = reqOn;
+            pickerPtWinFailedEditing = reqEditing;
+            LimeLog.warning("picker grid thread start failed: " + e.getMessage());
+        }
     }
 
-    // Render thread (sole owner of ptWin* state, L4): drains completed off-thread picker
-    // builds (L5), reads IN_PT_WIN_* once native catches up to ptWinCmdSeq, persists
-    // Moonlight updates in STAGE/LOCAL frame, and notifies palette activities.
+    // Render thread (sole owner of ptWin* state): drains completed off-thread picker
+    // builds with failure backoff (L4/L5), waits until native catches up to ptWinCmdSeq
+    // before adopting or persisting any enabled/rect state (L3), persists Moonlight
+    // updates in STAGE/LOCAL frame only after native applies them, and notifies palette
+    // activities.
     private void handlePassthroughWindowInput() {
         if (!alphaBlendSupported) {
             return;
@@ -4493,13 +4538,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     nativeUploadPicker(nativeCtx, ready.pixels, null, ENV_CELL_COUNT);
                     pickerPtWinDrawnOn = ready.on;
                     pickerPtWinDrawnEditing = ready.editing;
+                    pickerPtWinFailed = false;
+                } else {
+                    pickerPtWinFailed = true;
+                    pickerPtWinFailedOn = ready.on;
+                    pickerPtWinFailedEditing = ready.editing;
                 }
             }
         }
 
         int appliedSeq = (int)inputState[IN_PT_WIN_APPLIED_SEQ];
         int sentSeq = ptWinCmdSeq.get();
-        boolean nativeCaughtUp = appliedSeq >= sentSeq;
+        boolean nativeCaughtUp = isPtWinNativeCaughtUp(appliedSeq, sentSeq);
 
         boolean enabled = inputState[IN_PT_WIN_ENABLED] != 0.0f;
         boolean hasRegion = inputState[IN_PT_WIN_HAS_REGION] != 0.0f;
@@ -4516,48 +4566,74 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         int frameKind = ((int)inputState[IN_PT_WIN_FRAME] == PT_WIN_FRAME_STAGE)
                 ? PT_WIN_FRAME_STAGE : PT_WIN_FRAME_LOCAL;
 
-        if (!nativeCaughtUp && !dirty && !commitToast && pickerAct == PT_WIN_PICKER_ACT_NONE) {
+        // L3: Latch one-shot pulses while a command is in flight and wait for
+        // appliedSeq >= sentSeq so we never adopt or persist an unapplied enabled
+        // value or a stale pre-toggle snapshot.
+        if (dirty) {
+            ptWinPendingDirty = true;
+        }
+        if (commitToast) {
+            ptWinPendingCommitToast = true;
+        }
+        if (pickerAct != PT_WIN_PICKER_ACT_NONE) {
+            ptWinPendingPickerAct = pickerAct;
+        }
+        if (!nativeCaughtUp) {
             return;
         }
 
-        boolean stateChanged = false;
-        if (nativeCaughtUp || dirty) {
-            stateChanged = (enabled != ptWinEnabled) || (hasRegion != ptWinHasRegion)
-                    || (editing != ptWinEditing) || (frameKind != ptWinFrameKind);
-            ptWinEnabled = enabled;
-            ptWinHasRegion = hasRegion;
-            ptWinEditing = editing;
-            ptWinFrameKind = frameKind;
-            if (hasRegion) {
-                ptWinCx = cx;
-                ptWinCy = cy;
-                ptWinCz = cz;
-                ptWinW = w;
-                ptWinD = d;
-                ptWinYaw = yaw;
-            }
+        boolean effectiveDirty = ptWinPendingDirty;
+        boolean effectiveCommitToast = ptWinPendingCommitToast;
+        int effectivePickerAct = ptWinPendingPickerAct;
+        ptWinPendingDirty = false;
+        ptWinPendingCommitToast = false;
+        ptWinPendingPickerAct = PT_WIN_PICKER_ACT_NONE;
+
+        boolean stateChanged = (enabled != ptWinEnabled) || (hasRegion != ptWinHasRegion)
+                || (editing != ptWinEditing) || (frameKind != ptWinFrameKind);
+        ptWinEnabled = enabled;
+        ptWinHasRegion = hasRegion;
+        ptWinEditing = editing;
+        ptWinFrameKind = frameKind;
+        if (hasRegion) {
+            ptWinCx = cx;
+            ptWinCy = cy;
+            ptWinCz = cz;
+            ptWinW = w;
+            ptWinD = d;
+            ptWinYaw = yaw;
         }
 
         if (sessionKind == SESSION_KIND_MOONLIGHT) {
-            boolean saveImmediateToggle = false;
-            boolean immediateEnabled = ptWinEnabled;
-            if (pickerAct == PT_WIN_PICKER_ACT_TOGGLE) {
+            if (effectiveDirty && prefsContext != null) {
+                String frameStr = (ptWinFrameKind == PT_WIN_FRAME_STAGE)
+                        ? com.limelight.local.PassthroughWindowConfig.FRAME_STAGE
+                        : com.limelight.local.PassthroughWindowConfig.FRAME_LOCAL;
+                com.limelight.local.PassthroughWindowStore.saveToPrefs(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext),
+                        SESSION_KIND_MOONLIGHT,
+                        new com.limelight.local.PassthroughWindowConfig(
+                                ptWinEnabled, ptWinHasRegion,
+                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
+                                frameStr));
+            }
+            if (effectiveCommitToast && prefsContext != null) {
+                showNotice(prefsContext.getString(R.string.vr_palette_pt_window_committed_toast), null);
+            }
+            // Dispatch any picker footer click AFTER handling the caught-up state;
+            // persistence waits until native applies the queued command and echoes
+            // appliedSeq >= sentSeq + dirty=true (L3, also respecting L1 temp-local).
+            if (effectivePickerAct == PT_WIN_PICKER_ACT_TOGGLE) {
                 boolean nextOn = !ptWinEnabled;
                 if (nextOn && !ptWinHasRegion) {
                     if (prefsContext != null) {
                         showNotice(prefsContext.getString(R.string.vr_palette_pt_window_first_toast), null);
                     }
                     beginPassthroughWindowEdit();
-                } else if (!nextOn && ptWinEditing) {
-                    // L3: Toggle OFF mid-edit commits the live native edited rect;
-                    // native echoes dirty=true on the next frame to persist it.
-                    setPassthroughWindowEnabled(false);
                 } else {
                     setPassthroughWindowEnabled(nextOn);
-                    saveImmediateToggle = true;
-                    immediateEnabled = nextOn;
                 }
-            } else if (pickerAct == PT_WIN_PICKER_ACT_EDIT) {
+            } else if (effectivePickerAct == PT_WIN_PICKER_ACT_EDIT) {
                 if (ptWinEditing) {
                     commitPassthroughWindowEdit();
                 } else {
@@ -4570,34 +4646,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     beginPassthroughWindowEdit();
                 }
             }
-
-            if ((dirty || saveImmediateToggle) && prefsContext != null) {
-                String frameStr = (ptWinFrameKind == PT_WIN_FRAME_STAGE)
-                        ? com.limelight.local.PassthroughWindowConfig.FRAME_STAGE
-                        : com.limelight.local.PassthroughWindowConfig.FRAME_LOCAL;
-                com.limelight.local.PassthroughWindowStore.saveToPrefs(
-                        PreferenceManager.getDefaultSharedPreferences(prefsContext),
-                        SESSION_KIND_MOONLIGHT,
-                        new com.limelight.local.PassthroughWindowConfig(
-                                saveImmediateToggle ? immediateEnabled : ptWinEnabled,
-                                ptWinHasRegion,
-                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
-                                frameStr));
-            }
-            if (commitToast && prefsContext != null) {
-                showNotice(prefsContext.getString(R.string.vr_palette_pt_window_committed_toast), null);
-            }
-            if (!pickerPtWinDrawing && panels != null && nativeCtx != 0
-                    && (ptWinEnabled != pickerPtWinDrawnOn || ptWinEditing != pickerPtWinDrawnEditing)) {
+            if (panels != null && nativeCtx != 0
+                    && shouldSchedulePickerGridRebuild(
+                            pickerPtWinDrawing, ptWinEnabled, ptWinEditing,
+                            pickerPtWinDrawnOn, pickerPtWinDrawnEditing,
+                            pickerPtWinFailed, pickerPtWinFailedOn, pickerPtWinFailedEditing)) {
                 schedulePickerGridRebuild(ptWinEnabled, ptWinEditing);
             }
         }
 
         InputListener listener = inputListener;
-        if (listener != null && (dirty || commitToast || (nativeCaughtUp && stateChanged))) {
+        if (listener != null && (effectiveDirty || effectiveCommitToast || stateChanged)) {
             listener.onVrPassthroughWindowChanged(ptWinEnabled, ptWinHasRegion, ptWinEditing,
                     ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
-                    ptWinFrameKind, dirty, commitToast);
+                    ptWinFrameKind, effectiveDirty, effectiveCommitToast);
         }
     }
 
