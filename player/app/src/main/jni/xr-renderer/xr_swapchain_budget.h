@@ -38,6 +38,7 @@ typedef enum {
     XR_SC_GROUND,
     XR_SC_DOCK,
     XR_SC_ROOM,
+    XR_SC_PT_BACKDROP,
     XR_SC_MODELS,
     XR_SC_STICK_BADGE,
     XR_SC_SUBTITLE,

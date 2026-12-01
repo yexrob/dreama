@@ -36,7 +36,7 @@ static void testInitAndPeakCountsStayUnderCap(void) {
     // Lazy-only slots must never be in the eager init mask for any session kind.
     const XrSwapchainSlot lazySlots[] = {
         XR_SC_OVERLAY, XR_SC_REPORT, XR_SC_HINT, XR_SC_DOCK, XR_SC_ROOM,
-        XR_SC_MODELS, XR_SC_STICK_BADGE, XR_SC_SUBTITLE,
+        XR_SC_PT_BACKDROP, XR_SC_MODELS, XR_SC_STICK_BADGE, XR_SC_SUBTITLE,
         XR_SC_DM_EYE0, XR_SC_DM_EYE1, XR_SC_DM_SHADOW,
         XR_SC_DM_PROJ0, XR_SC_DM_PROJ1, XR_SC_IMMERSIVE
     };
@@ -53,10 +53,11 @@ static void testInitAndPeakCountsStayUnderCap(void) {
     }
 
     // Confirm substantial headroom below PICO 4's 32-swapchain cap even with
-    // every lazy feature active simultaneously during a stereo video upgrade.
-    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_MOONLIGHT) == 23);
-    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_LOCAL_FILE) == 24);
-    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_DREAMA_HOST) == 16);
+    // every lazy feature (including dedicated passthrough-window backdrop)
+    // active simultaneously during a stereo video upgrade.
+    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_MOONLIGHT) == 24);
+    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_LOCAL_FILE) == 25);
+    CHECK(xrSwapchainPeakWithUpgrade(SESSION_KIND_DREAMA_HOST) == 17);
 }
 
 static void testLedgerAccountingAndMultiSession(void) {
@@ -88,28 +89,28 @@ static void testLedgerAccountingAndMultiSession(void) {
         xrSwapchainLedgerRelease(&ledger, XR_SC_SPLASH);
         CHECK(ledger.aliveCount == 10);
 
-        // Activate every lazy local-playback swapchain (dock, room, models,
-        // stick badge, subtitle, danmaku 5x, overlay, hint, immersive).
+        // Activate every lazy local-playback swapchain (dock, room, pt backdrop,
+        // models, stick badge, subtitle, danmaku 5x, overlay, hint, immersive).
         const XrSwapchainSlot activeLazy[] = {
-            XR_SC_DOCK, XR_SC_ROOM, XR_SC_MODELS, XR_SC_STICK_BADGE,
-            XR_SC_SUBTITLE, XR_SC_DM_EYE0, XR_SC_DM_EYE1, XR_SC_DM_SHADOW,
-            XR_SC_DM_PROJ0, XR_SC_DM_PROJ1, XR_SC_OVERLAY, XR_SC_HINT,
-            XR_SC_IMMERSIVE
+            XR_SC_DOCK, XR_SC_ROOM, XR_SC_PT_BACKDROP, XR_SC_MODELS,
+            XR_SC_STICK_BADGE, XR_SC_SUBTITLE, XR_SC_DM_EYE0, XR_SC_DM_EYE1,
+            XR_SC_DM_SHADOW, XR_SC_DM_PROJ0, XR_SC_DM_PROJ1, XR_SC_OVERLAY,
+            XR_SC_HINT, XR_SC_IMMERSIVE
         };
         for (size_t i = 0; i < sizeof(activeLazy) / sizeof(activeLazy[0]); i++) {
             CHECK(xrSwapchainLedgerAcquire(&ledger, activeLazy[i]) == 1);
         }
-        CHECK(ledger.aliveCount == 23);
+        CHECK(ledger.aliveCount == 24);
 
         // Mid-session stereo upgrade holds +1 transient video swapchain.
         CHECK(xrSwapchainLedgerBeginVideoUpgrade(&ledger) == 1);
-        CHECK(ledger.aliveCount == 23);
+        CHECK(ledger.aliveCount == 24);
         CHECK(ledger.transientUpgrade == 1);
-        CHECK(ledger.peakCount == 24);
+        CHECK(ledger.peakCount == 25);
         CHECK(ledger.peakCount <= XR_SWAPCHAIN_PICO_CAP);
         xrSwapchainLedgerEndVideoUpgrade(&ledger, 1);
         CHECK(ledger.transientUpgrade == 0);
-        CHECK(ledger.aliveCount == 23);
+        CHECK(ledger.aliveCount == 24);
 
         // Full session teardown releases every slot cleanly.
         for (int s = 0; s < XR_SC_SLOT_COUNT; s++) {

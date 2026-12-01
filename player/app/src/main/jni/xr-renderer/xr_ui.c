@@ -212,8 +212,9 @@ float screenRoll(XrCtx* ctx) {
 // The picker floats just in front of the screen, centred on it
 XrPosef pickerPose(XrCtx* ctx, float* outWidth, float* outHeight) {
     float width = furnitureWidth(ctx) * PICKER_WIDTH_FRAC;
+    int effH = ctx->alphaBlendSupported ? PICKER_TEX_H : PICKER_BASE_TEX_H;
     *outWidth = width;
-    *outHeight = width * (float)PICKER_TEX_H / (float)PICKER_TEX_W;
+    *outHeight = width * (float)effH / (float)PICKER_TEX_W;
 
     XrPosef pose = furniturePose(ctx);
     Vec3 local = { 0.0f, 0.0f, 0.06f };

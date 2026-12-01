@@ -723,6 +723,8 @@ void releaseRoomSwapchain(XrCtx* ctx) {
     ctx->roomEyeWidth = 0;
     ctx->roomEyeHeight = 0;
     ctx->roomRendered = 0;
+    ctx->ptWinLastRoomHeadValid = 0;
+    ctx->ptWinLastRoomRenderNs = 0;
 }
 
 // Brings up everything the room draws with, the first frame that asks for it.
@@ -816,7 +818,7 @@ static int initRoom(XrCtx* ctx) {
 }
 
 // Where both eyes are this frame in the requested reference space.
-static int locateViewsInSpace(XrCtx* ctx, XrSpace space) {
+static int locateStereoViews(XrCtx* ctx, XrSpace space, XrView outViews[ROOM_EYES]) {
     XrViewLocateInfo locateInfo = { XR_TYPE_VIEW_LOCATE_INFO };
     locateInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     locateInfo.displayTime = ctx->predictedDisplayTime;
@@ -842,15 +844,41 @@ static int locateViewsInSpace(XrCtx* ctx, XrSpace space) {
     }
 
     for (int eye = 0; eye < ROOM_EYES; eye++) {
-        ctx->roomViews[eye] = views[eye];
+        outViews[eye] = views[eye];
     }
-    ctx->roomViewsValid = 1;
     updateEyeSeparationFromViews(ctx, views);
     return 1;
 }
 
 static int locateRoomViews(XrCtx* ctx) {
-    return locateViewsInSpace(ctx, ctx->localSpace);
+    if (!locateStereoViews(ctx, ctx->localSpace, ctx->roomViews)) {
+        return 0;
+    }
+    ctx->roomViewsValid = 1;
+    return 1;
+}
+
+// Locates the head pose in LOCAL space at predictedDisplayTime for M-a's
+// paused/low-fps cinema room parallax refresh check (works even when the
+// pointer is disabled and nativeUpdateInput skips head pose updates).
+static int locateHeadInLocal(XrCtx* ctx, XrPosef* outPose) {
+    if (ctx->session != XR_NULL_HANDLE && ctx->viewSpace != XR_NULL_HANDLE
+            && ctx->localSpace != XR_NULL_HANDLE) {
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT
+                | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->viewSpace, ctx->localSpace,
+                                       ctx->predictedDisplayTime, &loc))
+                && (loc.locationFlags & need) == need) {
+            *outPose = loc.pose;
+            return 1;
+        }
+    }
+    if (ctx->headWorldPoseValid) {
+        *outPose = ctx->headWorldPose;
+        return 1;
+    }
+    return 0;
 }
 
 // Everything the room has to have built or rebuilt before it can be drawn.
@@ -969,6 +997,278 @@ static void drawRoomEyes(XrCtx* ctx) {
     glActiveTexture(GL_TEXTURE0);
 }
 
+int ptWinShowsCutout(const XrCtx* ctx) {
+    return ctx != NULL && ctx->alphaBlendSupported && !immersiveActive(ctx)
+            && ctx->ptWin.enabled && ctx->ptWin.hasRegion;
+}
+
+int ptWinShowsOutline(const XrCtx* ctx) {
+    return ctx != NULL && ctx->alphaBlendSupported && !immersiveActive(ctx)
+            && ctx->ptWinEdit.mode != PT_EDIT_OFF && ctx->ptWin.hasRegion;
+}
+
+int ptWinNeedsAlphaBlend(const XrCtx* ctx) {
+    return ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx);
+}
+
+// True when Void, Dim, or Full-Passthrough-Edit needs the dedicated lightweight
+// half-resolution RGBA8 no-depth backdrop swapchain (XR_SC_PT_BACKDROP).
+// 3D rooms never use this swapchain; they apply the cutout directly in roomSwapchain.
+int ptWinUsesBackdropSwapchain(XrCtx* ctx) {
+    if (ctx == NULL || !ctx->alphaBlendSupported || immersiveActive(ctx)) {
+        return 0;
+    }
+    int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
+    if (inRoom) {
+        return 0;
+    }
+    if (ptWinShowsOutline(ctx)) {
+        return 1;
+    }
+    if (ptWinShowsCutout(ctx)) {
+        // Full un-dimmed passthrough already shows the real world everywhere.
+        if (ctx->passthrough && !ctx->passthroughDim) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static GLuint linkPtWinProgram(const char* fragSrc, const char* what) {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, PT_WINDOW_VERTEX_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragSrc);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) glDeleteShader(vs);
+        if (fs != 0) glDeleteShader(fs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "a_localXZ");
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+        LOGE("ptwin %s program link failed: %s", what, log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+
+static int ensurePtWinPrograms(XrCtx* ctx) {
+    if (ctx->ptWinCutProgram != 0 && ctx->ptWinOutlineProgram != 0 && ctx->ptWinQuadVbo != 0) {
+        return 1;
+    }
+    if (ctx->ptWinGlFailed) {
+        return 0;
+    }
+    ctx->ptWinCutProgram = linkPtWinProgram(PT_WINDOW_CUT_FRAGMENT_SRC, "cut");
+    ctx->ptWinOutlineProgram = linkPtWinProgram(PT_WINDOW_OUTLINE_FRAGMENT_SRC, "outline");
+    if (ctx->ptWinCutProgram == 0 || ctx->ptWinOutlineProgram == 0) {
+        destroyPassthroughWindowGl(ctx);
+        ctx->ptWinGlFailed = 1;
+        return 0;
+    }
+    ctx->ptWinCutViewProjUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_viewProj");
+    ctx->ptWinCutCenterUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_center");
+    ctx->ptWinCutCosSinUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_cosSin");
+    ctx->ptWinCutQuadHalfUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_quadHalfExt");
+    ctx->ptWinCutRectUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_rectParams");
+
+    ctx->ptWinOutlineViewProjUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_viewProj");
+    ctx->ptWinOutlineCenterUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_center");
+    ctx->ptWinOutlineCosSinUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_cosSin");
+    ctx->ptWinOutlineQuadHalfUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_quadHalfExt");
+    ctx->ptWinOutlineRectUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_rectParams");
+    ctx->ptWinOutlineHoverCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_hoverCorner");
+    ctx->ptWinOutlineActiveCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_activeCorner");
+    ctx->ptWinOutlinePulseUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_pulse");
+
+    static const float unitQuad[8] = {
+        -1.0f, -1.0f,
+         1.0f, -1.0f,
+        -1.0f,  1.0f,
+         1.0f,  1.0f
+    };
+    glGenBuffers(1, &ctx->ptWinQuadVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(unitQuad), unitQuad, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return 1;
+}
+
+// Lazily creates the lightweight half-resolution side-by-side RGBA8 backdrop
+// swapchain + color-only FBO (no depth buffer, no room shader compilation).
+static int ensurePtBackdropSwapchain(XrCtx* ctx) {
+    if (ctx->ptBackdropSwapchain != XR_NULL_HANDLE && ctx->ptBackdropFbo != 0) {
+        return 1;
+    }
+    if (ctx->ptBackdropFailed || ctx->session == XR_NULL_HANDLE) {
+        return 0;
+    }
+    int fullW = 0;
+    int fullH = 0;
+    worldEyeSize(ctx, &fullW, &fullH);
+    int eyeW = (fullW / 2) & ~3;
+    int eyeH = (fullH / 2) & ~3;
+    if (eyeW < 256) eyeW = 256;
+    if (eyeH < 256) eyeH = 256;
+
+    if (!createArtSwapchain(ctx, eyeW * ROOM_EYES, eyeH, "create pt backdrop swapchain",
+                            &ctx->ptBackdropSwapchain, &ctx->ptBackdropImages,
+                            &ctx->ptBackdropImageCount)) {
+        ctx->ptBackdropFailed = 1;
+        return 0;
+    }
+    glGenFramebuffers(1, &ctx->ptBackdropFbo);
+    ctx->ptBackdropEyeW = eyeW;
+    ctx->ptBackdropEyeH = eyeH;
+    ctx->ptBackdropRendered = 0;
+    ctx->ptBackdropViewsValid = 0;
+    ctx->ptBackdropEnvKind = 0;
+    LOGEV("pt backdrop ready at %dx%d per eye (no depth), swapchains alive %d",
+          eyeW, eyeH, ctx->swapchainsAlive);
+    return 1;
+}
+
+void releasePtBackdropSwapchain(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    destroyArtSwapchain(ctx, &ctx->ptBackdropSwapchain, &ctx->ptBackdropImages);
+    ctx->ptBackdropImageCount = 0;
+    if (ctx->ptBackdropFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->ptBackdropFbo);
+        ctx->ptBackdropFbo = 0;
+    }
+    ctx->ptBackdropEyeW = 0;
+    ctx->ptBackdropEyeH = 0;
+    ctx->ptBackdropRendered = 0;
+    ctx->ptBackdropViewsValid = 0;
+    ctx->ptBackdropEnvKind = 0;
+    ctx->ptBackdropFailed = 0;
+}
+
+void destroyPassthroughWindowGl(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->ptWinQuadVbo != 0) {
+        glDeleteBuffers(1, &ctx->ptWinQuadVbo);
+        ctx->ptWinQuadVbo = 0;
+    }
+    if (ctx->ptWinCutProgram != 0) {
+        glDeleteProgram(ctx->ptWinCutProgram);
+        ctx->ptWinCutProgram = 0;
+    }
+    if (ctx->ptWinOutlineProgram != 0) {
+        glDeleteProgram(ctx->ptWinOutlineProgram);
+        ctx->ptWinOutlineProgram = 0;
+    }
+    if (ctx->ptBackdropFbo != 0) {
+        glDeleteFramebuffers(1, &ctx->ptBackdropFbo);
+        ctx->ptBackdropFbo = 0;
+    }
+}
+
+// Renders either the linear-light world-space alpha cutout (isOutline == 0,
+// multiplying gamma-encoded RGB by pow(k, 1/2.2) and alpha by k via
+// glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA)) or the
+// edit-mode glowing outline + corner handles (isOutline == 1, premultiplied
+// GL_ONE/GL_ONE_MINUS_SRC_ALPHA) from the persistent unit-quad VBO into the
+// currently bound FBO, then restores all modified GL state cleanly (L1, L2).
+static int drawPtWinQuadEyes(XrCtx* ctx, int isOutline,
+                             int eyeW, int eyeH, const XrView views[ROOM_EYES],
+                             float farZ, int restoreDepthTest) {
+    if (!ensurePtWinPrograms(ctx) || !ctx->ptWin.hasRegion) {
+        return 0;
+    }
+    float halfW = ctx->ptWin.width * 0.5f;
+    float halfD = ctx->ptWin.depth * 0.5f;
+    float qx = halfW + PT_WIN_QUAD_MARGIN_M;
+    float qz = halfD + PT_WIN_QUAD_MARGIN_M;
+    float cosY = cosf(ctx->ptWin.yaw);
+    float sinY = sinf(ctx->ptWin.yaw);
+    float clipFar = farZ > 1.0f ? farZ : ROOM_FAR_MIN_M;
+
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)0);
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+
+    GLint uViewProj;
+    if (!isOutline) {
+        glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA);
+        glUseProgram(ctx->ptWinCutProgram);
+        glUniform3f(ctx->ptWinCutCenterUniform,
+                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+        glUniform2f(ctx->ptWinCutCosSinUniform, cosY, sinY);
+        glUniform2f(ctx->ptWinCutQuadHalfUniform, qx, qz);
+        glUniform4f(ctx->ptWinCutRectUniform,
+                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
+        uViewProj = ctx->ptWinCutViewProjUniform;
+    } else {
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(ctx->ptWinOutlineProgram);
+        glUniform3f(ctx->ptWinOutlineCenterUniform,
+                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+        glUniform2f(ctx->ptWinOutlineCosSinUniform, cosY, sinY);
+        glUniform2f(ctx->ptWinOutlineQuadHalfUniform, qx, qz);
+        glUniform4f(ctx->ptWinOutlineRectUniform,
+                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
+        glUniform1i(ctx->ptWinOutlineHoverCornerUniform, ctx->ptWinEdit.hoverCorner);
+        glUniform1i(ctx->ptWinOutlineActiveCornerUniform, ctx->ptWinEdit.activeCorner);
+        double sec = (double)(nowNs() % 10000000000LL) * 1e-9;
+        float pulse = 0.88f + 0.12f * sinf((float)(sec * 4.5));
+        glUniform1f(ctx->ptWinOutlinePulseUniform, pulse);
+        uViewProj = ctx->ptWinOutlineViewProjUniform;
+    }
+
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
+        float proj[16];
+        float view[16];
+        float viewProj[16];
+        projectionFromFov(proj, views[eye].fov, ROOM_NEAR_M, clipFar);
+        viewFromPose(view, views[eye].pose);
+        matMul(viewProj, proj, view);
+        glUniformMatrix4fv(uViewProj, 1, GL_FALSE, viewProj);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    glDisable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+    if (restoreDepthTest) {
+        glEnable(GL_DEPTH_TEST);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glUseProgram(0);
+    return 1;
+}
+
 // Draws the room into its own image, one half per eye. The layer that shows it
 // is submitted in endFrame, with the very poses drawn from here. Nothing is
 // created in here: prepareRoom has already been round.
@@ -1031,6 +1331,19 @@ void renderRoom(XrCtx* ctx) {
         drawRoomEyes(ctx);
     }
 
+    int cutDrawn = 0;
+    int outlineDrawn = 0;
+    if (ptWinShowsCutout(ctx)) {
+        cutDrawn = drawPtWinQuadEyes(ctx, 0, ctx->roomEyeWidth, ctx->roomEyeHeight,
+                                     ctx->roomViews, ctx->roomFarZ, 1);
+    }
+    if (ptWinShowsOutline(ctx)) {
+        outlineDrawn = drawPtWinQuadEyes(ctx, 1, ctx->roomEyeWidth, ctx->roomEyeHeight,
+                                         ctx->roomViews, ctx->roomFarZ, 1);
+    }
+    ctx->ptWinRoomHasCut = (cutDrawn || outlineDrawn) ? 1 : 0;
+    ctx->ptWinRoomGen = ctx->ptWinStateGen;
+
     if (roomTiming) {
         pfnEndQuery(GL_TIME_ELAPSED_EXT);
         ctx->gpuTimerActive = 0;
@@ -1040,9 +1353,8 @@ void renderRoom(XrCtx* ctx) {
     }
 
     glDisable(GL_DEPTH_TEST);
-    // Handed back exactly as the other passes expect to find it: no buffers
-    // bound, since they all draw from client arrays, and only the two attribute
-    // arrays they use left on
+    // Handed back cleanly per renderRoom's contract: no buffers bound and no
+    // stale room attrib arrays left enabled.
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1052,6 +1364,127 @@ void renderRoom(XrCtx* ctx) {
     XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
     xrReleaseSwapchainImage(ctx->roomSwapchain, &release);
     ctx->roomRendered = 1;
+    ctx->roomRenderedThisFrame = 1;
+    if (ctx->ptWinRoomHasCut) {
+        ctx->ptWinLastRoomRenderNs = nowNs();
+        XrPosef headNow;
+        if (locateHeadInLocal(ctx, &headNow)) {
+            ctx->ptWinLastRoomHeadPose = headNow;
+            ctx->ptWinLastRoomHeadValid = 1;
+        }
+    }
+}
+
+// Renders the dedicated lightweight half-res RGBA8 no-depth backdrop swapchain
+// for Void, Dim, or Full-Passthrough-Edit. Re-rendered every display frame with
+// the current stereo views whenever submitted (H1) so head translation never
+// causes parallax drift or frustum-edge full-passthrough leaks.
+static void renderPtBackdrop(XrCtx* ctx, int envKind) {
+    if (!ensurePtBackdropSwapchain(ctx) || !ensurePtWinPrograms(ctx)) {
+        return;
+    }
+    if (!locateStereoViews(ctx, ctx->localSpace, ctx->ptBackdropViews)) {
+        return;
+    }
+
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (!checkXr(xrAcquireSwapchainImage(ctx->ptBackdropSwapchain, &acquire, &index),
+                 "acquire pt backdrop image")) {
+        return;
+    }
+    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wait.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(ctx->ptBackdropSwapchain, &wait);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->ptBackdropFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->ptBackdropImages[index].image, 0);
+    if (!ctx->ptBackdropRendered) {
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            LOGE("pt backdrop framebuffer incomplete: 0x%x", status);
+        }
+    }
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+
+    int inFullPt = (envKind == 3);
+    int inDim = (envKind == 2);
+    if (inFullPt) {
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    } else if (inDim) {
+        glClearColor(0.0f, 0.0f, 0.0f, (float)DIMMER_ALPHA_BYTE / 255.0f);
+    } else {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (ptWinShowsCutout(ctx) && !inFullPt) {
+        drawPtWinQuadEyes(ctx, 0, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
+                          ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
+    }
+    if (ptWinShowsOutline(ctx)) {
+        drawPtWinQuadEyes(ctx, 1, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
+                          ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(ctx->ptBackdropSwapchain, &release);
+
+    ctx->ptBackdropRendered = 1;
+    ctx->ptBackdropViewsValid = 1;
+    ctx->ptBackdropEnvKind = envKind;
+    ctx->ptBackdropGen = ctx->ptWinStateGen;
+}
+
+// Updates passthrough-window rendering for this display frame (H1, M-a, M1a/M1b):
+// - 3D room: keeps the room's normal video cadence; triggers an extra room pass
+//   on toggle, edit, rect/recentre change, OR when the video produced no new
+//   frame (paused / low fps) and the head moved > 1 cm or rotated > 0.5 deg
+//   since the last room render, capped at 30 Hz (M-a).
+// - Void / Dim / Full-PT edit: re-renders the lightweight half-res no-depth
+//   backdrop swapchain every display frame with the current stereo views so a
+//   depthless projection layer never drifts under translation or leaks full
+//   passthrough past the old frustum edge (H1).
+void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
+    if (ctx == NULL || !ctx->shouldRender) {
+        return;
+    }
+    int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
+    if (inRoom) {
+        int wantRoomCut = (ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx)) ? 1 : 0;
+        int needsExtraRoomPass = !ctx->roomRenderedThisFrame
+                && (ctx->ptWinRoomHasCut != wantRoomCut
+                    || (wantRoomCut && (ctx->ptWinRoomGen != ctx->ptWinStateGen
+                                        || !ctx->roomRendered
+                                        || ptWinShowsOutline(ctx))));
+        if (!needsExtraRoomPass && wantRoomCut && !ctx->roomRenderedThisFrame) {
+            XrPosef curHead;
+            int curHeadValid = locateHeadInLocal(ctx, &curHead);
+            if (ptWinRoomNeedsParallaxRefresh(ctx->roomRenderedThisFrame,
+                                              ctx->ptWinLastRoomHeadValid,
+                                              ctx->ptWinLastRoomHeadPose,
+                                              curHeadValid, curHead,
+                                              ctx->ptWinLastRoomRenderNs,
+                                              nowNs())) {
+                needsExtraRoomPass = 1;
+            }
+        }
+        if (needsExtraRoomPass) {
+            prepareRoom(ctx);
+            renderRoom(ctx);
+        }
+        return;
+    }
+    if (!ptWinUsesBackdropSwapchain(ctx)) {
+        return;
+    }
+    int envKind = (ctx->passthrough && !ctx->passthroughDim) ? 3
+            : ((ctx->passthrough && ctx->passthroughDim) ? 2 : 1);
+    renderPtBackdrop(ctx, envKind);
 }
 
 // The model of a room going up that will not be put in: a newer pick, a

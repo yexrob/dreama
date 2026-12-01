@@ -1341,3 +1341,95 @@ const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC =
     "    if (c.a <= 0.002) discard;\n"
     "    fragColor = c;\n"
     "}\n";
+
+// World-locked passthrough window ("透视键盘区") quad in LOCAL desk plane:
+// reads normalized unit-quad vertices [-1, 1] from a static VBO and scales by
+// u_quadHalfExt, sharing the exact horizontal rotation convention as
+// ptWinLocalXZToWorld in xr_passthrough_window.c.
+const char* const PT_WINDOW_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec2 a_localXZ;\n"
+    "uniform mat4 u_viewProj;\n"
+    "uniform vec3 u_center;\n"
+    "uniform vec2 u_cosSin;\n"
+    "uniform vec2 u_quadHalfExt;\n"
+    "out vec2 v_localXZ;\n"
+    "void main() {\n"
+    "    vec2 localXZ = a_localXZ * u_quadHalfExt;\n"
+    "    vec3 worldPos = vec3(\n"
+    "        u_center.x + localXZ.x * u_cosSin.x + localXZ.y * u_cosSin.y,\n"
+    "        u_center.y,\n"
+    "        u_center.z - localXZ.x * u_cosSin.y + localXZ.y * u_cosSin.x\n"
+    "    );\n"
+    "    gl_Position = u_viewProj * vec4(worldPos, 1.0);\n"
+    "    v_localXZ = localXZ;\n"
+    "}\n";
+
+// Cutout pass: rendered with glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA)
+// over the already-drawn environment (3D room, dimmed backdrop, or void black).
+// Because room colours are stored gamma-encoded (~2.2) without GL_FRAMEBUFFER_SRGB_EXT,
+// scaling RGB by pow(keepAlpha, 1/2.2) multiplies linear light by keepAlpha while setting
+// alpha to keepAlpha (0 inside, 1.5 cm Hermite feather, 1 outside), preventing an sRGB dark fringe.
+const char* const PT_WINDOW_CUT_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_localXZ;\n"
+    "uniform vec4 u_rectParams;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec2 halfExt = u_rectParams.xy;\n"
+    "    float rad = u_rectParams.z;\n"
+    "    float feather = max(u_rectParams.w, 1e-5);\n"
+    "    vec2 q = abs(v_localXZ) - (halfExt - vec2(rad));\n"
+    "    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
+    "    float keepAlpha = smoothstep(0.0, feather, sdf);\n"
+    "    float srgbFactor = keepAlpha > 0.0 ? pow(keepAlpha, 1.0 / 2.2) : 0.0;\n"
+    "    fragColor = vec4(srgbFactor, srgbFactor, srgbFactor, keepAlpha);\n"
+    "}\n";
+
+// Edit-mode glowing outline + four corner resize handles, rendered with
+// premultiplied GL_ONE, GL_ONE_MINUS_SRC_ALPHA only while editing.
+const char* const PT_WINDOW_OUTLINE_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_localXZ;\n"
+    "uniform vec4 u_rectParams;\n"
+    "uniform int u_hoverCorner;\n"
+    "uniform int u_activeCorner;\n"
+    "uniform float u_pulse;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec2 halfExt = u_rectParams.xy;\n"
+    "    float rad = u_rectParams.z;\n"
+    "    vec2 q = abs(v_localXZ) - (halfExt - vec2(rad));\n"
+    "    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
+    "    float d = abs(sdf);\n"
+    "    float core = 1.0 - smoothstep(0.0022, 0.0048, d);\n"
+    "    float halo = exp(-d / 0.012) * 0.52 * u_pulse;\n"
+    "    vec3 amber = vec3(0.94, 0.66, 0.34);\n"
+    "    vec3 coreCol = vec3(1.00, 0.93, 0.78);\n"
+    "    float alpha = clamp(core * 0.95 + halo, 0.0, 1.0);\n"
+    "    vec3 col = mix(amber, coreCol, core);\n"
+    "    vec2 corners[4];\n"
+    "    corners[0] = vec2(-halfExt.x, -halfExt.y);\n"
+    "    corners[1] = vec2( halfExt.x, -halfExt.y);\n"
+    "    corners[2] = vec2( halfExt.x,  halfExt.y);\n"
+    "    corners[3] = vec2(-halfExt.x,  halfExt.y);\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        float cd = length(v_localXZ - corners[i]);\n"
+    "        bool active = (i == u_activeCorner);\n"
+    "        bool hovered = (i == u_hoverCorner);\n"
+    "        float rDot = active ? 0.017 : (hovered ? 0.015 : 0.011);\n"
+    "        float dotCore = 1.0 - smoothstep(rDot * 0.65, rDot, cd);\n"
+    "        float dotHalo = exp(-cd / (rDot * 1.4)) * (active || hovered ? 0.75 : 0.42);\n"
+    "        float dotA = clamp(dotCore + dotHalo, 0.0, 1.0);\n"
+    "        if (dotA > 0.005) {\n"
+    "            vec3 dotCol = (active || hovered) ? vec3(1.0, 0.96, 0.85) : coreCol;\n"
+    "            col = mix(col, dotCol, dotA);\n"
+    "            alpha = max(alpha, dotA);\n"
+    "        }\n"
+    "    }\n"
+    "    if (alpha <= 0.004) discard;\n"
+    "    fragColor = vec4(col * alpha, alpha);\n"
+    "}\n";

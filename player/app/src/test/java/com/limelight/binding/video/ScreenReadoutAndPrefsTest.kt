@@ -327,7 +327,22 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(XrShared.IN_ADJUST_NOMINAL_W_MM + 1, XrShared.IN_LOCAL_SUMMON)
         assertEquals(XrShared.IN_LOCAL_SUMMON + 1, XrShared.IN_IMMERSIVE_DOCK)
         assertEquals(XrShared.IN_IMMERSIVE_DOCK + 1, XrShared.IN_PALETTE_DOCK)
-        assertEquals(XrShared.IN_PALETTE_DOCK + 1, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_PALETTE_DOCK + 1, XrShared.IN_PT_WIN_ACTIVE)
+        assertEquals(XrShared.IN_PT_WIN_ACTIVE + 1, XrShared.IN_PT_WIN_EDITING)
+        assertEquals(XrShared.IN_PT_WIN_EDITING + 1, XrShared.IN_PT_WIN_DIRTY)
+        assertEquals(XrShared.IN_PT_WIN_DIRTY + 1, XrShared.IN_PT_WIN_COMMIT_TOAST)
+        assertEquals(XrShared.IN_PT_WIN_COMMIT_TOAST + 1, XrShared.IN_PT_WIN_PICKER_ACTION)
+        assertEquals(XrShared.IN_PT_WIN_PICKER_ACTION + 1, XrShared.IN_PT_WIN_ENABLED)
+        assertEquals(XrShared.IN_PT_WIN_ENABLED + 1, XrShared.IN_PT_WIN_HAS_REGION)
+        assertEquals(XrShared.IN_PT_WIN_HAS_REGION + 1, XrShared.IN_PT_WIN_CX)
+        assertEquals(XrShared.IN_PT_WIN_CX + 1, XrShared.IN_PT_WIN_CY)
+        assertEquals(XrShared.IN_PT_WIN_CY + 1, XrShared.IN_PT_WIN_CZ)
+        assertEquals(XrShared.IN_PT_WIN_CZ + 1, XrShared.IN_PT_WIN_W)
+        assertEquals(XrShared.IN_PT_WIN_W + 1, XrShared.IN_PT_WIN_D)
+        assertEquals(XrShared.IN_PT_WIN_D + 1, XrShared.IN_PT_WIN_YAW)
+        assertEquals(XrShared.IN_PT_WIN_YAW + 1, XrShared.IN_PT_WIN_FRAME)
+        assertEquals(XrShared.IN_PT_WIN_FRAME + 1, XrShared.IN_PT_WIN_APPLIED_SEQ)
+        assertEquals(XrShared.IN_PT_WIN_APPLIED_SEQ + 1, XrShared.IN_SLOTS)
         assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
         assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
         assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
@@ -1081,5 +1096,55 @@ class ScreenReadoutAndPrefsTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun passthroughWindowCatchUpAndPickerRebuildBackoffL3L4() {
+        // L3: Native echo is gated until appliedSeq >= sentSeq so unapplied toggles
+        // are never adopted or persisted from stale native state.
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(0, 0))
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(5, 5))
+        assertTrue(XrRenderer.isPtWinNativeCaughtUp(6, 5))
+        assertFalse(XrRenderer.isPtWinNativeCaughtUp(4, 5))
+
+        // L4: Picker rebuild schedules when state differs and not drawing/failed.
+        assertTrue(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
+            ),
+        )
+        // Never schedules while already drawing or already matching drawn state.
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                /* drawing = */ true, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
+            ),
+        )
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ true, /* drawnEditing = */ false,
+                /* failed = */ false, /* failedOn = */ false, /* failedEditing = */ false,
+            ),
+        )
+        // Backs off when (wantOn, wantEditing) matches the previously failed state!
+        assertFalse(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ false,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ true, /* failedOn = */ true, /* failedEditing = */ false,
+            ),
+        )
+        // Retries cleanly once target state changes to a different (on, editing) pair!
+        assertTrue(
+            XrRenderer.shouldSchedulePickerGridRebuild(
+                /* drawing = */ false, /* wantOn = */ true, /* wantEditing = */ true,
+                /* drawnOn = */ false, /* drawnEditing = */ false,
+                /* failed = */ true, /* failedOn = */ true, /* failedEditing = */ false,
+            ),
+        )
     }
 }

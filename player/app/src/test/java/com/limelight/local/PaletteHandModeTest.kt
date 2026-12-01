@@ -112,14 +112,27 @@ class PaletteHandModeTest {
         val top = frame(c, pageStep = 1)
         assertFalse(top.changed)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, top.hapticKind)
-        // Down: the hand-mode page, then the limit
+        // Down: the hand-mode page, then passthrough-window page (with ALPHA_BLEND), then limit
         assertTrue(frame(c, pageStep = -1).changed)
         assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
+        assertTrue(frame(c, pageStep = -1).changed)
+        assertEquals(PaletteController.SCREEN_PAGE_PT_WINDOW, c.screenPage)
         val bottom = frame(c, pageStep = -1)
         assertFalse(bottom.changed)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, bottom.hapticKind)
         assertTrue(frame(c, pageStep = 1).changed)
+        assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
+        assertTrue(frame(c, pageStep = 1).changed)
         assertEquals(0, c.screenPage)
+
+        // Without ALPHA_BLEND the passthrough-window page is hidden and hand-mode is the last page
+        val noAlpha = PaletteController(alphaBlendSupported = false)
+        noAlpha.selectTab(screen)
+        assertTrue(frame(noAlpha, pageStep = -1).changed)
+        assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, noAlpha.screenPage)
+        val noAlphaBottom = frame(noAlpha, pageStep = -1)
+        assertFalse(noAlphaBottom.changed)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, noAlphaBottom.hapticKind)
 
         // "‹ 返回" on row 3 goes back to the first page
         c.stepPage(-1)

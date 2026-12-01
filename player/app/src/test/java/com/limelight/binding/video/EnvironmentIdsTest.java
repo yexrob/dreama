@@ -137,11 +137,12 @@ public class EnvironmentIdsTest {
     @Test
     public void theGridFitsItsCells() {
         // One band of five square cells with every environment in it and no
-        // blank tile left over
+        // blank tile left over, plus the optional passthrough-window footer strip
         assertEquals(1, PICKER_ROWS);
         assertEquals(5, PICKER_COLS);
         assertEquals(PICKER_CELL_PX * PICKER_COLS, PICKER_TEX_W);
-        assertEquals(PICKER_HEADER_PX + PICKER_CELL_PX, PICKER_TEX_H);
+        assertEquals(PICKER_HEADER_PX + PICKER_CELL_PX, PICKER_BASE_TEX_H);
+        assertEquals(PICKER_BASE_TEX_H + PICKER_FOOTER_PX, PICKER_TEX_H);
         assertEquals(PICKER_CELLS, ENV_CELL_COUNT);
     }
 }

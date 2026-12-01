@@ -302,6 +302,10 @@ final class XrPanels {
     // since a panel only ever lives as long as one session
     private final String[] pickerHeaders;
     private final String[] pickerNames;
+    private final String pickerPtWinOn;
+    private final String pickerPtWinOff;
+    private final String pickerPtWinRemark;
+    private final String pickerPtWinDone;
     private final String[] cogTabs;
     private final String cogRoomTab;
     private final String[] sliderRows;
@@ -336,6 +340,10 @@ final class XrPanels {
         this.streamAbsoluteMouse = prefs != null && prefs.absoluteMouseMode;
         pickerHeaders = words(PICKER_HEADERS);
         pickerNames = words(PICKER_NAMES);
+        pickerPtWinOn = context.getString(R.string.vr_picker_pt_window_on);
+        pickerPtWinOff = context.getString(R.string.vr_picker_pt_window_off);
+        pickerPtWinRemark = context.getString(R.string.vr_palette_pt_window_remark);
+        pickerPtWinDone = context.getString(R.string.vr_palette_pt_window_done);
         cogTabs = words(COG_TABS);
         if (streamingMode && cogTabs.length > COG_TAB_ABOUT) {
             cogTabs[COG_TAB_ABOUT] = context.getString(R.string.vr_stream_tab_title);
@@ -441,10 +449,14 @@ final class XrPanels {
      * shader.
      */
     ByteBuffer buildPickerGrid() {
-        return buildPickerGridInto(null);
+        return buildPickerGridInto(null, false, false);
     }
 
     ByteBuffer buildPickerGridInto(ByteBuffer staging) {
+        return buildPickerGridInto(staging, false, false);
+    }
+
+    ByteBuffer buildPickerGridInto(ByteBuffer staging, boolean ptWindowOn, boolean ptWindowEditing) {
         final float pad = 7.0f;
         // Matches the radius of the hover ring drawn over it, which is a
         // fraction of the cell rather than a pixel count
@@ -549,6 +561,42 @@ final class XrPanels {
             }
             canvas.drawText(name, tile.centerX(), tile.bottom - 15.0f, label);
         }
+
+        // Passthrough keyboard window footer strip (cropped out by native layer when ALPHA_BLEND is unavailable)
+        float footerTop = PICKER_BASE_TEX_H + 10.0f;
+        float footerBot = PICKER_TEX_H - 12.0f;
+        float pillRadius = 16.0f;
+        Paint pillText = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pillText.setTextSize(24.0f);
+        pillText.setTextAlign(Paint.Align.CENTER);
+        Paint.FontMetrics pm = pillText.getFontMetrics();
+        float pillBaseY = (footerTop + footerBot) * 0.5f - (pm.ascent + pm.descent) * 0.5f;
+
+        RectF togglePill = new RectF(PICKER_PT_TOGGLE_L * PICKER_TEX_W, footerTop,
+                PICKER_PT_TOGGLE_R * PICKER_TEX_W, footerBot);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(ptWindowOn ? 0xFFF0A957 : 0x26FFFFFF);
+        canvas.drawRoundRect(togglePill, pillRadius, pillRadius, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.0f);
+        paint.setColor(ptWindowOn ? 0xFFF0A957 : 0x55FFFFFF);
+        canvas.drawRoundRect(togglePill, pillRadius, pillRadius, paint);
+        pillText.setColor(ptWindowOn ? 0xFF141416 : Color.WHITE);
+        canvas.drawText(ptWindowOn ? pickerPtWinOn : pickerPtWinOff,
+                togglePill.centerX(), pillBaseY, pillText);
+
+        RectF editPill = new RectF(PICKER_PT_EDIT_L * PICKER_TEX_W, footerTop,
+                PICKER_PT_EDIT_R * PICKER_TEX_W, footerBot);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(ptWindowEditing ? 0xFFF0A957 : 0x26FFFFFF);
+        canvas.drawRoundRect(editPill, pillRadius, pillRadius, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.0f);
+        paint.setColor(ptWindowEditing ? 0xFFF0A957 : 0x55FFFFFF);
+        canvas.drawRoundRect(editPill, pillRadius, pillRadius, paint);
+        pillText.setColor(ptWindowEditing ? 0xFF141416 : Color.WHITE);
+        canvas.drawText(ptWindowEditing ? pickerPtWinDone : pickerPtWinRemark,
+                editPill.centerX(), pillBaseY, pillText);
 
         return copyAndRecycle(grid, staging);
     }

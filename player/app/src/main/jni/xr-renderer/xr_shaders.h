@@ -54,5 +54,8 @@ extern const char* const DANMAKU_SHADOW_VERTEX_SRC;
 extern const char* const DANMAKU_SHADOW_FRAGMENT_SRC;
 extern const char* const DANMAKU_SURROUND_FALLBACK_VERTEX_SRC;
 extern const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC;
+extern const char* const PT_WINDOW_VERTEX_SRC;
+extern const char* const PT_WINDOW_CUT_FRAGMENT_SRC;
+extern const char* const PT_WINDOW_OUTLINE_FRAGMENT_SRC;
 
 #endif
