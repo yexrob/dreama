@@ -141,11 +141,35 @@ final class MultiScreenHostTests: XCTestCase {
             XCTAssertEqual(twelve[s], 2_181)
         }
 
-        // Low floor clamping never drops below per-screen floors
-        let low = BitrateAllocator.allocate(totalKbps: 2_000, secondaryScreens: [1, 2])
-        XCTAssertGreaterThanOrEqual(low[0] ?? 0, BitrateAllocator.minPrimaryKbps)
-        XCTAssertGreaterThanOrEqual(low[1] ?? 0, BitrateAllocator.minSecondaryKbps)
-        XCTAssertGreaterThanOrEqual(low[2] ?? 0, BitrateAllocator.minSecondaryKbps)
+        // Floor scaling: sum across all screens must NEVER exceed totalKbps even with many extras at low bitrate.
+        let low2 = BitrateAllocator.allocate(totalKbps: 2_000, secondaryScreens: [1, 2])
+        XCTAssertLessThanOrEqual(low2.values.reduce(0, +), 2_000)
+        XCTAssertGreaterThanOrEqual(low2[0] ?? 0, 1_200) // primary keeps >= 60%
+        XCTAssertGreaterThan(low2[1] ?? 0, 0)
+        XCTAssertEqual(low2[1], low2[2])
+
+        // 15 extras at 2000 kbps: nominal floors would be 9000 kbps, scaled floors must stay <= 2000 kbps
+        let fifteenLow = BitrateAllocator.allocate(totalKbps: 2_000, secondaryScreens: Array(1...15))
+        let fifteenLowSum = fifteenLow.values.reduce(0, +)
+        XCTAssertLessThanOrEqual(fifteenLowSum, 2_000, "sum \(fifteenLowSum) must not exceed 2000 kbps")
+        XCTAssertGreaterThanOrEqual(fifteenLow[0] ?? 0, 800, "primary must keep at least 40% (800 kbps)")
+        for s: UInt8 in 1...15 {
+            XCTAssertGreaterThan(fifteenLow[s] ?? 0, 0)
+            XCTAssertEqual(fifteenLow[s], fifteenLow[1])
+        }
+
+        // Sweep total bitrates and screen counts to verify sum <= total and primary share invariant
+        for total: UInt32 in [500, 1_500, 2_000, 5_000, 10_000, 40_000] {
+            for extraCount in 1...20 {
+                let secs = (1...extraCount).map { UInt8($0) }
+                let split = BitrateAllocator.allocate(totalKbps: total, secondaryScreens: secs)
+                let sum = split.values.reduce(0, +)
+                XCTAssertLessThanOrEqual(sum, total, "sum \(sum) exceeded \(total) for \(extraCount) extras")
+                let expectedShare = BitrateAllocator.primaryShare(forTotalScreens: 1 + extraCount)
+                XCTAssertGreaterThanOrEqual(Double(split[0] ?? 0) + 1.0, Double(total) * expectedShare,
+                                            "primary dropped below share for total=\(total) extras=\(extraCount)")
+            }
+        }
     }
 
     func testMultiDisplayInputMappingAndDragAcrossDisplays() {

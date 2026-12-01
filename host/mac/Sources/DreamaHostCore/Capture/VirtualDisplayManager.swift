@@ -296,12 +296,20 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     public static let defaultAdvertisedMaxExtraScreens: UInt8 = 15
     public static let recoveryFileName = "virtual-displays-recovery.json"
 
+    private final class DisplayIDBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: CGDirectDisplayID = 0
+        func set(_ id: CGDirectDisplayID) { lock.withLock { value = id } }
+        func get() -> CGDirectDisplayID { lock.withLock { value } }
+    }
+
     private struct ManagedDisplay {
         var slot: VirtualDisplaySlot
         var handle: VirtualDisplayHandle
         var vendorID: UInt32
         var productID: UInt32
         var serialNum: UInt32
+        var onTerminated: @Sendable (UInt8) -> Void
     }
 
     private let backend: VirtualDisplayBackend
@@ -356,20 +364,36 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
-    /// Pure geometry helper: arranges any number of virtual displays around `mainBounds` with zero
-    /// overlap and touching edges, matching the VR multi-screen layout:
-    /// - Screen 1 right of primary, Screen 2 left of primary (row 0)
-    /// - Screens 3, 4, 5 above primary (row +1: center, right, left; macOS negative Y)
-    /// - Screens 6, 7, 8 below primary (row -1: center, right, left; macOS positive Y)
+    /// Pure geometry helper: arranges any number of virtual displays outside the union of
+    /// `mainBounds` and all other `existingDisplayBounds` with zero overlap, matching the VR
+    /// multi-screen layout:
+    /// - Screen 1 right of existing union, Screen 2 left of existing union (row 0)
+    /// - Screens 3, 4, 5 above existing union (row +1: center, right, left; macOS negative Y)
+    /// - Screens 6, 7, 8 below existing union (row -1: center, right, left; macOS positive Y)
     /// - Additional screens extend rows 0, +1, -1 outward alternating right / left.
     public static func computeArrangement(mainBounds: CGRect,
+                                          existingDisplayBounds: [CGRect] = [],
                                           displays: [(screenIndex: UInt8, displayID: CGDirectDisplayID, size: CGSize)])
         -> [(displayID: CGDirectDisplayID, origin: CGPoint)] {
+        var occupiedUnion = mainBounds
+        for rect in existingDisplayBounds where rect.width > 0 && rect.height > 0 {
+            occupiedUnion = occupiedUnion.union(rect)
+        }
         let sorted = displays.sorted(by: { $0.screenIndex < $1.screenIndex })
         var origins: [(displayID: CGDirectDisplayID, origin: CGPoint)] = []
-        var rowRightX: [Int: CGFloat] = [0: mainBounds.maxX]
-        var rowLeftX: [Int: CGFloat] = [0: mainBounds.minX]
-        var rowCount: [Int: Int] = [0: 1] // primary occupies slot 0 of row 0
+        var rowRightX: [Int: CGFloat] = [0: occupiedUnion.maxX]
+        var rowLeftX: [Int: CGFloat] = [0: occupiedUnion.minX]
+        var rowCount: [Int: Int] = [0: 1] // primary/physical union occupies slot 0 of row 0
+        // Precompute vertical envelope of row 0 so upper (+1) and lower (-1) rows never overlap
+        // row-0 virtual displays even when a virtual display is taller than `occupiedUnion`.
+        var upperAnchorY = occupiedUnion.minY
+        var lowerAnchorY = occupiedUnion.maxY
+        for item in sorted where item.screenIndex > 0 {
+            let y0 = (mainBounds.minY + (mainBounds.height - item.size.height) * 0.5).rounded()
+            upperAnchorY = min(upperAnchorY, y0)
+            lowerAnchorY = max(lowerAnchorY, y0 + item.size.height)
+        }
+
         // Base row order: main row (0) up to 3 displays, then above (+1) up to 3, then below (-1) up to 3,
         // then extend outward alternating across rows 0, +1, -1.
         let primaryRowOrder = [0, 1, -1]
@@ -394,26 +418,26 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             case 0:
                 y = (mainBounds.minY + (mainBounds.height - item.size.height) * 0.5).rounded()
             case 1:
-                y = (mainBounds.minY - item.size.height).rounded()
+                y = (upperAnchorY - item.size.height).rounded()
             default:
-                y = mainBounds.maxY.rounded()
+                y = lowerAnchorY.rounded()
             }
 
             let x: CGFloat
             if countInRow == 0 {
-                // First display in an upper/lower row sits centered directly above/below primary.
+                // First display in an upper/lower row sits centered over/under primary.
                 let cx = (mainBounds.minX + (mainBounds.width - item.size.width) * 0.5).rounded()
                 x = cx
                 rowLeftX[row] = cx
                 rowRightX[row] = cx + item.size.width
             } else if countInRow % 2 == 1 {
                 // Odd index in row -> right side
-                let rx = (rowRightX[row] ?? mainBounds.maxX).rounded()
+                let rx = (rowRightX[row] ?? occupiedUnion.maxX).rounded()
                 x = rx
                 rowRightX[row] = rx + item.size.width
             } else {
                 // Even index in row -> left side
-                let lx = ((rowLeftX[row] ?? mainBounds.minX) - item.size.width).rounded()
+                let lx = ((rowLeftX[row] ?? occupiedUnion.minX) - item.size.width).rounded()
                 x = lx
                 rowLeftX[row] = lx
             }
@@ -423,7 +447,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return origins
     }
 
-    /// Creates up to `count` (`u8`) virtual displays arranged around `mainDisplayID`.
+    /// Creates up to `count` (`u8`) virtual displays arranged around `mainDisplayID` from scratch.
     /// Existing virtual displays are destroyed first. If the API is unavailable or creation fails for a
     /// screen, stops immediately and keeps the displays that succeeded so primary streaming is unaffected.
     @discardableResult
@@ -432,30 +456,77 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                                relativeTo mainDisplayID: CGDirectDisplayID,
                                onTerminated: @escaping @Sendable (UInt8) -> Void = { _ in }) -> [VirtualDisplaySlot] {
         destroyAllDisplays()
+        return ensureDisplays(count: count, preset: preset, relativeTo: mainDisplayID, onTerminated: onTerminated)
+    }
+
+    /// Ensures up to `count` (`u8`) virtual displays with `preset` exist around `mainDisplayID`,
+    /// reusing existing displays when the preset matches and only adding or removing the difference
+    /// so macOS windows stay put across reconnects and screen-count changes.
+    @discardableResult
+    public func ensureDisplays(count: Int,
+                               preset: VirtualDisplayPreset = .hidpi1440,
+                               relativeTo mainDisplayID: CGDirectDisplayID,
+                               onTerminated: @escaping @Sendable (UInt8) -> Void = { _ in }) -> [VirtualDisplaySlot] {
         let wanted = max(0, min(count, Int(UInt8.max)))
-        guard wanted > 0 else { return [] }
+        guard wanted > 0 else {
+            destroyAllDisplays()
+            return []
+        }
         guard backend.isAvailable else {
+            destroyAllDisplays()
             DreamaLog.warning("depth3d: CGVirtualDisplay API unavailable on this macOS runtime", category: "display")
             return []
         }
 
-        // Write recovery marker BEFORE creating any virtual display so a crash mid-creation is still caught.
-        let pid = pidProvider()
-        writeRecoveryMarker(VirtualDisplayRecoveryMarker(pid: pid, mainDisplayID: mainDisplayID, entries: []))
+        // If any existing display uses a different preset, recreate cleanly.
+        let presetMismatch: Bool = lock.withLock {
+            managed.values.contains { $0.slot.preset != preset }
+        }
+        if presetMismatch {
+            destroyAllDisplays()
+        }
 
-        var created: [ManagedDisplay] = []
+        // Remove surplus displays (> wanted) and update termination callbacks on retained displays.
+        let (surplusHandles, previousMainID, existingIndices): ([VirtualDisplayHandle], CGDirectDisplayID, Set<UInt8>) = lock.withLock {
+            var toInvalidate: [VirtualDisplayHandle] = []
+            for key in Array(managed.keys) {
+                if key > UInt8(wanted) {
+                    if let removed = managed.removeValue(forKey: key) {
+                        toInvalidate.append(removed.handle)
+                    }
+                } else if var entry = managed[key] {
+                    entry.onTerminated = onTerminated
+                    managed[key] = entry
+                }
+            }
+            return (toInvalidate, lastMainDisplayID, Set(managed.keys))
+        }
+        for h in surplusHandles {
+            h.invalidate()
+        }
+
+        // Ensure recovery marker exists before creating any new display so a crash mid-creation is caught.
+        let needsMarkerSeed = existingIndices.isEmpty
+        if needsMarkerSeed {
+            writeRecoveryMarker(VirtualDisplayRecoveryMarker(pid: pidProvider(), mainDisplayID: mainDisplayID, entries: []))
+        }
+
+        var newlyCreated: [ManagedDisplay] = []
         for idx in 1...UInt8(wanted) {
+            if existingIndices.contains(idx) { continue }
             let name = Self.displayName(for: idx)
             let config = VirtualDisplayConfig(screenIndex: idx, name: name, preset: preset)
+            let idBox = DisplayIDBox()
             guard let handle = backend.createDisplay(config: config, onTerminated: { [weak self] in
-                self?.handleDisplayTerminated(screenIndex: idx, forward: onTerminated)
+                self?.handleDisplayTerminated(screenIndex: idx, displayID: idBox.get())
             }) else {
                 DreamaLog.warning(
-                    "depth3d: failed to create virtual display screen=\(idx) name=\(name); stopping at \(created.count)/\(wanted)",
+                    "depth3d: failed to create virtual display screen=\(idx) name=\(name); stopping at \(existingIndices.count + newlyCreated.count)/\(wanted)",
                     category: "display"
                 )
                 break
             }
+            idBox.set(handle.displayID)
             let rawBounds = backend.displayBounds(handle.displayID)
             let effectiveSize = (rawBounds.width > 0 && rawBounds.height > 0) ? rawBounds.size : preset.fallbackLogicalSize
             let slot = VirtualDisplaySlot(
@@ -467,50 +538,105 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                 pixelHeight: Int(preset.maxPixelsHigh),
                 bounds: CGRect(origin: rawBounds.origin, size: effectiveSize)
             )
-            created.append(ManagedDisplay(slot: slot, handle: handle, vendorID: config.vendorID,
-                                          productID: config.productID, serialNum: config.serialNum))
+            newlyCreated.append(ManagedDisplay(slot: slot, handle: handle, vendorID: config.vendorID,
+                                               productID: config.productID, serialNum: config.serialNum,
+                                               onTerminated: onTerminated))
         }
 
-        guard !created.isEmpty else {
+        var allEntries: [ManagedDisplay] = lock.withLock {
+            for item in newlyCreated {
+                managed[item.slot.screenIndex] = item
+            }
+            lastMainDisplayID = mainDisplayID
+            return managed.values.sorted { $0.slot.screenIndex < $1.slot.screenIndex }
+        }
+
+        guard !allEntries.isEmpty else {
             removeRecoveryMarker()
             return []
         }
 
-        // Arrange created virtual displays relative to the streamed main display.
-        let mainBounds = backend.displayBounds(mainDisplayID)
-        if mainBounds.width > 0 && mainBounds.height > 0 {
-            let inputs = created.map { ($0.slot.screenIndex, $0.slot.displayID, $0.slot.bounds.size) }
-            let origins = Self.computeArrangement(mainBounds: mainBounds, displays: inputs)
-            if backend.configureOrigins(origins) {
-                for i in created.indices {
-                    if let placed = origins.first(where: { $0.displayID == created[i].slot.displayID }) {
-                        created[i].slot.bounds.origin = placed.origin
+        let topologyChanged = !newlyCreated.isEmpty || !surplusHandles.isEmpty || previousMainID != mainDisplayID
+        if topologyChanged {
+            let mainBounds = backend.displayBounds(mainDisplayID)
+            if mainBounds.width > 0 && mainBounds.height > 0 {
+                let virtualIDs = Set(allEntries.map(\.slot.displayID))
+                var existingPhysicalBounds: [CGRect] = [mainBounds]
+                for activeID in backend.activeDisplayIDs() where !virtualIDs.contains(activeID) && activeID != mainDisplayID {
+                    let b = backend.displayBounds(activeID)
+                    if b.width > 0 && b.height > 0 {
+                        existingPhysicalBounds.append(b)
                     }
                 }
-            } else {
-                DreamaLog.warning("depth3d: CGConfigureDisplayOrigin failed for virtual displays", category: "display")
+                let inputs = allEntries.map { ($0.slot.screenIndex, $0.slot.displayID, $0.slot.bounds.size) }
+                let origins = Self.computeArrangement(
+                    mainBounds: mainBounds,
+                    existingDisplayBounds: existingPhysicalBounds,
+                    displays: inputs
+                )
+                if backend.configureOrigins(origins) {
+                    for i in allEntries.indices {
+                        if let placed = origins.first(where: { $0.displayID == allEntries[i].slot.displayID }) {
+                            allEntries[i].slot.bounds.origin = placed.origin
+                        }
+                    }
+                    lock.withLock {
+                        for item in allEntries {
+                            if var current = managed[item.slot.screenIndex], current.slot.displayID == item.slot.displayID {
+                                current.slot.bounds.origin = item.slot.bounds.origin
+                                managed[item.slot.screenIndex] = current
+                            }
+                        }
+                    }
+                } else {
+                    DreamaLog.warning("depth3d: CGConfigureDisplayOrigin failed for virtual displays", category: "display")
+                }
             }
         }
 
-        lock.withLock {
-            lastMainDisplayID = mainDisplayID
-            managed.removeAll()
-            for item in created {
-                managed[item.slot.screenIndex] = item
-            }
-        }
         persistActiveMarkerLockedState()
-        DreamaLog.info("depth3d: created \(created.count) virtual display(s) relative to main=\(mainDisplayID)", category: "display")
-        return created.map(\.slot)
+        if !newlyCreated.isEmpty || !surplusHandles.isEmpty {
+            DreamaLog.info("depth3d: active \(allEntries.count) virtual display(s) (added \(newlyCreated.count), removed \(surplusHandles.count), reused \(existingIndices.count)) relative to main=\(mainDisplayID)",
+                           category: "display")
+        } else {
+            DreamaLog.info("depth3d: reused \(allEntries.count) existing virtual display(s) relative to main=\(mainDisplayID)",
+                           category: "display")
+        }
+        return allEntries.map(\.slot)
     }
 
     /// Destroys one virtual display (e.g. if capture/encoder setup failed for that screen).
-    public func destroyDisplay(screenIndex: UInt8) {
-        let removed: ManagedDisplay? = lock.withLock { managed.removeValue(forKey: screenIndex) }
+    /// When `expectedDisplayID` is provided, only destroys the slot if its current displayID matches.
+    public func destroyDisplay(screenIndex: UInt8, expectedDisplayID: CGDirectDisplayID? = nil) {
+        let removed: ManagedDisplay? = lock.withLock {
+            guard let current = managed[screenIndex] else { return nil }
+            if let expectedDisplayID, current.slot.displayID != expectedDisplayID { return nil }
+            return managed.removeValue(forKey: screenIndex)
+        }
         guard let removed else { return }
         removed.handle.invalidate()
         persistActiveMarkerLockedState()
         DreamaLog.info("depth3d: destroyed virtual display screen=\(screenIndex) id=\(removed.slot.displayID)", category: "display")
+    }
+
+    /// Destroys only displays whose `displayID` is in `displayIDs`, leaving any newer displays untouched.
+    public func destroyDisplays(matching displayIDs: Set<CGDirectDisplayID>) {
+        guard !displayIDs.isEmpty else { return }
+        let removedHandles: [VirtualDisplayHandle] = lock.withLock {
+            var handles: [VirtualDisplayHandle] = []
+            for (idx, entry) in managed where displayIDs.contains(entry.slot.displayID) {
+                managed.removeValue(forKey: idx)
+                handles.append(entry.handle)
+            }
+            if managed.isEmpty { lastMainDisplayID = 0 }
+            return handles
+        }
+        guard !removedHandles.isEmpty else { return }
+        for h in removedHandles {
+            h.invalidate()
+        }
+        persistActiveMarkerLockedState()
+        DreamaLog.info("depth3d: destroyed \(removedHandles.count) owned virtual display(s)", category: "display")
     }
 
     /// Destroys all managed virtual displays and clears the crash-recovery marker.
@@ -530,15 +656,20 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         }
     }
 
-    private func handleDisplayTerminated(screenIndex: UInt8, forward: @escaping @Sendable (UInt8) -> Void) {
-        let removed: ManagedDisplay? = lock.withLock {
+    private func handleDisplayTerminated(screenIndex: UInt8, displayID: CGDirectDisplayID) {
+        guard displayID != 0 else { return }
+        let removed: (ManagedDisplay, @Sendable (UInt8) -> Void)? = lock.withLock {
+            guard let current = managed[screenIndex], current.slot.displayID == displayID else {
+                return nil
+            }
             managed.removeValue(forKey: screenIndex)
+            return (current, current.onTerminated)
         }
-        guard let removed else { return }
-        removed.handle.invalidate()
+        guard let (entry, handler) = removed else { return }
+        entry.handle.invalidate()
         persistActiveMarkerLockedState()
-        DreamaLog.warning("depth3d: virtual display screen=\(screenIndex) terminated by system", category: "display")
-        forward(screenIndex)
+        DreamaLog.warning("depth3d: virtual display screen=\(screenIndex) id=\(displayID) terminated by system", category: "display")
+        handler(screenIndex)
     }
 
     // MARK: Crash recovery marker

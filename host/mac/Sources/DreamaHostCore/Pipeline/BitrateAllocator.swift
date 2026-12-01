@@ -22,16 +22,36 @@ public enum BitrateAllocator {
     }
 
     public static func allocate(totalKbps: UInt32, secondaryScreens: [UInt8]) -> [UInt8: UInt32] {
-        let clampedTotal = max(minTotalKbps, totalKbps)
+        let budget = totalKbps == 0 ? minTotalKbps : totalKbps
         let uniqueSecondaries = Array(Set(secondaryScreens.filter { $0 > 0 })).sorted()
         guard !uniqueSecondaries.isEmpty else {
-            return [0: clampedTotal]
+            return [0: budget]
         }
 
+        let count = UInt64(uniqueSecondaries.count)
         let share = primaryShare(forTotalScreens: 1 + uniqueSecondaries.count)
-        let primary = max(minPrimaryKbps, UInt32((Double(clampedTotal) * share).rounded()))
-        let remainder = clampedTotal > primary ? clampedTotal - primary : 0
-        let perSecondary = max(minSecondaryKbps, remainder / UInt32(uniqueSecondaries.count))
+        let floorSum = UInt64(minPrimaryKbps) + count * UInt64(minSecondaryKbps)
+
+        // Scale floors proportionally whenever nominal floors exceed the total budget so the sum
+        // across all screens never exceeds `budget` (e.g. 15 extras at 2000 kbps).
+        let effPrimaryFloor: UInt32
+        let effSecondaryFloor: UInt32
+        if UInt64(budget) >= floorSum {
+            effPrimaryFloor = minPrimaryKbps
+            effSecondaryFloor = minSecondaryKbps
+        } else {
+            effPrimaryFloor = UInt32((UInt64(budget) * UInt64(minPrimaryKbps)) / floorSum)
+            effSecondaryFloor = UInt32((UInt64(budget) * UInt64(minSecondaryKbps)) / floorSum)
+        }
+
+        let sharePrimary = UInt32((Double(budget) * share).rounded())
+        let secFloorTotal = count * UInt64(effSecondaryFloor)
+        let maxPrimaryForFloors = UInt64(budget) > secFloorTotal ? budget - UInt32(secFloorTotal) : 0
+        var primary = max(sharePrimary, min(effPrimaryFloor, maxPrimaryForFloors))
+        primary = min(primary, budget)
+
+        let remainder = budget > primary ? budget - primary : 0
+        let perSecondary = UInt32(UInt64(remainder) / count)
 
         var out: [UInt8: UInt32] = [0: primary]
         for s in uniqueSecondaries {

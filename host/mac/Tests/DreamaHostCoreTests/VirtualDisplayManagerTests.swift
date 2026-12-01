@@ -34,10 +34,13 @@ private final class MockVirtualDisplayBackend: VirtualDisplayBackend, @unchecked
     var nextID: CGDirectDisplayID = 500
     var createdConfigs: [VirtualDisplayConfig] = []
     var liveIDs: Set<CGDirectDisplayID> = []
+    var physicalDisplayBounds: [CGDirectDisplayID: CGRect] = [:]
     var boundsByID: [CGDirectDisplayID: CGRect] = [:]
     var configuredOrigins: [(displayID: CGDirectDisplayID, origin: CGPoint)] = []
+    var configureOriginsCalls = 0
     var restorePermanentCalls = 0
     var terminationHandlers: [UInt8: @Sendable () -> Void] = [:]
+    var terminationHandlersByDisplayID: [CGDirectDisplayID: @Sendable () -> Void] = [:]
 
     func createDisplay(config: VirtualDisplayConfig,
                        onTerminated: @escaping @Sendable () -> Void) -> VirtualDisplayHandle? {
@@ -49,6 +52,7 @@ private final class MockVirtualDisplayBackend: VirtualDisplayBackend, @unchecked
             liveIDs.insert(id)
             boundsByID[id] = CGRect(origin: .zero, size: config.preset.fallbackLogicalSize)
             terminationHandlers[config.screenIndex] = onTerminated
+            terminationHandlersByDisplayID[id] = onTerminated
             return MockVirtualDisplayHandle(displayID: id) { [weak self] in
                 self?.lock.withLock {
                     _ = self?.liveIDs.remove(id)
@@ -60,16 +64,18 @@ private final class MockVirtualDisplayBackend: VirtualDisplayBackend, @unchecked
     func displayBounds(_ displayID: CGDirectDisplayID) -> CGRect {
         lock.withLock {
             if let b = boundsByID[displayID] { return b }
+            if let b = physicalDisplayBounds[displayID] { return b }
             return mainDisplayBounds
         }
     }
 
     func activeDisplayIDs() -> [CGDirectDisplayID] {
-        lock.withLock { Array(liveIDs).sorted() }
+        lock.withLock { Array(liveIDs.union(physicalDisplayBounds.keys)).sorted() }
     }
 
     func configureOrigins(_ origins: [(displayID: CGDirectDisplayID, origin: CGPoint)]) -> Bool {
         lock.withLock {
+            configureOriginsCalls += 1
             configuredOrigins = origins
             for item in origins {
                 if var b = boundsByID[item.displayID] {
@@ -87,6 +93,11 @@ private final class MockVirtualDisplayBackend: VirtualDisplayBackend, @unchecked
 
     func simulateSystemTermination(screenIndex: UInt8) {
         let handler = lock.withLock { terminationHandlers[screenIndex] }
+        handler?()
+    }
+
+    func simulateSystemTermination(displayID: CGDirectDisplayID) {
+        let handler = lock.withLock { terminationHandlersByDisplayID[displayID] }
         handler?()
     }
 }
@@ -266,5 +277,116 @@ final class VirtualDisplayManagerTests: XCTestCase {
 
         manager.destroyAllDisplays()
         XCTAssertTrue(backend.liveIDs.isEmpty)
+    }
+
+    func testEnsureDisplaysReusesAndAppliesDifferentialUpdates() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = MockVirtualDisplayBackend()
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+
+        // Start with 2 displays
+        let initial = manager.ensureDisplays(count: 2, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(initial.count, 2)
+        let id1 = initial[0].displayID
+        let id2 = initial[1].displayID
+        let createsAfterInitial = backend.createdConfigs.count
+        let arrangesAfterInitial = backend.configureOriginsCalls
+
+        // Reconnect with same count & preset -> reuses exact same displayIDs without creating or re-arranging
+        let reused = manager.ensureDisplays(count: 2, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(reused.map(\.displayID), [id1, id2])
+        XCTAssertEqual(backend.createdConfigs.count, createsAfterInitial)
+        XCTAssertEqual(backend.configureOriginsCalls, arrangesAfterInitial)
+
+        // Grow 2 -> 4 -> keeps id1 and id2, creates only screens 3 and 4
+        let grown = manager.ensureDisplays(count: 4, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(grown.map(\.screenIndex), [1, 2, 3, 4])
+        XCTAssertEqual(grown[0].displayID, id1)
+        XCTAssertEqual(grown[1].displayID, id2)
+        XCTAssertEqual(backend.createdConfigs.count, createsAfterInitial + 2)
+
+        // Shrink 4 -> 1 -> keeps id1, destroys screens 2, 3, 4
+        let shrunk = manager.ensureDisplays(count: 1, preset: .hidpi1440, relativeTo: 1)
+        XCTAssertEqual(shrunk.map(\.displayID), [id1])
+        XCTAssertEqual(backend.liveIDs, [id1])
+
+        // Preset change (.hidpi1440 -> .normal1080) -> recreates with new displayID
+        let changed = manager.ensureDisplays(count: 1, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(changed.count, 1)
+        XCTAssertNotEqual(changed[0].displayID, id1)
+        XCTAssertFalse(backend.liveIDs.contains(id1))
+    }
+
+    func testTerminationCallbackKeyedByDisplayIDIgnoresStaleDisplayAndUpdatesOnReuse() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ s: String) { lock.withLock { items.append(s) } }
+            var values: [String] { lock.withLock { items } }
+        }
+        let log = Box()
+        let backend = MockVirtualDisplayBackend()
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+
+        let first = manager.ensureDisplays(count: 1, preset: .hidpi1440, relativeTo: 1) { idx in
+            log.append("gen1:\(idx)")
+        }
+        let oldID = first[0].displayID
+
+        // Reuse with gen2 callback -> termination must invoke gen2, not gen1
+        let reused = manager.ensureDisplays(count: 1, preset: .hidpi1440, relativeTo: 1) { idx in
+            log.append("gen2:\(idx)")
+        }
+        XCTAssertEqual(reused[0].displayID, oldID)
+
+        // Recreate (new preset -> new displayID at screenIndex=1), then fire oldID's late termination callback
+        let replaced = manager.ensureDisplays(count: 1, preset: .normal1080, relativeTo: 1) { idx in
+            log.append("gen3:\(idx)")
+        }
+        let newID = replaced[0].displayID
+        XCTAssertNotEqual(newID, oldID)
+
+        backend.simulateSystemTermination(displayID: oldID)
+        XCTAssertTrue(log.values.isEmpty, "stale displayID termination must be ignored")
+        XCTAssertEqual(manager.activeDisplays.map(\.displayID), [newID], "new display must survive stale callback")
+
+        // Firing the current displayID invokes gen3 callback and removes the display
+        backend.simulateSystemTermination(displayID: newID)
+        XCTAssertEqual(log.values, ["gen3:1"])
+        XCTAssertTrue(manager.activeDisplays.isEmpty)
+    }
+
+    func testArrangementAvoidsUnionOfAllPhysicalDisplaysAndTallVirtualDisplays() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = MockVirtualDisplayBackend()
+        let mainRect = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let extRight = CGRect(x: 1512, y: -200, width: 2560, height: 1440)
+        let extLeft = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        backend.mainDisplayBounds = mainRect
+        backend.physicalDisplayBounds = [1: mainRect, 2: extRight, 3: extLeft]
+
+        let manager = VirtualDisplayManager(backend: backend, stateDirectory: dir)
+        let slots = manager.ensureDisplays(count: 8, preset: .normal1080, relativeTo: 1)
+        XCTAssertEqual(slots.count, 8)
+
+        // Screen 1 must be right of extRight (x >= 4072), Screen 2 left of extLeft (maxX <= -1920).
+        XCTAssertGreaterThanOrEqual(slots[0].bounds.minX, extRight.maxX)
+        XCTAssertLessThanOrEqual(slots[1].bounds.maxX, extLeft.minX)
+
+        // Zero overlap between any physical monitor or virtual display!
+        let allRects = [mainRect, extRight, extLeft] + slots.map(\.bounds)
+        for i in 0..<allRects.count {
+            for j in (i + 1)..<allRects.count {
+                XCTAssertFalse(allRects[i].intersects(allRects[j]),
+                               "rect \(i) (\(allRects[i])) overlaps rect \(j) (\(allRects[j]))")
+            }
+        }
     }
 }
