@@ -669,6 +669,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         } else {
             extraDecoders.remove(screenIndex) ?: return
         }
+        // Register before anything else so a concurrent onDestroy drain always sees it.
+        pendingReleaseDecoders.add(removed)
         if (notifyHostReason != null) {
             session?.dropSecondaryScreen(screenIndex, notifyHostReason, notifyHost = true)
         } else {
@@ -683,7 +685,6 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         if (msg != null) {
             renderer?.showNotice(msg, null)
         }
-        pendingReleaseDecoders.add(removed)
         val expectedSurface = removed.surface
         try {
             extraCleanupExecutor.execute {
@@ -695,7 +696,12 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            // Activity is already destroying; onDestroy drains pendingReleaseDecoders synchronously.
+            // Activity is already destroying. If onDestroy's drain already ran, release here.
+            synchronized(extraScreensSetupLock) {
+                if (pendingReleaseDecoders.remove(removed)) {
+                    removed.release()
+                }
+            }
         }
     }
 
