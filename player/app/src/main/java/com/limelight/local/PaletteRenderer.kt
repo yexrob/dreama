@@ -391,6 +391,10 @@ class PaletteRenderer {
             drawTabScreenPtWindow(c)
             return
         }
+        if (c.onMultiScreenPage) {
+            drawTabScreenMultiScreen(c)
+            return
+        }
         val s = c.strings
         val sizeErr = c.screenSizeDisabledMessage
         if (sizeErr != null) {
@@ -436,8 +440,11 @@ class PaletteRenderer {
         val envErr = c.environmentDisabledMessage
         if (envErr != null) {
             drawDisabledRow(c, 3, s.rowScreenEnv, envErr)
-            // The way to 「手模式」 and 「透视键盘区」 stays, the gesture hint goes with the room
+            // The way to 「多屏」, 「透视键盘区」, and 「手模式」 stays, the gesture hint goes with the room
             drawFooterDivider()
+            if (c.canShowMultiScreen) {
+                drawScreenMultiLink(c)
+            }
             if (c.canShowPtWindow) {
                 drawScreenPtWinLink(c)
             }
@@ -532,6 +539,89 @@ class PaletteRenderer {
         val hint = if (editing) s.ptWindowEditingHint else s.ptWindowHint
         drawInfoRow(2, hint, primary = editing)
         drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+    }
+
+    /**
+     * Dreama Host 屏幕 tab's multi-screen page (「多屏」):
+     * - Row 0: 「多屏」 stepper (1..min(Mac max, headset limit)), or greyed with reason if unsupported
+     * - Row 1: 「副屏帧率」 chips ([30 fps] [60 fps]), or greyed when multi-screen unavailable
+     * - Row 2: live status («正在添加屏幕…»), >3-screen smoothness soft hint, or runtime limit hint
+     * - Row 3: "‹ 返回"
+     */
+    private fun drawTabScreenMultiScreen(c: PaletteController) {
+        val s = c.strings
+        val hs = c.hostStrings
+        val disabledReason = c.hostMultiScreenDisabledMessage
+        if (disabledReason != null) {
+            drawDisabledRow(c, PaletteController.SCREEN_MULTI_COUNT_ROW, hs.rowMultiScreen, disabledReason)
+            drawDisabledRow(c, PaletteController.SCREEN_MULTI_FPS_ROW, hs.rowExtraScreenFps, disabledReason)
+        } else {
+            val count = c.hostMultiScreenDisplayCount
+            val maxTotal = c.hostMultiScreenMaxTotal
+            val applyText = if (c.hostMultiScreenAdding) hs.multiScreenApplying else hs.multiScreenUpdating
+            drawStepperRow(
+                c = c,
+                row = PaletteController.SCREEN_MULTI_COUNT_ROW,
+                label = hs.rowMultiScreen,
+                valueLabel = c.formatMultiScreenCount(),
+                suffix = if (c.hostMultiScreenApplying) applyText else null,
+                suffixIsReason = false,
+                prevEnabled = count > 1,
+                nextEnabled = count < maxTotal,
+                changing = c.hostMultiScreenApplying,
+            )
+            drawChipsRow(
+                c = c,
+                row = PaletteController.SCREEN_MULTI_FPS_ROW,
+                label = hs.rowExtraScreenFps,
+                options = arrayOf(hs.multiScreenFps30, hs.multiScreenFps60),
+                selected = if (c.hostExtraScreenFps >= DreamaHostPaletteStore.EXTRA_SCREEN_FPS_HIGH) 1 else 0,
+                enabled = true,
+            )
+            val infoText = when {
+                c.hostMultiScreenApplying -> applyText
+                c.hostMultiScreenShowSoftHint -> hs.multiScreenSoftHint
+                else -> c.formatMultiScreenLimitHint()
+            }
+            val highlight = c.hostMultiScreenApplying || c.hostMultiScreenShowSoftHint
+            drawInfoRow(PaletteController.SCREEN_MULTI_INFO_ROW, infoText, primary = highlight)
+        }
+        drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+    }
+
+    /** The 「多屏 ›」 pill on the Dreama Host 屏幕 tab's first page footer. */
+    private fun drawScreenMultiLink(c: PaletteController) {
+        val x0 = c.screenMultiBtnX0()
+        val x1 = c.screenMultiBtnX1()
+        val hot = c.hover is PaletteHover.ScreenMultiScreenFooter
+        val activeMulti = c.hostMultiScreenDisabledMessage == null && c.hostMultiScreenDisplayCount > 1
+        paint.style = Paint.Style.FILL
+        paint.color = if (hot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+        rect.set(x0, 718f, x1, 760f)
+        canvas.drawRoundRect(rect, 14f, 14f, paint)
+
+        val textShift = if (activeMulti) 10f else 0f
+        if (activeMulti) {
+            paint.color = COLOR_AMBER
+            canvas.drawCircle(x0 + 18f, 739f, 5.5f, paint)
+        }
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 25f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = when {
+            hot -> COLOR_TEXT
+            activeMulti -> COLOR_AMBER
+            else -> COLOR_TEXT2
+        }
+        val label = if (activeMulti) {
+            "${c.hostStrings.rowMultiScreen} ${c.hostMultiScreenDisplayCount} ›"
+        } else {
+            "${c.hostStrings.rowMultiScreen}  ›"
+        }
+        canvas.drawText(
+            ellipsize(label, x1 - x0 - 20f - textShift),
+            (x0 + x1) * 0.5f + textShift * 0.5f, 748f, textPaint,
+        )
     }
 
     /** The 「透视键盘区 ›」 pill beside 「手模式 ›」 on the 屏幕 tab's first page footer. */
@@ -694,11 +784,19 @@ class PaletteRenderer {
         textPaint.textSize = 26f
         textPaint.color = COLOR_TEXT3
         if (screenMoreLink) {
-            // The hint moves left to make room for 「透视键盘区 ›」 (when offered) and 「手模式 ›」
+            // The hint moves left to make room for 「多屏 ›」 (Dreama Host), 「透视键盘区 ›」, and 「手模式 ›」
             textPaint.textAlign = Paint.Align.LEFT
+            val showMultiLink = c.canShowMultiScreen
             val showPtLink = c.canShowPtWindow
-            val hintRight = if (showPtLink) PaletteController.SCREEN_PT_WIN_BTN_X0 else PaletteController.SCREEN_MORE_BTN_X0
+            val hintRight = when {
+                showMultiLink -> c.screenMultiBtnX0()
+                showPtLink -> PaletteController.SCREEN_PT_WIN_BTN_X0
+                else -> PaletteController.SCREEN_MORE_BTN_X0
+            }
             canvas.drawText(ellipsize(hint, hintRight - 56f), 40f, 748f, textPaint)
+            if (showMultiLink) {
+                drawScreenMultiLink(c)
+            }
             if (showPtLink) {
                 drawScreenPtWinLink(c)
             }
