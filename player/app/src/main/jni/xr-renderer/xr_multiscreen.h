@@ -15,6 +15,11 @@
 #define XR_MULTI_SCREEN_MAX_AZ_DEG    178.0f
 // Hard elevation ceiling so overflow rows never collapse at zenith/nadir.
 #define XR_MULTI_SCREEN_MAX_EL_DEG    82.0f
+// Hard per-axis texture/swapchain pixel limit for extra virtual screens (M2).
+#define XR_MAX_EXTRA_SCREEN_DIM       4096
+
+// Clamps an extra screen width or height into [0, XR_MAX_EXTRA_SCREEN_DIM] (<= 0 -> 0).
+int xrMultiScreenClampDim(int dim);
 
 typedef struct {
     int screenIndex; // Protocol screen index (>= 1)

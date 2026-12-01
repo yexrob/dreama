@@ -970,6 +970,10 @@ typedef struct XrCtx {
     GLuint alignBlendFbo;
     GLuint copyOesProgram;
     GLint copyOesTexMatrixUniform;
+    // Plain 2D OES blit program dedicated to flat Dreama Host extra screens (never
+    // uses the stereo depth-warp shader, so u_showDepth can never leak onto them).
+    GLuint extraScreenProgram;
+    GLint extraScreenTexMatrixUniform;
     GLuint depthBlendProgram;
     GLint depthBlendMixUniform;
     // 2D-sampler mirrors of warp/upsample/ambilight programs for delayed ring textures

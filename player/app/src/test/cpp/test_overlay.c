@@ -13192,45 +13192,52 @@ static void testDreamaHostMultiScreenLayerBudget(void) {
     for (int i = 0; i < 10; i++) CHECK(keep[i] == 1);
 
     // Case B: 16-screen Dreama Host (room + 2 primary stereo + 15 extra screens ordered closest
-    // to farthest + extra outline + palette + models + beam + dot + toast = 23 layers).
-    // Must trim down to exactly 16 layers, dropping toast, models, extra outline, and farthest
-    // extra screens while preserving primary video, palette, beam, dot, and closest extra screens.
-    int slots23[23];
+    // to farthest + extra outline + palette + models + beam + dot + toast = 24 layers).
+    // M4: EXTRA_OUTLINE and EXTRA_SCREEN drop BEFORE TOAST and MODELS so the toast, controller
+    // models, primary, palette, beam, and dot ALL survive at the 16-layer OpenXR cap, while the
+    // farthest out-of-FOV extra screens are trimmed by gaze priority.
+    int slots24[24];
     int n = 0;
-    slots23[n++] = OVERLAY_SLOT_OTHER; // 0: room
-    slots23[n++] = OVERLAY_SLOT_OTHER; // 1: primary L
-    slots23[n++] = OVERLAY_SLOT_OTHER; // 2: primary R
+    slots24[n++] = OVERLAY_SLOT_OTHER; // 0: room
+    slots24[n++] = OVERLAY_SLOT_OTHER; // 1: primary L
+    slots24[n++] = OVERLAY_SLOT_OTHER; // 2: primary R
     int extraStart = n;
     for (int i = 0; i < 15; i++) {
-        slots23[n++] = OVERLAY_SLOT_EXTRA_SCREEN; // 3..17 (closest first, farthest last)
+        slots24[n++] = OVERLAY_SLOT_EXTRA_SCREEN; // 3..17 (closest first, farthest last)
     }
     int outlineIdx = n;
-    slots23[n++] = OVERLAY_SLOT_EXTRA_OUTLINE; // 18
-    slots23[n++] = OVERLAY_SLOT_OTHER;         // 19: palette
+    slots24[n++] = OVERLAY_SLOT_EXTRA_OUTLINE; // 18
+    int paletteIdx = n;
+    slots24[n++] = OVERLAY_SLOT_OTHER;         // 19: palette
     int modelsIdx = n;
-    slots23[n++] = OVERLAY_SLOT_MODELS;        // 20
-    slots23[n++] = OVERLAY_SLOT_OTHER;         // 21: beam
-    slots23[n++] = OVERLAY_SLOT_OTHER;         // 22: dot
-    CHECK(n == 23);
+    slots24[n++] = OVERLAY_SLOT_MODELS;        // 20: controller models
+    int beamIdx = n;
+    slots24[n++] = OVERLAY_SLOT_OTHER;         // 21: ray beam
+    int dotIdx = n;
+    slots24[n++] = OVERLAY_SLOT_OTHER;         // 22: ray dot
+    int toastIdx = n;
+    slots24[n++] = OVERLAY_SLOT_TOAST;         // 23: toast
+    CHECK(n == 24);
 
-    kept = overlayApplyLayerBudget(slots23, n, 32, keep);
+    kept = overlayApplyLayerBudget(slots24, n, 32, keep);
     CHECK(kept == OVERLAY_HARD_MAX_LAYERS);
-    // Core layers (room, primary L/R, palette, beam, dot) all kept
+    // Core layers (room, primary L/R, palette, beam, dot) never drop
     CHECK(keep[0] == 1 && keep[1] == 1 && keep[2] == 1);
-    CHECK(keep[19] == 1 && keep[21] == 1 && keep[22] == 1);
-    // Optional visuals dropped before extra screens
-    CHECK(keep[modelsIdx] == 0);
+    CHECK(keep[paletteIdx] == 1 && keep[beamIdx] == 1 && keep[dotIdx] == 1);
+    // Toast and controller models MUST survive when extra screens crowd the budget (M4)
+    CHECK(keep[toastIdx] == 1);
+    CHECK(keep[modelsIdx] == 1);
+    // Extra outline drops first, then farthest 7 extra screens (6 core + toast + models + 8 extra = 16)
     CHECK(keep[outlineIdx] == 0);
-    // Closest 10 extra screens kept, farthest 5 dropped (6 core + 10 extra = 16)
     int extraKept = 0;
     for (int i = 0; i < 15; i++) {
         if (keep[extraStart + i]) {
             extraKept++;
         }
     }
-    CHECK(extraKept == 10);
-    for (int i = 0; i < 10; i++) CHECK(keep[extraStart + i] == 1);
-    for (int i = 10; i < 15; i++) CHECK(keep[extraStart + i] == 0);
+    CHECK(extraKept == 8);
+    for (int i = 0; i < 8; i++) CHECK(keep[extraStart + i] == 1);
+    for (int i = 8; i < 15; i++) CHECK(keep[extraStart + i] == 0);
 }
 
 int main(void) {

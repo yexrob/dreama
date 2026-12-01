@@ -3549,8 +3549,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             }
         }
         else {
-            addVideoLayers(ctx, &view, &layers);
+            // Submit secondaries right before primary (both AFTER room / ptBackdrop:
+            // ptBackdrop clears to opaque black alpha=1 in Void outside the desk cutout,
+            // so video layers must stay over the backdrop just as addVideoLayers does).
             addExtraVideoLayers(ctx, &view, &layers);
+            addVideoLayers(ctx, &view, &layers);
             addDanmakuLayers(ctx, &view, &layers);
         }
         addSubtitleLayer(ctx, &view, &layers, frameNs);

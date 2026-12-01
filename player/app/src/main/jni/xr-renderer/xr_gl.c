@@ -1856,7 +1856,7 @@ void blitExtraScreenFrame(XrCtx* ctx, int slot, const float* texMatrix) {
     if (ctx == NULL || texMatrix == NULL || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS) {
         return;
     }
-    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || ctx->program == 0 || ctx->fbo == 0) {
+    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || ctx->fbo == 0) {
         return;
     }
     if (!ctx->extraScreens[slot].active
@@ -1866,6 +1866,16 @@ void blitExtraScreenFrame(XrCtx* ctx, int slot, const float* texMatrix) {
             || ctx->extraScreens[slot].width <= 0
             || ctx->extraScreens[slot].height <= 0) {
         return;
+    }
+    // Lazily link the plain 2D OES copy program (COPY_OES_FRAGMENT_SRC): avoids the
+    // stereo depth-warp shader (ctx->program) and has no u_showDepth uniform to leak.
+    if (ctx->extraScreenProgram == 0) {
+        if (!linkProgram(&ctx->extraScreenProgram, COPY_OES_FRAGMENT_SRC, "extra screen 2d")) {
+            return;
+        }
+        ctx->extraScreenTexMatrixUniform = glGetUniformLocation(ctx->extraScreenProgram, "u_texmatrix");
+        glUseProgram(ctx->extraScreenProgram);
+        glUniform1i(glGetUniformLocation(ctx->extraScreenProgram, "u_texture"), 0);
     }
 
     uint32_t imageIndex = 0;
@@ -1892,23 +1902,10 @@ void blitExtraScreenFrame(XrCtx* ctx, int slot, const float* texMatrix) {
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
 
-    glUseProgram(ctx->program);
+    glUseProgram(ctx->extraScreenProgram);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->extraScreens[slot].oesTexture);
-    glUniformMatrix4fv(ctx->texMatrixUniform, 1, GL_FALSE, texMatrix);
-    glUniform1f(ctx->disparityUniform, 0.0f);
-    glUniform1f(ctx->occlusionUniform, 0.0f);
-    glUniform1f(ctx->eyeIndexUniform, 0.0f);
-    glUniform1f(ctx->barTestUniform, 0.0f);
-    glUniform3f(ctx->tintUniform, 1.0f, 1.0f, 1.0f);
-    glUniform1f(ctx->sourceFormatUniform, 0.0f);
-    glUniform1f(ctx->srcInsetUniform, -1.0f);
-    glUniform1f(ctx->edgeFadeUniform, 0.0f);
-    glUniform1f(ctx->depthCubicUniform, 0.0f);
-    glUniform1f(ctx->warpCubicUniform, 0.0f);
-    glUniform4f(ctx->cropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
-    glUniform1f(ctx->depthCroppedUniform, 0.0f);
-    setGradeUniforms(ctx, ctx->gradeOnUniform, ctx->gradeUniform, ctx->gradeOn);
+    glUniformMatrix4fv(ctx->extraScreenTexMatrixUniform, 1, GL_FALSE, texMatrix);
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);

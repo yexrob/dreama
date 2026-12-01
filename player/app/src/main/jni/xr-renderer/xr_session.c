@@ -878,6 +878,10 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     if (ctx->alignBlendFbo != 0) glDeleteFramebuffers(1, &ctx->alignBlendFbo);
     if (ctx->alignBlendDepthTex != 0) glDeleteTextures(1, &ctx->alignBlendDepthTex);
     if (ctx->copyOesProgram != 0) glDeleteProgram(ctx->copyOesProgram);
+    if (ctx->extraScreenProgram != 0) {
+        glDeleteProgram(ctx->extraScreenProgram);
+        ctx->extraScreenProgram = 0;
+    }
     if (ctx->depthBlendProgram != 0) glDeleteProgram(ctx->depthBlendProgram);
     if (ctx->program2d != 0) glDeleteProgram(ctx->program2d);
     if (ctx->upsampleProgram2d != 0) glDeleteProgram(ctx->upsampleProgram2d);
@@ -1267,6 +1271,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeCreateExtraScreen(JNIEnv* env,
             || screenIndex <= 0 || width <= 0 || height <= 0) {
         return 0;
     }
+    width = (jint)xrMultiScreenClampDim((int)width);
+    height = (jint)xrMultiScreenClampDim((int)height);
+    if (width <= 0 || height <= 0) {
+        return 0;
+    }
     destroyExtraScreen(ctx, slot);
 
     int maxExtra = xrSwapchainMaxExtraScreens(ctx->sessionKind);
@@ -1330,6 +1339,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetExtraScreenSize(JNIEnv* env
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS
             || !ctx->extraScreens[slot].active || width <= 0 || height <= 0) {
+        return;
+    }
+    width = (jint)xrMultiScreenClampDim((int)width);
+    height = (jint)xrMultiScreenClampDim((int)height);
+    if (width <= 0 || height <= 0) {
         return;
     }
     if (ctx->extraScreens[slot].width == width && ctx->extraScreens[slot].height == height) {

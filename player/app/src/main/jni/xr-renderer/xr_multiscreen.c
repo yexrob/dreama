@@ -92,6 +92,16 @@ static XrPosef placementPoseOnSphere(XrPosef primaryPose, float arcR, float azRa
     return out;
 }
 
+int xrMultiScreenClampDim(int dim) {
+    if (dim <= 0) {
+        return 0;
+    }
+    if (dim > XR_MAX_EXTRA_SCREEN_DIM) {
+        return XR_MAX_EXTRA_SCREEN_DIM;
+    }
+    return dim;
+}
+
 int xrMultiScreenComputeLayout(XrPosef primaryPose, float primaryWidth, float primaryHeight,
                                float arcRadiusM, float primaryRadius, int primaryCurved,
                                const XrMultiScreenDesc* extras, int extraCount,
@@ -101,34 +111,46 @@ int xrMultiScreenComputeLayout(XrPosef primaryPose, float primaryWidth, float pr
         return 0;
     }
 
-    int count = extraCount;
-    if (count > maxOut) {
-        count = maxOut;
-    }
-    if (count > XR_MAX_EXTRA_SCREENS) {
-        count = XR_MAX_EXTRA_SCREENS;
-    }
-
-    // Sort a local copy by ascending screenIndex so screen 2 (index 1) is always
-    // right of primary, screen 3 (index 2) left of primary, etc.
-    XrMultiScreenDesc sorted[XR_MAX_EXTRA_SCREENS];
-    for (int i = 0; i < count; i++) {
-        sorted[i] = extras[i];
-    }
-    for (int i = 1; i < count; i++) {
-        XrMultiScreenDesc key = sorted[i];
-        int j = i - 1;
-        while (j >= 0 && sorted[j].screenIndex > key.screenIndex) {
-            sorted[j + 1] = sorted[j];
-            j--;
-        }
-        sorted[j + 1] = key;
-    }
-
     float R = arcRadiusM >= 0.5f ? arcRadiusM : 0.5f;
     int curved = (primaryCurved && primaryRadius > 0.05f) ? 1 : 0;
     float cylR = curved ? primaryRadius : 0.0f;
     float primaryAspect = primaryWidth / primaryHeight;
+
+    // Derive side and row strictly from protocol screenIndex (1..maxIdx), reserving
+    // canonical slots for any missing/dropped indices so remaining screens keep their
+    // exact pose and never swap sides versus the macOS display arrangement.
+    int present[256];
+    float aspectByIdx[256];
+    memset(present, 0, sizeof(present));
+    int maxIdx = 0;
+    int validCount = 0;
+    for (int i = 0; i < extraCount; i++) {
+        int idx = extras[i].screenIndex;
+        if (idx <= 0 || idx > 255 || present[idx]) {
+            continue;
+        }
+        present[idx] = 1;
+        aspectByIdx[idx] = clampAspect(extras[i].aspect, primaryAspect);
+        if (idx > maxIdx) {
+            maxIdx = idx;
+        }
+        validCount++;
+        if (validCount >= XR_MAX_EXTRA_SCREENS) {
+            break;
+        }
+    }
+    if (validCount <= 0 || maxIdx <= 0) {
+        return 0;
+    }
+    // Order-independent aspect for dropped-slot gaps (matches sibling virtual screens).
+    float gapAspect = primaryAspect;
+    for (int s = 1; s <= maxIdx; s++) {
+        if (present[s]) {
+            gapAspect = aspectByIdx[s];
+            break;
+        }
+    }
+
     float gapRad = XR_MULTI_SCREEN_GAP_DEG * DEG_TO_RAD;
     float rowLimitRad = XR_MULTI_SCREEN_ROW_LIMIT_DEG * DEG_TO_RAD;
     float maxAzRad = XR_MULTI_SCREEN_MAX_AZ_DEG * DEG_TO_RAD;
@@ -153,8 +175,8 @@ int xrMultiScreenComputeLayout(XrPosef primaryPose, float primaryWidth, float pr
     rows[0].nextSide = 1;
 
     int placed = 0;
-    for (int i = 0; i < count; i++) {
-        float aspect = clampAspect(sorted[i].aspect, primaryAspect);
+    for (int s = 1; s <= maxIdx; s++) {
+        float aspect = present[s] ? aspectByIdx[s] : gapAspect;
         float w = primaryHeight * aspect;
         float h = primaryHeight;
 
@@ -241,18 +263,20 @@ int xrMultiScreenComputeLayout(XrPosef primaryPose, float primaryWidth, float pr
         }
         rs->count++;
 
-        XrMultiScreenPlacement* p = &outPlacements[placed++];
-        p->screenIndex = sorted[i].screenIndex;
-        p->row = MS_ROW_SIGNED[chosenRow];
-        p->azDeg = chosenAz * RAD_TO_DEG;
-        p->elDeg = rs->elRad * RAD_TO_DEG;
-        p->halfAzDeg = chosenHalfAz * RAD_TO_DEG;
-        p->halfElDeg = halfEl * RAD_TO_DEG;
-        p->pose = placementPoseOnSphere(primaryPose, R, chosenAz, rs->elRad);
-        p->width = w;
-        p->height = h;
-        p->radius = cylR;
-        p->curved = curved;
+        if (present[s] && placed < maxOut) {
+            XrMultiScreenPlacement* p = &outPlacements[placed++];
+            p->screenIndex = s;
+            p->row = MS_ROW_SIGNED[chosenRow];
+            p->azDeg = chosenAz * RAD_TO_DEG;
+            p->elDeg = rs->elRad * RAD_TO_DEG;
+            p->halfAzDeg = chosenHalfAz * RAD_TO_DEG;
+            p->halfElDeg = halfEl * RAD_TO_DEG;
+            p->pose = placementPoseOnSphere(primaryPose, R, chosenAz, rs->elRad);
+            p->width = w;
+            p->height = h;
+            p->radius = cylR;
+            p->curved = curved;
+        }
     }
 
     return placed;

@@ -436,11 +436,100 @@ static void testGazePrioritySorting(void) {
     CHECK(pl[order[0]].screenIndex == 2);
 }
 
+static void testDropPreservesScreenIndexSidesAndLeavesGaps(void) {
+    // M5: Layout derives side and row strictly from screenIndex, so dropping screen 1 (right)
+    // leaves a gap on the right while screen 2 stays on the left and screens 3..5 keep their
+    // exact original row, azimuth, elevation, and 3D pose (matching macOS display arrangement).
+    float arcR = 3.0f;
+    float primaryW = 0.0f, cylR = 0.0f;
+    screenPlacementForFov(50.0f, arcR, 0.0f, 0, &primaryW, &cylR);
+    // Deliberately use 16:10 MacBook primary with 16:9 virtual secondary screens.
+    float primaryH = primaryW / (16.0f / 10.0f);
+    XrPosef primary = identityPose(0.0f, 0.0f, -arcR);
+
+    XrMultiScreenDesc full[5];
+    for (int i = 0; i < 5; i++) {
+        full[i].screenIndex = i + 1;
+        full[i].aspect = 16.0f / 9.0f;
+    }
+    XrMultiScreenPlacement fullPl[5];
+    CHECK(xrMultiScreenComputeLayout(primary, primaryW, primaryH, arcR, 0.0f, 0,
+                                     full, 5, fullPl, 5) == 5);
+    CHECK(fullPl[0].screenIndex == 1 && fullPl[0].row == 0 && fullPl[0].azDeg > 0.0f);
+    CHECK(fullPl[1].screenIndex == 2 && fullPl[1].row == 0 && fullPl[1].azDeg < 0.0f);
+    CHECK(fullPl[2].screenIndex == 3 && fullPl[2].row == 1);
+
+    // Drop screen 1 (right) -> remaining {2, 3, 4, 5} must NOT shift or swap sides!
+    XrMultiScreenDesc afterDrop1[4] = {
+        { 2, 16.0f / 9.0f },
+        { 3, 16.0f / 9.0f },
+        { 4, 16.0f / 9.0f },
+        { 5, 16.0f / 9.0f }
+    };
+    XrMultiScreenPlacement drop1Pl[4];
+    CHECK(xrMultiScreenComputeLayout(primary, primaryW, primaryH, arcR, 0.0f, 0,
+                                     afterDrop1, 4, drop1Pl, 4) == 4);
+    for (int i = 0; i < 4; i++) {
+        const XrMultiScreenPlacement* orig = &fullPl[i + 1];
+        const XrMultiScreenPlacement* now = &drop1Pl[i];
+        CHECK(now->screenIndex == orig->screenIndex);
+        CHECK(now->row == orig->row);
+        CHECK_NEAR(now->azDeg, orig->azDeg, 1e-4f);
+        CHECK_NEAR(now->elDeg, orig->elDeg, 1e-4f);
+        CHECK_NEAR(now->pose.position.x, orig->pose.position.x, 1e-4f);
+        CHECK_NEAR(now->pose.position.y, orig->pose.position.y, 1e-4f);
+        CHECK_NEAR(now->pose.position.z, orig->pose.position.z, 1e-4f);
+    }
+    // Screen 2 specifically stays on the LEFT (negative azimuth) even when alone in row 0!
+    CHECK(drop1Pl[0].screenIndex == 2 && drop1Pl[0].row == 0 && drop1Pl[0].azDeg < 0.0f);
+
+    // Drop screens 1 and 3 -> remaining {2, 4, 5} still keep their exact original slots.
+    XrMultiScreenDesc afterDrop13[3] = {
+        { 5, 16.0f / 9.0f },
+        { 2, 16.0f / 9.0f },
+        { 4, 16.0f / 9.0f }
+    };
+    XrMultiScreenPlacement drop13Pl[3];
+    CHECK(xrMultiScreenComputeLayout(primary, primaryW, primaryH, arcR, 0.0f, 0,
+                                     afterDrop13, 3, drop13Pl, 3) == 3);
+    int expectedIndices[3] = { 2, 4, 5 };
+    for (int i = 0; i < 3; i++) {
+        const XrMultiScreenPlacement* orig = &fullPl[expectedIndices[i] - 1];
+        const XrMultiScreenPlacement* now = &drop13Pl[i];
+        CHECK(now->screenIndex == orig->screenIndex);
+        CHECK(now->row == orig->row);
+        CHECK_NEAR(now->azDeg, orig->azDeg, 1e-4f);
+        CHECK_NEAR(now->elDeg, orig->elDeg, 1e-4f);
+    }
+
+    // Duplicate screenIndex entries must be deduplicated cleanly.
+    XrMultiScreenDesc dupes[3] = {
+        { 2, 16.0f / 9.0f },
+        { 2, 16.0f / 9.0f },
+        { 0, 16.0f / 9.0f }
+    };
+    XrMultiScreenPlacement dupePl[3];
+    CHECK(xrMultiScreenComputeLayout(primary, primaryW, primaryH, arcR, 0.0f, 0,
+                                     dupes, 3, dupePl, 3) == 1);
+    CHECK(dupePl[0].screenIndex == 2 && dupePl[0].azDeg < 0.0f);
+}
+
+static void testExtraScreenDimClamp(void) {
+    CHECK(xrMultiScreenClampDim(-100) == 0);
+    CHECK(xrMultiScreenClampDim(0) == 0);
+    CHECK(xrMultiScreenClampDim(1920) == 1920);
+    CHECK(xrMultiScreenClampDim(4096) == 4096);
+    CHECK(xrMultiScreenClampDim(8192) == XR_MAX_EXTRA_SCREEN_DIM);
+    CHECK(xrMultiScreenClampDim(65535) == XR_MAX_EXTRA_SCREEN_DIM);
+}
+
 int main(void) {
     testLayouts1To12And16Screens();
     testRowWrapOrderPast100Deg();
     testFollowPrimaryTransformAndSorting();
     testMultiScreenRayPickingFlatAndCurved();
     testGazePrioritySorting();
+    testDropPreservesScreenIndexSidesAndLeavesGaps();
+    testExtraScreenDimClamp();
     return checksDone("xr_multiscreen");
 }
