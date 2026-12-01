@@ -726,4 +726,38 @@ class DreamaHostEndToEndTest {
         assertNotNull(params.applicationProtocols)
         assertEquals(DreamaProtocol.ALPN, params.applicationProtocols.single())
     }
+
+    @Test
+    fun dropSecondaryScreenSendsScreenStatusToHost() {
+        val h = host(lossRate = 0.0)
+        h.hostCaps = 0x0FL or (1L shl DreamaCaps.HOST_MULTI_SCREEN)
+        h.extraScreensResponse = listOf(
+            ExtraScreenInfo(1, created = true, videoCodec = 1, fps = 30, width = 1920, height = 1080,
+                displayWidth = 1920, displayHeight = 1080),
+            ExtraScreenInfo(2, created = true, videoCodec = 1, fps = 30, width = 1920, height = 1080,
+                displayWidth = 1920, displayHeight = 1080),
+        )
+        val trust = InMemoryTrustStore()
+        val rec = Recorder()
+        val s = session(trust, rec)
+        runBlocking {
+            s.connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h))
+            s.startStream(StartStreamRequest(wantDepth = false, extraScreens = 2, extraScreenFps = 30))
+        }
+        s.dropSecondaryScreen(1, ControlMessage.ScreenStatus.REASON_DECODER_FAILED)
+        s.dropSecondaryScreen(2, ControlMessage.ScreenStatus.REASON_SURFACE_FAILED)
+        val expected1 = ControlMessage.ScreenStatus(
+            screenIndex = 1,
+            state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            reason = ControlMessage.ScreenStatus.REASON_DECODER_FAILED,
+        )
+        val expected2 = ControlMessage.ScreenStatus(
+            screenIndex = 2,
+            state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            reason = ControlMessage.ScreenStatus.REASON_SURFACE_FAILED,
+        )
+        waitFor("client SCREEN_STATUS") {
+            h.received.contains(expected1) && h.received.contains(expected2)
+        }
+    }
 }

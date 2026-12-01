@@ -253,7 +253,7 @@ sealed class ControlMessage {
         }
     }
 
-    /** Reports a secondary screen becoming unavailable or active mid-session (v1.1). */
+    /** Reports a secondary screen becoming unavailable or active mid-session (v1.1, bidirectional). */
     data class ScreenStatus(val screenIndex: Int, val state: Int, val reason: Int) : ControlMessage() {
         override val type get() = ControlType.SCREEN_STATUS
         override fun writePayload(w: ByteWriter) {
@@ -268,6 +268,9 @@ sealed class ControlMessage {
             const val REASON_DISPLAY_REMOVED = 0
             const val REASON_CAPTURE_FAILED = 1
             const val REASON_ENCODE_FAILED = 2
+            const val REASON_DECODER_FAILED = 3
+            const val REASON_SURFACE_FAILED = 4
+            const val REASON_OPTION_DISABLED = 5
         }
     }
 

@@ -202,6 +202,15 @@ class DreamaWireGoldenTest {
         assertArrayEquals(statusExpected, ControlCodec.frame(statusMsg))
         assertEquals(statusMsg, ControlFrameDecoder().feed(statusExpected).single())
 
+        val clientDropExpected = bytes("00 00 00 04 16 01 00 03")
+        val clientDropMsg = ControlMessage.ScreenStatus(
+            screenIndex = 1,
+            state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            reason = ControlMessage.ScreenStatus.REASON_DECODER_FAILED,
+        )
+        assertArrayEquals(clientDropExpected, ControlCodec.frame(clientDropMsg))
+        assertEquals(clientDropMsg, ControlFrameDecoder().feed(clientDropExpected).single())
+
         val kfCtlExpected = bytes("00 00 00 0a 17 00 00 00 2a 00 00 00 07 01")
         val kfCtlMsg = ControlMessage.RequestKeyframeScreen(lastGoodFrameId = 42, requestId = 7, screenIndex = 1)
         assertArrayEquals(kfCtlExpected, ControlCodec.frame(kfCtlMsg))

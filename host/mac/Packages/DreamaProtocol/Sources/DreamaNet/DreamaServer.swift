@@ -571,7 +571,14 @@ public final class DreamaServer: @unchecked Sendable {
             // Input only from the paired, streaming connection.
             guard let st = stream, st.peerId == p.id else { return }
             notifyDelegate { $1.server($0, input: e) }
-        case .helloAck, .pairReady, .pairCommitH, .pairRevealH, .pairResult, .streamStarted, .status, .screenStatus:
+        case let .screenStatus(status):
+            guard requirePaired(p) else { return }
+            guard let st = stream, st.peerId == p.id else { return }
+            guard p.multiScreenNegotiated, status.screenIndex > 0, status.state == .unavailable else { return }
+            st.media.markScreenInactive(status.screenIndex)
+            let gen = st.generation
+            notifyDelegate { $1.server($0, screenStatusChanged: status, generation: gen) }
+        case .helloAck, .pairReady, .pairCommitH, .pairRevealH, .pairResult, .streamStarted, .status:
             disconnect(p, .protocolError, "unexpected \(m.name)")
         }
     }
@@ -745,6 +752,14 @@ public final class DreamaServer: @unchecked Sendable {
             effectiveReq.extraScreens = 0
             effectiveReq.extraScreenFps = 0
             effectiveReq.extraScreenFlags = 0
+        } else {
+            let maxExtra = configuration.hostMaxExtraScreensProvider?() ?? configuration.maxExtraScreens
+            if maxExtra > 0 {
+                effectiveReq.extraScreens = min(effectiveReq.extraScreens, maxExtra)
+            } else if configuration.hostMaxExtraScreensProvider != nil {
+                // Provider explicitly reported 0 (e.g. virtual displays disabled or unavailable).
+                effectiveReq.extraScreens = 0
+            }
         }
         let generation = nextGeneration
         nextGeneration += 1

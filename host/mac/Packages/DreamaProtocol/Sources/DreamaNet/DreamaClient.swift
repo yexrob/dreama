@@ -566,6 +566,16 @@ public final class DreamaClient: @unchecked Sendable {
         }
     }
 
+    /// Reports a mid-session secondary screen status change to the Mac (e.g. decoder or surface failure).
+    public func sendScreenStatus(_ status: ScreenStatus) {
+        queue.async { [self] in
+            if status.state == .unavailable, status.screenIndex > 0 {
+                media?.videos.removeValue(forKey: status.screenIndex)
+            }
+            conn?.send(.screenStatus(status))
+        }
+    }
+
     private func handleStreamStarted(_ s: StreamStarted) {
         guard let cont = startCont else { return }
         startCont = nil

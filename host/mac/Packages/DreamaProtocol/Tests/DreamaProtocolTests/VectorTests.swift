@@ -138,10 +138,20 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(move.encoded(), hex("00 00 00 06 47 01 80 00 40 00"))
         XCTAssertEqual(try ControlMessage.decode(type: ControlType.pointerMoveScreen, payload: move.payload()), move)
 
-        // SCREEN_STATUS (0x16): screen=2, state=unavailable(0), reason=displayRemoved(0)
+        // SCREEN_STATUS (0x16): Mac → headset (screen=2, state=0, reason=displayRemoved=0)
+        // and headset → Mac (screen=1, state=0, reason=decoderFailed=3)
         let status = ControlMessage.screenStatus(ScreenStatus(screenIndex: 2, state: .unavailable, reason: .displayRemoved))
         XCTAssertEqual(status.encoded(), hex("00 00 00 04 16 02 00 00"))
         XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenStatus, payload: status.payload()), status)
+
+        let clientDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 1, state: .unavailable, reason: .decoderFailed))
+        XCTAssertEqual(clientDrop.encoded(), hex("00 00 00 04 16 01 00 03"))
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenStatus, payload: clientDrop.payload()), clientDrop)
+
+        let surfaceDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 3, state: .unavailable, reason: .surfaceFailed))
+        XCTAssertEqual(surfaceDrop.encoded(), hex("00 00 00 04 16 03 00 04"))
+        let optionDrop = ControlMessage.screenStatus(ScreenStatus(screenIndex: 1, state: .unavailable, reason: .optionDisabled))
+        XCTAssertEqual(optionDrop.encoded(), hex("00 00 00 04 16 01 00 05"))
 
         // REQUEST_KEYFRAME_SCREEN (control 0x17) / KEYFRAME_REQUEST_SCREEN (media 0x16)
         let kf = KeyframeRequest(lastGoodFrameId: 42, requestId: 7, screenIndex: 1)

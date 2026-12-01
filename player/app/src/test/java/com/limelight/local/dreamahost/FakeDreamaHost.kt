@@ -77,6 +77,10 @@ class FakeDreamaHost(
     @Volatile var udpPortOverride: Int? = null
     /** When set, STREAM_STARTED carries this depth size instead of the requested one (a broken host). */
     @Volatile var depthSizeOverride: Pair<Int, Int>? = null
+    /** Capabilities advertised in HELLO_ACK. */
+    @Volatile var hostCaps: Long = 0x0FL
+    /** Optional extra screen descriptors returned in STREAM_STARTED. */
+    @Volatile var extraScreensResponse: List<ExtraScreenInfo> = emptyList()
 
     private val random = Random(seed)
     private val secure = SecureRandom()
@@ -235,8 +239,8 @@ class FakeDreamaHost(
         private fun handle(m: ControlMessage): Boolean {
             val paired = Hex.encode(fpC) in pairedClients
             when (m) {
-                is ControlMessage.Hello -> write(ControlMessage.HelloAck(DreamaProtocol.VERSION, 0x0F, paired, hostId,
-                    hostName, "0.0-test"))
+                is ControlMessage.Hello -> write(ControlMessage.HelloAck(DreamaProtocol.VERSION, hostCaps, paired, hostId,
+                    hostName, "0.0-test", minorVersion = 1))
                 is ControlMessage.PairStart -> {
                     if (!pairingOpen) {
                         write(ControlMessage.PairResult(PairResultCode.PAIRING_CLOSED, 0))
@@ -287,7 +291,7 @@ class FakeDreamaHost(
                     val (sw, sh) = depthSizeOverride ?: (dw to dh)
                     write(ControlMessage.StreamStarted(sid, udpPortOverride ?: s.port, key, 1, 1, 1920, 1080, 60, 20_000,
                         3024, 1964, 48_000, 2, 480, sw, sh, if (dw > 0) 30 else 0, 0, DepthDataHeader.CODEC_DEFLATE_UP,
-                        ByteArray(0)))
+                        ByteArray(0), extraScreens = extraScreensResponse))
                     s.start()
                 }
                 is ControlMessage.StopStream -> sender.getAndSet(null)?.shutdown()

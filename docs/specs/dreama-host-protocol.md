@@ -129,7 +129,7 @@ TCP 连接，TLS 1.3 优先（最低 1.2），双方都必须出示证书（Mac 
 | `0x12` | `STOP_STREAM` | 双向 |
 | `0x14` | `SET_STREAM_PARAMS` | 头显 → Mac |
 | `0x15` | `REQUEST_KEYFRAME` | 头显 → Mac |
-| `0x16` | `SCREEN_STATUS` | Mac → 头显 |
+| `0x16` | `SCREEN_STATUS` | 双向 |
 | `0x17` | `REQUEST_KEYFRAME_SCREEN` | 头显 → Mac |
 | `0x20` | `PING` | 双向 |
 | `0x21` | `PONG` | 双向 |
@@ -272,15 +272,18 @@ Mac 能力位：0 = HEVC，1 = H.264，2 = Opus，3 = AAC-LC，4 = AAC-ELD，5 =
 
 单屏或未协商 `multiScreen` 时 `flags = 0` 且不追加任何字节，与 v1.0 逐字节一致。Mac 发出 `STREAM_STARTED` 后开始等头显的 UDP 包（见「媒体通道」）。
 
-### `SCREEN_STATUS`（0x16，Mac → 头显），最小 3 字节
+### `SCREEN_STATUS`（0x16，双向：Mac ↔ 头显），最小 3 字节
 
-会话中途某块副屏状态变化时发送（例如虚拟显示器被移除或副屏编码/截屏失败）：
+会话中途某块副屏状态变化时发送（仅当双方已协商 `multiScreen` 且 `screenIndex ≥ 1`）：
+
+- **Mac → 头显**：虚拟显示器被移除、截屏/编码失败，或用户在 Mac 设置中关闭「允许头显创建虚拟屏幕」时通知头显销毁对应副屏。
+- **头显 → Mac**：头显侧 `MediaCodec` 启动/运行失败或渲染显存/Swapchain 预算不足导致主动放弃某块副屏时，发送 `state = 0` 通知 Mac；Mac 收到后停止该副屏的截屏与编码、释放对应虚拟显示器，并将码率重新分配给剩余屏幕（不再向头显回显 `SCREEN_STATUS`）。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `screenIndex` | u8 | 副屏编号（1..255） |
 | `state` | u8 | 0 = 不可用/已移除，1 = 活跃 |
-| `reason` | u8 | 0 = 显示器已移除，1 = 截屏失败，2 = 编码失败 |
+| `reason` | u8 | 0 = 显示器已移除，1 = 截屏失败，2 = 编码失败，3 = 头显解码器失败，4 = 头显渲染表面/显存不足，5 = Mac 端关闭虚拟屏幕选项 |
 
 ### `REQUEST_KEYFRAME_SCREEN`（0x17，头显 → Mac），最小 9 字节
 
@@ -664,11 +667,12 @@ DEFLATE   = 63 e0 e2 e2 62 05 82 5f 1f d3 65 01   （zlib 级别 6 的输出；�
 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 
-`POINTER_MOVE_SCREEN`（`screen=1`，`x=32768`，`y=16384`）、`SCREEN_STATUS`（`screen=2`，`state=0`，`reason=0`）、`REQUEST_KEYFRAME_SCREEN`（`lastGoodFrameId=42`，`requestId=7`，`screenIndex=1`）：
+`POINTER_MOVE_SCREEN`（`screen=1`，`x=32768`，`y=16384`）、`SCREEN_STATUS`（Mac → 头显：`screen=2`，`state=0`，`reason=0`；头显 → Mac：`screen=1`，`state=0`，`reason=3` 解码器失败）、`REQUEST_KEYFRAME_SCREEN`（`lastGoodFrameId=42`，`requestId=7`，`screenIndex=1`）：
 
 ```
 POINTER_MOVE_SCREEN     00 00 00 06 47 01 80 00 40 00
-SCREEN_STATUS           00 00 00 04 16 02 00 00
+SCREEN_STATUS (host→rx) 00 00 00 04 16 02 00 00
+SCREEN_STATUS (rx→host) 00 00 00 04 16 01 00 03
 REQUEST_KEYFRAME_SCREEN 00 00 00 0a 17 00 00 00 2a 00 00 00 07 01
 ```
 

@@ -486,10 +486,26 @@ class DreamaHostSession(
         }
     }
 
-    /** Stops media reassembly for a secondary screen that failed locally (e.g. MediaCodec startup failure). */
-    fun dropSecondaryScreen(screenIndex: Int) {
-        if (screenIndex in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) {
-            media?.dropSecondaryScreen(screenIndex)
+    /**
+     * Stops media reassembly for a secondary screen that failed locally (e.g. MediaCodec or swapchain
+     * failure) and notifies the Mac via `SCREEN_STATUS` so it releases that virtual display, capture,
+     * encoder, and bitrate share.
+     */
+    fun dropSecondaryScreen(
+        screenIndex: Int,
+        reason: Int = ControlMessage.ScreenStatus.REASON_DECODER_FAILED,
+    ) {
+        if (screenIndex !in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) return
+        media?.dropSecondaryScreen(screenIndex)
+        val st = stateCell.value
+        if ((st is SessionState.Streaming || st is SessionState.Reconnecting) && host?.supportsMultiScreen == true) {
+            control?.send(
+                ControlMessage.ScreenStatus(
+                    screenIndex = screenIndex,
+                    state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+                    reason = reason,
+                ),
+            )
         }
     }
 

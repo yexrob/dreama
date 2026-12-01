@@ -202,10 +202,13 @@ public protocol DreamaServerDelegate: AnyObject {
     func server(_ s: DreamaServer, input e: InputEvent)
     /// The pairing window opened or closed (user action, expiry, or a successful pairing).
     func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState)
+    /// The headset reported a mid-session secondary screen status change (e.g. decoder or surface failure).
+    func server(_ s: DreamaServer, screenStatusChanged status: ScreenStatus, generation: UInt64)
 }
 
 public extension DreamaServerDelegate {
     func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) {}
+    func server(_ s: DreamaServer, screenStatusChanged status: ScreenStatus, generation: UInt64) {}
     func server(_ s: DreamaServer, keyframeRequestedForScreen screenIndex: UInt8) {
         if screenIndex == 0 { serverKeyframeRequested(s) }
     }

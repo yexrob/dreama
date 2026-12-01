@@ -6,7 +6,9 @@ import XCTest
 final class MultiScreenNetTests: XCTestCase {
     private func pairAndConnect(hostCaps: UInt32, clientCaps: UInt32,
                                 conditioner: LinkConditioner? = nil,
-                                extraSetup: [ExtraScreenInfo] = []) async throws
+                                extraSetup: [ExtraScreenInfo] = [],
+                                maxExtraScreens: UInt8 = 0,
+                                maxExtraScreensProvider: (@Sendable () -> UInt8)? = nil) async throws
         -> (DreamaServer, RecordingDelegate, DreamaClient, EventLog, URL) {
         let dir = try makeTempDirectory("multiscreen")
         let sDir = dir.appendingPathComponent("server", isDirectory: true)
@@ -20,6 +22,8 @@ final class MultiScreenNetTests: XCTestCase {
         var scfg = ServerConfiguration(hostName: "Multi Mac", hostVersion: "1.1.0-test", hostCaps: hostCaps,
                                        stateDirectory: sDir, controlPort: 0, advertise: false)
         scfg.linkConditioner = conditioner
+        scfg.maxExtraScreens = maxExtraScreens
+        scfg.hostMaxExtraScreensProvider = maxExtraScreensProvider
         let server = try DreamaServer(configuration: scfg)
         server.delegate = delegate
         try server.start()
@@ -224,6 +228,92 @@ final class MultiScreenNetTests: XCTestCase {
             let started = try await client.startStream(StartStreamRequest(extraScreens: 2, extraScreenFps: 60))
             XCTAssertEqual(delegate.startRequests.last?.extraScreens, 0)
             XCTAssertTrue(started.setup.extraScreens.isEmpty)
+        }
+    }
+
+    func testClientDropScreenStatusNotifiesHostAndStopsMedia() async throws {
+        let extras = [
+            ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 2, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+        ]
+        let (server, delegate, client, log, dir) = try await pairAndConnect(
+            hostCaps: HostCaps.hevc | HostCaps.multiScreen,
+            clientCaps: ClientCaps.hevc | ClientCaps.multiScreen,
+            extraSetup: extras
+        )
+        defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+
+        _ = try await client.startStream(StartStreamRequest(extraScreens: 2, extraScreenFps: 30))
+        let gen = delegate.startGenerations.last ?? 0
+        assertTrue(await eventually(3) {
+            (delegate.keyframeRequestsByScreen[0] ?? 0) >= 1 &&
+            (delegate.keyframeRequestsByScreen[1] ?? 0) >= 1 &&
+            (delegate.keyframeRequestsByScreen[2] ?? 0) >= 1
+        })
+
+        // Client drops screen 2 due to MediaCodec failure -> server receives SCREEN_STATUS with matching generation.
+        let drop = ScreenStatus(screenIndex: 2, state: .unavailable, reason: .decoderFailed)
+        client.sendScreenStatus(drop)
+        assertTrue(await eventually(2) {
+            delegate.screenStatuses.contains { $0.0 == drop && $0.1 == gen }
+        }, "host delegate must receive client SCREEN_STATUS drop with stream generation")
+
+        // Server must keep connection alive (no BYE/disconnect) and stop forwarding screen 2 frames while screen 0/1 flow.
+        server.submitVideo(VideoFrameOut(screenIndex: 0, frameId: 1, captureTimeNs: UptimeRawClock.shared.nowNs(),
+                                         isKeyframe: true, hasDepth: false, hasParameterSets: true,
+                                         data: frameBytes(frameId: 1, size: 1600, salt: 10)))
+        server.submitVideo(VideoFrameOut(screenIndex: 1, frameId: 1, captureTimeNs: UptimeRawClock.shared.nowNs(),
+                                         isKeyframe: true, hasDepth: false, hasParameterSets: true,
+                                         data: frameBytes(frameId: 1, size: 1600, salt: 20)))
+        server.submitVideo(VideoFrameOut(screenIndex: 2, frameId: 1, captureTimeNs: UptimeRawClock.shared.nowNs(),
+                                         isKeyframe: true, hasDepth: false, hasParameterSets: true,
+                                         data: frameBytes(frameId: 1, size: 1600, salt: 30)))
+        assertTrue(await eventually(3) {
+            let s = client.statistics().videoFramesDeliveredPerScreen
+            return (s[0] ?? 0) >= 1 && (s[1] ?? 0) >= 1
+        })
+        XCTAssertEqual(client.statistics().videoFramesDeliveredPerScreen[2] ?? 0, 0,
+                       "dropped screen 2 must not deliver frames")
+        XCTAssertTrue(log.byes.isEmpty, "client SCREEN_STATUS must not disconnect session")
+    }
+
+    func testServerStartStreamClampsExtraScreensToConfiguredLimit() async throws {
+        // Static configuration cap = 3
+        do {
+            let (server, delegate, client, _, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.multiScreen,
+                clientCaps: ClientCaps.hevc | ClientCaps.multiScreen,
+                maxExtraScreens: 3
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 12, extraScreenFps: 30))
+            XCTAssertEqual(delegate.startRequests.last?.extraScreens, 3)
+        }
+        // Dynamic provider cap = 2
+        do {
+            let (server, delegate, client, _, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.multiScreen,
+                clientCaps: ClientCaps.hevc | ClientCaps.multiScreen,
+                maxExtraScreens: 10,
+                maxExtraScreensProvider: { 2 }
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 9, extraScreenFps: 30))
+            XCTAssertEqual(delegate.startRequests.last?.extraScreens, 2)
+        }
+        // Dynamic provider returning 0 (disabled) clamps to 0
+        do {
+            let (server, delegate, client, _, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.multiScreen,
+                clientCaps: ClientCaps.hevc | ClientCaps.multiScreen,
+                maxExtraScreens: 10,
+                maxExtraScreensProvider: { 0 }
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 4, extraScreenFps: 30))
+            XCTAssertEqual(delegate.startRequests.last?.extraScreens, 0)
         }
     }
 }

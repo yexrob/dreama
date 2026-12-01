@@ -521,7 +521,7 @@ public struct KeyframeRequest: Equatable, Sendable {
     }
 }
 
-/// `SCREEN_STATUS` (0x16, Mac → headset): reports mid-session secondary screen availability changes.
+/// `SCREEN_STATUS` (0x16, bidirectional: Mac ↔ headset): reports mid-session secondary screen availability changes.
 public struct ScreenState: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
     public var rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
@@ -536,6 +536,9 @@ public struct ScreenStatusReason: RawRepresentable, Hashable, Sendable, CustomSt
     public static let displayRemoved = ScreenStatusReason(rawValue: 0)
     public static let captureFailed = ScreenStatusReason(rawValue: 1)
     public static let encodeFailed = ScreenStatusReason(rawValue: 2)
+    public static let decoderFailed = ScreenStatusReason(rawValue: 3)
+    public static let surfaceFailed = ScreenStatusReason(rawValue: 4)
+    public static let optionDisabled = ScreenStatusReason(rawValue: 5)
     public var description: String { "screenReason(\(rawValue))" }
 }
 
