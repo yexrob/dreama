@@ -75,6 +75,7 @@ object DreamaTestSupport {
         captureTimeNs: Long,
         hostDelayUs: Long = 0,
         maxChunk: Int = DreamaProtocol.MAX_FRAGMENT_DATA,
+        screenIndex: Int = 0,
     ): List<Fragment> {
         val count = maxOf(1, (data.size + maxChunk - 1) / maxChunk)
         val chunk = (data.size + count - 1) / count
@@ -82,7 +83,7 @@ object DreamaTestSupport {
             val off = i * chunk
             val len = if (i < count - 1) chunk else data.size - chunk * (count - 1)
             Fragment(stream.next(), frameId, i, count, flags, captureTimeNs, hostDelayUs, data.size.toLong(),
-                data, off, len)
+                data, off, len, screenIndex)
         }
     }
 

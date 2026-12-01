@@ -27,21 +27,50 @@ class DreamaInputMapper(
 ) {
     private var flushScheduled = false
     @Volatile var enabled: Boolean = false
+    /** When true (multi-screen negotiated), sends POINTER_MOVE_SCREEN even for screen 0. */
+    @Volatile var multiScreenActive: Boolean = false
 
-    /** Streamed picture size, for the click hold radius. */
+    /** Streamed picture size (primary screen 0), for the click hold radius. */
     @Volatile var frameWidth: Int = 1920
         set(value) {
             field = value
-            synchronized(this) { anchor = XrClickAnchor(value) }
+            synchronized(this) {
+                screenWidths[0] = value.coerceAtLeast(1)
+                if (lastScreen <= 0) anchor = XrClickAnchor(screenWidths[0])
+            }
         }
     @Volatile var frameHeight: Int = 1080
+        set(value) {
+            field = value
+            synchronized(this) {
+                screenHeights[0] = value.coerceAtLeast(1)
+            }
+        }
 
+    private val screenWidths = IntArray(DreamaProtocol.MAX_EXTRA_SCREENS_WIRE + 1) { 1920 }
+    private val screenHeights = IntArray(DreamaProtocol.MAX_EXTRA_SCREENS_WIRE + 1) { 1080 }
     private var anchor = XrClickAnchor(1920)
     private var lastMoveNs = Long.MIN_VALUE
-    private var pending: InputEvent.PointerAbsolute? = null
+    private var pending: InputEvent? = null
+    private var lastScreen = -1
     private var lastSentX = -1
     private var lastSentY = -1
     private val buttonsDown = BooleanArray(3)
+
+    @Synchronized
+    fun setScreenSize(screen: Int, width: Int, height: Int) {
+        if (screen !in 0..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) return
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        screenWidths[screen] = w
+        screenHeights[screen] = h
+        if (screen == 0) {
+            frameWidth = w
+            frameHeight = h
+        } else if (lastScreen == screen) {
+            anchor = XrClickAnchor(w)
+        }
+    }
 
     private val keyboard = VrKeyboard(object : VrKeyboard.Sink {
         override fun key(keyCode: Short, action: Byte, modifiers: Byte) {
@@ -59,18 +88,34 @@ class DreamaInputMapper(
     }
 
     @Synchronized
-    fun pointerMove(u: Float, v: Float) {
+    fun pointerMove(u: Float, v: Float) = pointerMoveScreen(0, u, v)
+
+    @Synchronized
+    fun pointerMoveScreen(screen: Int, u: Float, v: Float) {
         if (!enabled || u.isNaN() || v.isNaN()) return
+        val s = screen.coerceIn(0, DreamaProtocol.MAX_EXTRA_SCREENS_WIRE)
+        val w = screenWidths[s]
+        val h = screenHeights[s]
         val cu = u.coerceIn(0f, 1f)
         val cv = v.coerceIn(0f, 1f)
-        val x = (cu * frameWidth).toInt().coerceIn(0, frameWidth - 1)
-        val y = (cv * frameHeight).toInt().coerceIn(0, frameHeight - 1)
-        if (!anchor.onMove(x, y, nowNs() / NS_PER_MS)) return
-        if (x == lastSentX && y == lastSentY) return
-        val move = InputEvent.PointerAbsolute(cu, cv)
+        val x = (cu * w).toInt().coerceIn(0, w - 1)
+        val y = (cv * h).toInt().coerceIn(0, h - 1)
+        val switchedScreen = lastScreen != -1 && lastScreen != s
+        if (switchedScreen) {
+            anchor = XrClickAnchor(w)
+        } else {
+            if (!anchor.onMove(x, y, nowNs() / NS_PER_MS)) return
+            if (lastScreen == s && x == lastSentX && y == lastSentY) return
+        }
+        val move: InputEvent = if (s == 0 && !multiScreenActive) {
+            InputEvent.PointerAbsolute(cu, cv)
+        } else {
+            InputEvent.PointerAbsoluteScreen(s, cu, cv)
+        }
         val now = nowNs()
-        if (lastMoveNs != Long.MIN_VALUE && now - lastMoveNs < minMoveIntervalNs) {
+        if (!switchedScreen && lastMoveNs != Long.MIN_VALUE && now - lastMoveNs < minMoveIntervalNs) {
             pending = move
+            pendingScreen = s
             pendingX = x
             pendingY = y
             if (!flushScheduled && scheduleFlush != null) {
@@ -79,15 +124,17 @@ class DreamaInputMapper(
             }
             return
         }
-        sendMove(move, x, y, now)
+        sendMove(move, s, x, y, now)
     }
 
+    private var pendingScreen = -1
     private var pendingX = -1
     private var pendingY = -1
 
-    private fun sendMove(move: InputEvent.PointerAbsolute, x: Int, y: Int, now: Long) {
+    private fun sendMove(move: InputEvent, screen: Int, x: Int, y: Int, now: Long) {
         pending = null
         lastMoveNs = now
+        lastScreen = screen
         lastSentX = x
         lastSentY = y
         emit(move)
@@ -102,13 +149,14 @@ class DreamaInputMapper(
             pending = null
             return
         }
-        sendMove(p, pendingX, pendingY, nowNs())
+        sendMove(p, pendingScreen, pendingX, pendingY, nowNs())
     }
 
     @Synchronized
     fun mouseMove(dx: Int, dy: Int) {
         if (!enabled || (dx == 0 && dy == 0)) return
         pending = null
+        lastScreen = -1
         lastSentX = -1
         lastSentY = -1
         emit(InputEvent.PointerRelative(dx, dy))

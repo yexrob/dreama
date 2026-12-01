@@ -17,6 +17,7 @@ class VideoSequencer(
     /** While waiting for the very first keyframe, how long to wait before asking for one. */
     private val initialKeyframeGraceNs: Long = 100 * NS_PER_MS,
     private val maxPhantoms: Int = 64,
+    val screenIndex: Int = 0,
 ) {
     private val held = TreeMap<Long, AssembledFrame>()
     private val phantoms = TreeMap<Long, Long>() // frameId never seen -> noticed at
@@ -122,7 +123,7 @@ class VideoSequencer(
         nextRequestNs = nowNs + keyframeRetryNs
         requestId = (requestId + 1) and 0xFFFF_FFFFL
         keyframeRequests++
-        return KeyframeRequestPayload(lastDelivered, requestId)
+        return KeyframeRequestPayload(lastDelivered, requestId, screenIndex)
     }
 
     private fun markAbandoned(frameId: Long) {

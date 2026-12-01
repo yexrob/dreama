@@ -40,9 +40,11 @@ class HostVideoDecoder(
     private val onFrameShown: (presentationTimeUs: Long, releaseNs: Long) -> Unit,
     private val onNeedKeyframe: () -> Unit,
     private val onPictureSize: (Int, Int) -> Unit = { _, _ -> },
+    private val tagLabel: String = "primary",
+    private val onStartFailed: ((Exception) -> Unit)? = null,
 ) {
     private val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-    private val callbackThread = HandlerThread("dreama-host-decode").apply { start() }
+    private val callbackThread = HandlerThread("dreama-host-decode-$tagLabel").apply { start() }
     private val handler = Handler(callbackThread.looper)
     private val lock = ReentrantLock()
 
@@ -197,15 +199,16 @@ class HostVideoDecoder(
             mc.configure(f, surface, null, 0)
             mc.start()
         } catch (e: Exception) {
-            LimeLog.severe("depth3d: dreama-host: decoder $mime ${width}x$height did not start: $e")
+            LimeLog.severe("depth3d: dreama-host: decoder[$tagLabel] $mime ${width}x$height did not start: $e")
             mc?.release()
             // Anything the released codec offered before it failed is not ours to use.
             freeInputs.restart(++generation)
+            onStartFailed?.invoke(e)
             return
         }
         codecName = mc.name
         startedAtFrames = queued.get()
-        LimeLog.info("depth3d: dreama-host: decoder ${mc.name} for $mime ${width}x$height")
+        LimeLog.info("depth3d: dreama-host: decoder[$tagLabel] ${mc.name} for $mime ${width}x$height")
         codec = mc
         config = ps
         needKeyframe = true
@@ -229,14 +232,18 @@ class HostVideoDecoder(
         } catch (_: RuntimeException) {
         }
         mc.release()
-        LimeLog.info("depth3d: dreama-host: decoder stopped after ${queued.get()} frames, ${dropped.get()} dropped")
+        LimeLog.info("depth3d: dreama-host: decoder[$tagLabel] stopped after ${queued.get()} frames, ${dropped.get()} dropped")
     }
 
     private fun failedLocked(where: String, e: Exception?) {
-        LimeLog.warning("depth3d: dreama-host: decoder failed ($where): $e")
+        LimeLog.warning("depth3d: dreama-host: decoder[$tagLabel] failed ($where): $e")
         val ps = config
         stopLocked()
-        if (ps != null && restarts++ < MAX_RESTARTS) startLocked(ps)
+        if (ps != null && restarts++ < MAX_RESTARTS) {
+            startLocked(ps)
+        } else if (ps != null) {
+            onStartFailed?.invoke(e ?: IllegalStateException("decoder[$tagLabel] failed after $MAX_RESTARTS restarts"))
+        }
         needKeyframe = true
         onNeedKeyframe()
     }

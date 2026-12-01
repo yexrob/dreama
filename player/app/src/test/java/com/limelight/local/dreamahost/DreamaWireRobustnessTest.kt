@@ -29,6 +29,9 @@ class DreamaWireRobustnessTest {
         ControlMessage.StopStream(3),
         ControlMessage.SetStreamParams(30000, 60, 30, 1, Float.NaN, 0.5f),
         ControlMessage.RequestKeyframe(41, 7),
+        ControlMessage.ScreenStatus(2, ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            ControlMessage.ScreenStatus.REASON_DISPLAY_REMOVED),
+        ControlMessage.RequestKeyframeScreen(41, 7, 1),
         ControlMessage.Ping(1, 2),
         ControlMessage.Pong(1, 2, 3, 4),
         ControlMessage.Status(0x1F, 20000, 600, 300, 42, 180),
@@ -39,6 +42,7 @@ class DreamaWireRobustnessTest {
         ControlMessage.Key(0x0D, true, 3),
         ControlMessage.Text("你好 world"),
         ControlMessage.Modifiers(9),
+        ControlMessage.PointerMoveScreen(1, 32768, 16384),
         ControlMessage.Bye(3, "protocol error"),
     )
 
@@ -359,6 +363,62 @@ class DreamaWireRobustnessTest {
         }
         assertTrue(MediaReceiver.maxDepthBytes(MediaReceiverConfig(1, key, 4096, 4096)) < 17 * 1024 * 1024)
         assertFalse(MediaReceiverConfig(1, key, 0, 0).hasDepth)
+    }
+
+    @Test
+    fun streamStartedExtraScreensBlockLengthIsValidated() {
+        val extras = listOf(
+            ExtraScreenInfo(1, true, 1, 30, 2560, 1440, 2560, 1440),
+        )
+        val msg = ControlMessage.StreamStarted(
+            1, 50000, ByteArray(32) { 1 }, 1, 1, 1920, 1080, 60, 20000, 1920, 1080, 48000, 2, 480,
+            0, 0, 0, 0, 0, byteArrayOf(), extras,
+        )
+        val framed = ControlCodec.frame(msg)
+        val payload = framed.copyOfRange(5, framed.size)
+        // Valid with extra trailing bytes after the declared block.
+        val withTrailing = payload + byteArrayOf(9, 9, 9, 9)
+        val dec = ControlCodec.decode(ControlType.STREAM_STARTED, withTrailing, 0, withTrailing.size) as ControlMessage.StreamStarted
+        assertEquals(extras, dec.extraScreens)
+        // Truncated inside the extra-screens block must throw.
+        val truncated = payload.copyOf(payload.size - 1)
+        expectProtocolError { ControlCodec.decode(ControlType.STREAM_STARTED, truncated, 0, truncated.size) }
+        // Declared blockLen too small for count=1 (needs 17, say 5) must throw.
+        val badBlockLen = payload.copyOf()
+        val blockLenOffset = payload.size - (2 + 1 + 16)
+        badBlockLen[blockLenOffset] = 0
+        badBlockLen[blockLenOffset + 1] = 5
+        expectProtocolError { ControlCodec.decode(ControlType.STREAM_STARTED, badBlockLen, 0, badBlockLen.size) }
+
+        // Arbitrary length list (11 extra screens -> 12 total screens) round-trips cleanly.
+        val eleven = (1..11).map { idx ->
+            ExtraScreenInfo(idx, created = idx <= 9, videoCodec = if (idx <= 9) 1 else 0,
+                fps = if (idx <= 9) 30 else 0, width = if (idx <= 9) 2560 else 0,
+                height = if (idx <= 9) 1440 else 0, displayWidth = if (idx <= 9) 2560 else 0,
+                displayHeight = if (idx <= 9) 1440 else 0)
+        }
+        val manyMsg = ControlMessage.StreamStarted(
+            1, 50000, ByteArray(32) { 1 }, 1, 1, 1920, 1080, 60, 20000, 1920, 1080, 48000, 2, 480,
+            0, 0, 0, 0, 0, byteArrayOf(), eleven,
+        )
+        val manyFrame = ControlCodec.frame(manyMsg)
+        val manyDec = ControlFrameDecoder().feed(manyFrame).single() as ControlMessage.StreamStarted
+        assertEquals(eleven, manyDec.extraScreens)
+    }
+
+    @Test
+    fun helloAckMultiScreenExtensionIsValidated() {
+        val ack = ControlMessage.HelloAck(
+            version = 1, hostCaps = DreamaCaps.bit(DreamaCaps.HOST_MULTI_SCREEN) or 0x3FL,
+            paired = true, hostId = "h1", hostName = "Mac", hostVersion = "1.1",
+            minorVersion = 1, maxExtraScreens = 15,
+        )
+        val framed = ControlCodec.frame(ack)
+        val payload = framed.copyOfRange(5, framed.size)
+        val dec = ControlCodec.decode(ControlType.HELLO_ACK, payload, 0, payload.size) as ControlMessage.HelloAck
+        assertEquals(15, dec.maxExtraScreens)
+        // Truncated extension block throws.
+        expectProtocolError { ControlCodec.decode(ControlType.HELLO_ACK, payload.copyOf(payload.size - 1), 0, payload.size - 1) }
     }
 
     private fun expectProtocolError(block: () -> Unit) {

@@ -70,6 +70,9 @@ data class DreamaHostSettings(
         hostCaps: Long,
         depthWidth: Int = DEFAULT_DEPTH_WIDTH,
         depthHeight: Int = DEFAULT_DEPTH_HEIGHT,
+        extraScreens: Int = 0,
+        extraScreenFps: Int = 30,
+        normalExtraResolution: Boolean = false,
     ): StartStreamRequest {
         val hostVideo = (if (DreamaCaps.has(hostCaps, DreamaCaps.HOST_HEVC)) ControlMessage.StartStream.VIDEO_HEVC else 0) or
             (if (DreamaCaps.has(hostCaps, DreamaCaps.HOST_H264)) ControlMessage.StartStream.VIDEO_H264 else 0)
@@ -80,6 +83,12 @@ data class DreamaHostSettings(
         // No shared audio codec: ask for none rather than for one we cannot play.
         val audio = decoders.audioCodecs and hostAudio
         val wantDepth = depthSource == DreamaDepthSource.MAC && DreamaCaps.has(hostCaps, DreamaCaps.HOST_DEPTH_KIND0)
+        val hostMultiScreen = DreamaCaps.has(hostCaps, DreamaCaps.HOST_MULTI_SCREEN)
+        val reqExtra = if (hostMultiScreen) extraScreens.coerceIn(0, DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) else 0
+        val reqExtraFps = if (reqExtra > 0) (if (extraScreenFps == 60) 60 else 30) else 0
+        val reqExtraFlags = if (reqExtra > 0 && normalExtraResolution) {
+            ControlMessage.StartStream.EXTRA_FLAG_NORMAL_RES
+        } else 0
         return StartStreamRequest(
             videoCodecs = video,
             audioCodecs = audio,
@@ -93,6 +102,9 @@ data class DreamaHostSettings(
             maxBitrateKbps = bitrateCapMbps.coerceIn(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS) * 1000L,
             depthWidth = if (wantDepth) depthWidth else 0,
             depthHeight = if (wantDepth) depthHeight else 0,
+            extraScreens = reqExtra,
+            extraScreenFps = reqExtraFps,
+            extraScreenFlags = reqExtraFlags,
         )
     }
 

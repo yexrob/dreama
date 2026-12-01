@@ -53,7 +53,9 @@ class ControlConnection(
      */
     fun send(msg: ControlMessage): Boolean = synchronized(sendLock) {
         if (closing.get()) return false
-        if (msg is ControlMessage.PointerMove || msg is ControlMessage.PointerMoveRel) return sendPointer(msg)
+        if (msg is ControlMessage.PointerMove || msg is ControlMessage.PointerMoveScreen ||
+            msg is ControlMessage.PointerMoveRel
+        ) return sendPointer(msg)
         // A coalesced pointer move must reach the Mac before a click or key that follows it.
         pendingPointer.getAndSet(null)?.let { queue.offer(it) }
         val ok = queue.offer(msg)

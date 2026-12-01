@@ -16,6 +16,8 @@ object MediaType {
     const val FEEDBACK = 0x12
     const val KEYFRAME_REQUEST = 0x13
     const val UDP_PING = 0x14
+    const val NACK_SCREEN = 0x15
+    const val KEYFRAME_REQUEST_SCREEN = 0x16
 }
 
 /** A decrypted, authenticated, non-replayed media datagram. */
@@ -170,6 +172,7 @@ class Fragment(
     val data: ByteArray,
     val dataOffset: Int,
     val dataLength: Int,
+    val screenIndex: Int = 0,
 ) {
     val isKeyframe get() = frameFlags and FLAG_KEYFRAME != 0
     val isRetransmit get() = frameFlags and FLAG_RETRANSMIT != 0
@@ -180,7 +183,7 @@ class Fragment(
     val chunkSize: Long get() = (frameSize + fragCount - 1) / fragCount
 
     fun encode(): ByteArray = ByteWriter(DreamaProtocol.FRAGMENT_HEADER_BYTES + dataLength)
-        .u32(streamSeq).u32(frameId).u16(fragIndex).u16(fragCount).u8(frameFlags).u8(0).u16(0)
+        .u32(streamSeq).u32(frameId).u16(fragIndex).u16(fragCount).u8(frameFlags).u8(screenIndex).u16(0)
         .u64(captureTimeNs).u32(hostDelayUs).u32(frameSize).raw(data, dataOffset, dataLength)
         .toByteArray()
 
@@ -202,7 +205,7 @@ class Fragment(
             val index = r.u16()
             val count = r.u16()
             val flags = r.u8()
-            r.u8(); r.u16()
+            val screenIndex = r.u8(); r.u16()
             val capture = r.u64()
             val hostDelay = r.u32()
             val size = r.u32()
@@ -214,7 +217,8 @@ class Fragment(
             if (expected <= 0 || expected > DreamaProtocol.MAX_FRAGMENT_DATA || dataLen.toLong() != expected) {
                 throw ProtocolException("fragment size $dataLen != $expected (frame $size in $count)")
             }
-            return Fragment(seq, frameId, index, count, flags, capture, hostDelay, size, payload, r.position, dataLen)
+            return Fragment(seq, frameId, index, count, flags, capture, hostDelay, size, payload, r.position, dataLen,
+                screenIndex)
         }
     }
 }
@@ -239,14 +243,22 @@ object UdpHello {
 /** One missing range `firstSeq .. firstSeq + n − 1`. */
 data class NackRange(val firstSeq: Long, val n: Int)
 
-class NackPayload(val stream: Int, val ranges: List<NackRange>) {
+class NackPayload(val stream: Int, val ranges: List<NackRange>, val screenIndex: Int = 0) {
     init {
         require(stream == STREAM_VIDEO || stream == STREAM_DEPTH)
         require(ranges.size in 1..MAX_RANGES) { "NACK needs 1..64 ranges" }
     }
 
+    /** v1 NACK payload (screen 0). */
     fun encode(): ByteArray {
         val w = ByteWriter(2 + ranges.size * 6).u8(stream).u8(ranges.size)
+        for (r in ranges) w.u32(r.firstSeq).u16(r.n)
+        return w.toByteArray()
+    }
+
+    /** v1.1 NACK_SCREEN payload (carries screenIndex). */
+    fun encodeWithScreen(): ByteArray {
+        val w = ByteWriter(3 + ranges.size * 6).u8(stream).u8(screenIndex).u8(ranges.size)
         for (r in ranges) w.u32(r.firstSeq).u16(r.n)
         return w.toByteArray()
     }
@@ -263,6 +275,16 @@ class NackPayload(val stream: Int, val ranges: List<NackRange>) {
             if (count !in 1..MAX_RANGES) throw ProtocolException("NACK count $count")
             if (stream != STREAM_VIDEO && stream != STREAM_DEPTH) throw ProtocolException("NACK stream $stream")
             return NackPayload(stream, List(count) { NackRange(r.u32(), r.u16()) })
+        }
+
+        fun decodeWithScreen(p: ByteArray): NackPayload {
+            val r = ByteReader(p)
+            val stream = r.u8()
+            val screenIndex = r.u8()
+            val count = r.u8()
+            if (count !in 1..MAX_RANGES) throw ProtocolException("NACK_SCREEN count $count")
+            if (stream != STREAM_VIDEO && stream != STREAM_DEPTH) throw ProtocolException("NACK_SCREEN stream $stream")
+            return NackPayload(stream, List(count) { NackRange(r.u32(), r.u16()) }, screenIndex)
         }
     }
 }
@@ -293,13 +315,22 @@ data class FeedbackPayload(
     }
 }
 
-data class KeyframeRequestPayload(val lastGoodFrameId: Long, val requestId: Long) {
+data class KeyframeRequestPayload(val lastGoodFrameId: Long, val requestId: Long, val screenIndex: Int = 0) {
+    /** v1 KEYFRAME_REQUEST payload (screen 0). */
     fun encode(): ByteArray = ByteWriter(8).u32(lastGoodFrameId).u32(requestId).toByteArray()
+
+    /** v1.1 KEYFRAME_REQUEST_SCREEN payload (carries screenIndex). */
+    fun encodeWithScreen(): ByteArray = ByteWriter(9).u32(lastGoodFrameId).u32(requestId).u8(screenIndex).toByteArray()
 
     companion object {
         fun decode(p: ByteArray): KeyframeRequestPayload {
             val r = ByteReader(p)
             return KeyframeRequestPayload(r.u32(), r.u32())
+        }
+
+        fun decodeWithScreen(p: ByteArray): KeyframeRequestPayload {
+            val r = ByteReader(p)
+            return KeyframeRequestPayload(r.u32(), r.u32(), r.u8())
         }
     }
 }

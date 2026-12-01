@@ -10,6 +10,7 @@ object DreamaCaps {
     const val CLIENT_AAC_ELD = 4
     const val CLIENT_DEPTH_KIND0 = 5
     const val CLIENT_INPUT = 7
+    const val CLIENT_MULTI_SCREEN = 9
 
     // HELLO_ACK.hostCaps
     const val HOST_HEVC = 0
@@ -20,6 +21,7 @@ object DreamaCaps {
     const val HOST_DEPTH_KIND0 = 5
     const val HOST_INPUT = 6
     const val HOST_MULTI_DISPLAY = 7
+    const val HOST_MULTI_SCREEN = 11
 
     fun bit(b: Int): Long = 1L shl b
 
@@ -38,7 +40,7 @@ data class DecoderSupport(
     val aacEld: Boolean,
 ) {
     /** HELLO.clientCaps for these decoders. */
-    fun clientCaps(depth: Boolean = true, input: Boolean = true): Long {
+    fun clientCaps(depth: Boolean = true, input: Boolean = true, multiScreen: Boolean = true): Long {
         var c = 0L
         if (hevc) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_HEVC)
         if (h264) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_H264)
@@ -47,6 +49,7 @@ data class DecoderSupport(
         if (aacEld) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_AAC_ELD)
         if (depth) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_DEPTH_KIND0)
         if (input) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_INPUT)
+        if (multiScreen) c = c or DreamaCaps.bit(DreamaCaps.CLIENT_MULTI_SCREEN)
         return c
     }
 

@@ -127,4 +127,113 @@ class DreamaWireGoldenTest {
         assertEquals(2.5f, frame.value(8), 1e-6f) // q = 255 → hi
         assertEquals(0.25f, frame.value(0), 0f)
     }
+
+    @Test
+    fun multiScreenV1_1Vectors() {
+        // HELLO_ACK with multiScreen capability and maxExtraScreens=14
+        val helloAckExpected = bytes(
+            "00 00 00 1e 02 " +
+                "44 52 4d 48 00 01 00 00 08 3f 01 01 " +
+                "00 02 68 31 00 03 4d 61 63 00 03 31 2e 31 " +
+                "00 01 0e"
+        )
+        val helloAckMsg = ControlMessage.HelloAck(
+            version = 1, hostCaps = 0x0000_083fL, paired = true,
+            hostId = "h1", hostName = "Mac", hostVersion = "1.1",
+            minorVersion = 1, maxExtraScreens = 14,
+        )
+        assertArrayEquals(helloAckExpected, ControlCodec.frame(helloAckMsg))
+        assertEquals(helloAckMsg, ControlFrameDecoder().feed(helloAckExpected).single())
+
+        // START_STREAM with extraScreens=2, extraScreenFps=30, extraScreenFlags=0
+        val startExpected = bytes(
+            "00 00 00 1f 10 " +
+                "01 01 03 00 " +
+                "07 80 04 38 00 3c " +
+                "00 00 9c 40 00 00 00 00 " +
+                "02 00 01 20 00 1e 00 01 " +
+                "02 1e 00 00"
+        )
+        val startMsg = ControlMessage.StartStream(
+            videoCodecs = ControlMessage.StartStream.VIDEO_HEVC,
+            audioCodecs = ControlMessage.StartStream.AUDIO_OPUS,
+            flags = ControlMessage.StartStream.FLAG_DEPTH or ControlMessage.StartStream.FLAG_INPUT,
+            maxWidth = 1920, maxHeight = 1080, fps = 60, maxBitrateKbps = 40_000, displayId = 0,
+            depthWidth = 512, depthHeight = 288, depthFps = 30, depthKind = 0, depthCodec = 1,
+            extraScreens = 2, extraScreenFps = 30, extraScreenFlags = 0,
+        )
+        assertArrayEquals(startExpected, ControlCodec.frame(startMsg))
+        assertEquals(startMsg, ControlFrameDecoder().feed(startExpected).single())
+
+        // STREAM_STARTED trailing multi-screen block
+        val extras = listOf(
+            ExtraScreenInfo(1, created = true, videoCodec = 1, fps = 30, width = 2560, height = 1440,
+                displayWidth = 2560, displayHeight = 1440),
+            ExtraScreenInfo(2, created = false, videoCodec = 0, fps = 0, width = 0, height = 0,
+                displayWidth = 0, displayHeight = 0),
+        )
+        val started = ControlMessage.StreamStarted(
+            sessionId = 1, udpPort = 50000, mediaKey = ByteArray(32), videoCodec = 1, audioCodec = 1,
+            width = 1920, height = 1080, fps = 60, initialBitrateKbps = 24_000, displayWidth = 1920,
+            displayHeight = 1080, audioSampleRate = 48_000, audioChannels = 2, audioFrameSamples = 480,
+            depthWidth = 512, depthHeight = 288, depthFps = 30, depthKind = 0, depthCodec = 1,
+            audioConfig = ByteArray(0), extraScreens = extras,
+        )
+        val startedFrame = ControlCodec.frame(started)
+        // Byte 63 of payload (offset 5 + 63 = 68 in frame) must be 0x01 (FLAG_HAS_EXTRA_SCREENS)
+        assertEquals(0x01.toByte(), startedFrame[5 + 63])
+        val expectedExtraBlock = bytes(
+            "00 21 02 " +
+                "01 01 01 1e 0a 00 05 a0 00 00 0a 00 00 00 05 a0 " +
+                "02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        )
+        assertArrayEquals(expectedExtraBlock, startedFrame.copyOfRange(startedFrame.size - expectedExtraBlock.size, startedFrame.size))
+        val startedDecoded = ControlFrameDecoder().feed(startedFrame).single() as ControlMessage.StreamStarted
+        assertEquals(extras, startedDecoded.extraScreens)
+
+        // POINTER_MOVE_SCREEN, SCREEN_STATUS, REQUEST_KEYFRAME_SCREEN
+        val ptrExpected = bytes("00 00 00 06 47 01 80 00 40 00")
+        val ptrMsg = ControlMessage.PointerMoveScreen(screen = 1, x = 32768, y = 16384)
+        assertArrayEquals(ptrExpected, ControlCodec.frame(ptrMsg))
+        assertEquals(ptrMsg, ControlFrameDecoder().feed(ptrExpected).single())
+
+        val statusExpected = bytes("00 00 00 04 16 02 00 00")
+        val statusMsg = ControlMessage.ScreenStatus(screenIndex = 2, state = 0, reason = 0)
+        assertArrayEquals(statusExpected, ControlCodec.frame(statusMsg))
+        assertEquals(statusMsg, ControlFrameDecoder().feed(statusExpected).single())
+
+        val kfCtlExpected = bytes("00 00 00 0a 17 00 00 00 2a 00 00 00 07 01")
+        val kfCtlMsg = ControlMessage.RequestKeyframeScreen(lastGoodFrameId = 42, requestId = 7, screenIndex = 1)
+        assertArrayEquals(kfCtlExpected, ControlCodec.frame(kfCtlMsg))
+        assertEquals(kfCtlMsg, ControlFrameDecoder().feed(kfCtlExpected).single())
+
+        // Media payloads: NACK_SCREEN, KEYFRAME_REQUEST_SCREEN, VIDEO fragment with screenIndex=1
+        val nackExpected = bytes("01 01 01 00 00 00 0a 00 02")
+        val nack = NackPayload(NackPayload.STREAM_VIDEO, listOf(NackRange(10, 2)), screenIndex = 1)
+        assertArrayEquals(nackExpected, nack.encodeWithScreen())
+        val nackDec = NackPayload.decodeWithScreen(nackExpected)
+        assertEquals(1, nackDec.stream)
+        assertEquals(1, nackDec.screenIndex)
+        assertEquals(listOf(NackRange(10, 2)), nackDec.ranges)
+
+        val kfMediaExpected = bytes("00 00 00 2a 00 00 00 07 01")
+        val kfMedia = KeyframeRequestPayload(42, 7, screenIndex = 1)
+        assertArrayEquals(kfMediaExpected, kfMedia.encodeWithScreen())
+        assertEquals(kfMedia, KeyframeRequestPayload.decodeWithScreen(kfMediaExpected))
+
+        val fragExpected = bytes(
+            "00 00 00 01 00 00 00 01 00 00 00 01 05 01 00 00 " +
+                "00 00 00 00 3b 9a ca 00 00 00 05 dc 00 00 00 04 " +
+                "00 00 00 01"
+        )
+        val fragData = bytes("00 00 00 01")
+        val frag = Fragment(1, 1, 0, 1, 0x05, 1_000_000_000L, 1500, 4, fragData, 0, 4, screenIndex = 1)
+        assertArrayEquals(fragExpected, frag.encode())
+        val fragDec = Fragment.decode(fragExpected)
+        assertEquals(1, fragDec.screenIndex)
+        assertEquals(1L, fragDec.streamSeq)
+        assertEquals(1L, fragDec.frameId)
+        assertEquals(0x05, fragDec.frameFlags)
+        assertArrayEquals(fragData, fragDec.data.copyOfRange(fragDec.dataOffset, fragDec.dataOffset + fragDec.dataLength))
+    }
 }

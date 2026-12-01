@@ -10,6 +10,7 @@ class AssembledFrame(
     val data: ByteArray,
     val firstArrivalNs: Long,
     val completeNs: Long,
+    val screenIndex: Int = 0,
 ) {
     val isKeyframe get() = frameFlags and Fragment.FLAG_KEYFRAME != 0
     val expectsDepth get() = frameFlags and Fragment.FLAG_HAS_DEPTH != 0
@@ -51,6 +52,7 @@ class StreamAssembler(
     private val maxFramesInFlight: Int,
     private val policy: NackPolicy = NackPolicy(),
     private val maxTrackedMissing: Int = 512,
+    val screenIndex: Int = 0,
 ) {
     private class Partial(
         val frameId: Long,
@@ -140,7 +142,8 @@ class StreamAssembler(
         if (p.count < p.fragCount) return null
         partials.remove(p.frameId)
         finished[p.frameId] = true
-        return AssembledFrame(p.frameId, p.flags, p.captureTimeNs, p.hostDelayUs, p.buf, p.firstArrivalNs, nowNs)
+        return AssembledFrame(p.frameId, p.flags, p.captureTimeNs, p.hostDelayUs, p.buf, p.firstArrivalNs, nowNs,
+            screenIndex)
     }
 
     private fun trackSequence(seq: Long, nowNs: Long) {
