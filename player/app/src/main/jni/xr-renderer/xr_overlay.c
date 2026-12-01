@@ -6324,7 +6324,8 @@ int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
     return visible;
 }
 
-int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut) {
+int overlayApplyLayerBudgetWithPriority(const int* slotKinds, const int* slotPriority,
+                                        int count, int maxLayers, int* keepOut) {
     if (slotKinds == NULL || keepOut == NULL || count <= 0) {
         return 0;
     }
@@ -6372,6 +6373,27 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
                 }
             }
         }
+        else if (kind == OVERLAY_SLOT_EXTRA_SCREEN && slotPriority != NULL) {
+            // Trim extra screens strictly by gaze priority (largest rank value dropped first),
+            // independent of back-to-front draw order in slotKinds[].
+            while (kept > limit) {
+                int worstIdx = -1;
+                int worstPrio = -1;
+                for (int i = 0; i < count; i++) {
+                    if (keepOut[i] && slotKinds[i] == OVERLAY_SLOT_EXTRA_SCREEN) {
+                        if (worstIdx < 0 || slotPriority[i] >= worstPrio) {
+                            worstPrio = slotPriority[i];
+                            worstIdx = i;
+                        }
+                    }
+                }
+                if (worstIdx < 0) {
+                    break;
+                }
+                keepOut[worstIdx] = 0;
+                kept--;
+            }
+        }
         else {
             for (int i = count - 1; i >= 0 && kept > limit; i--) {
                 if (keepOut[i] && slotKinds[i] == kind) {
@@ -6382,6 +6404,10 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         }
     }
     return kept;
+}
+
+int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut) {
+    return overlayApplyLayerBudgetWithPriority(slotKinds, NULL, count, maxLayers, keepOut);
 }
 
 int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int sphereTo,
@@ -6427,7 +6453,9 @@ int overlayShowStatsLayer(int overlayHasContent, int overlayVisible, int overlay
 }
 
 int overlayShowHandleBar(int sessionKind, int barArea, int roomOn) {
-    return (barArea && !roomOn && overlaySessionHasLegacyBar(sessionKind)) ? 1 : 0;
+    return (barArea && !roomOn
+            && (overlaySessionHasLegacyBar(sessionKind)
+                || sessionKind == SESSION_KIND_DREAMA_HOST)) ? 1 : 0;
 }
 
 int overlayShowHandleCorner(int sessionKind, int barArea, int screenAdjustActive,

@@ -1551,6 +1551,15 @@ typedef enum {
 // and the one layer costs less than those two.
 int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut);
 
+// Same as overlayApplyLayerBudget, with an optional per-layer drop priority array
+// (lower priority value = kept longer; e.g. gaze rank 0 = hovered/active screen,
+// 1 = nearest to gaze, ..., N-1 = farthest outside FOV). When slotPriority is non-NULL,
+// OVERLAY_SLOT_EXTRA_SCREEN layers are trimmed strictly highest-priority-value (lowest gaze
+// priority) first instead of from the tail, so callers can submit screens in back-to-front
+// distance order while still trimming placed and auto screens by gaze priority.
+int overlayApplyLayerBudgetWithPriority(const int* slotKinds, const int* slotPriority,
+                                        int count, int maxLayers, int* keepOut);
+
 // The probe of a frame xrEndFrame turned down with the compositor's sphere in
 // goes up with the sphere's own layers alone, [sphereFrom, sphereTo) of the
 // frame's list, so what it says is the sphere's doing: everything else is left
