@@ -1247,7 +1247,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 r.setPassthroughWindow(
                     ptCfg.enabled, ptCfg.hasRegion,
                     ptCfg.centerX, ptCfg.centerY, ptCfg.centerZ,
-                    ptCfg.width, ptCfg.depth, ptCfg.yawRad,
+                    ptCfg.width, ptCfg.depth, ptCfg.boxHeight, ptCfg.yawRad,
                     frameKind,
                 )
             }
@@ -1747,6 +1747,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         cz: Float,
         width: Float,
         depth: Float,
+        boxHeight: Float,
         yawRad: Float,
         frameKind: Int,
         dirty: Boolean,
@@ -1769,6 +1770,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 centerZ = cz,
                 width = width,
                 depth = depth,
+                boxHeight = boxHeight,
                 yawRad = yawRad,
                 referenceFrame = refFrame,
             )

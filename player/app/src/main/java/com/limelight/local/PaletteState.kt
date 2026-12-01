@@ -325,10 +325,10 @@ data class PaletteStrings(
     val ptWindowMark: String = "划定区域",
     val ptWindowRemark: String = "重新划定",
     val ptWindowDone: String = "完成划定",
-    val ptWindowHint: String = "手柄轻放桌面扣扳机划定对角 · 握持移动 · 拖四角调大小",
-    val ptWindowEditingHint: String = "划定中：轻放桌面扣扳机定对角，握持可移动，按 B 完成",
-    val ptWindowFirstToast: String = "已开启透视键盘区：轻放桌面扣扳机划定对角，按 B 完成",
-    val ptWindowEditToast: String = "轻放桌面扣扳机划定对角，握持可移动，按 B 完成",
+    val ptWindowHint: String = "轻放桌面扣扳机定对角 · 握持移动 · 拖四角缩放 · 摇杆上下调高",
+    val ptWindowEditingHint: String = "轻放桌面定对角 · 握持移动 · 摇杆上下调高 · 按 B 完成",
+    val ptWindowFirstToast: String = "已开启透视键盘区：轻放桌面扣扳机定对角，摇杆上下调高，按 B 完成",
+    val ptWindowEditToast: String = "轻放桌面扣扳机定对角，握持移动，摇杆上下调高，按 B 完成",
 )
 
 /** Localized strings specific to Dreama Host streaming tabs (injected on [PaletteController.hostStrings]). */

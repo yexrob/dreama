@@ -1,5 +1,6 @@
 package com.limelight.local.stream
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import android.preference.PreferenceManager
@@ -26,6 +27,10 @@ interface PrefsStore {
     fun batch(block: (PrefsStore) -> Unit) {
         block(this)
     }
+    fun batchCommit(block: (PrefsStore) -> Unit): Boolean {
+        batch(block)
+        return true
+    }
 }
 
 class AndroidPrefsStore(private val prefs: SharedPreferences) : PrefsStore {
@@ -39,21 +44,29 @@ class AndroidPrefsStore(private val prefs: SharedPreferences) : PrefsStore {
     override fun putBoolean(key: String, value: Boolean) { prefs.edit().putBoolean(key, value).apply() }
     override fun remove(key: String) { prefs.edit().remove(key).apply() }
 
+    private fun stagedEditorStore(editor: SharedPreferences.Editor): PrefsStore = object : PrefsStore {
+        override fun asSharedPreferences(): SharedPreferences = prefs
+        override fun getString(key: String, def: String?): String? = prefs.getString(key, def)
+        override fun getInt(key: String, def: Int): Int = prefs.getInt(key, def)
+        override fun getBoolean(key: String, def: Boolean): Boolean = prefs.getBoolean(key, def)
+        override fun contains(key: String): Boolean = prefs.contains(key)
+        override fun putString(key: String, value: String) { editor.putString(key, value) }
+        override fun putInt(key: String, value: Int) { editor.putInt(key, value) }
+        override fun putBoolean(key: String, value: Boolean) { editor.putBoolean(key, value) }
+        override fun remove(key: String) { editor.remove(key) }
+    }
+
     override fun batch(block: (PrefsStore) -> Unit) {
         val editor = prefs.edit()
-        val staged = object : PrefsStore {
-            override fun asSharedPreferences(): SharedPreferences = prefs
-            override fun getString(key: String, def: String?): String? = prefs.getString(key, def)
-            override fun getInt(key: String, def: Int): Int = prefs.getInt(key, def)
-            override fun getBoolean(key: String, def: Boolean): Boolean = prefs.getBoolean(key, def)
-            override fun contains(key: String): Boolean = prefs.contains(key)
-            override fun putString(key: String, value: String) { editor.putString(key, value) }
-            override fun putInt(key: String, value: Int) { editor.putInt(key, value) }
-            override fun putBoolean(key: String, value: Boolean) { editor.putBoolean(key, value) }
-            override fun remove(key: String) { editor.remove(key) }
-        }
-        block(staged)
+        block(stagedEditorStore(editor))
         editor.apply()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    override fun batchCommit(block: (PrefsStore) -> Unit): Boolean {
+        val editor = prefs.edit()
+        block(stagedEditorStore(editor))
+        return editor.commit()
     }
 
     companion object {
@@ -71,9 +84,12 @@ class MapPrefsStore : PrefsStore, SharedPreferences {
     private var inBatch = false
     var applyCount: Int = 0
         private set
+    var commitCount: Int = 0
+        private set
 
     fun resetApplyCount() {
         applyCount = 0
+        commitCount = 0
     }
 
     override fun asSharedPreferences(): SharedPreferences = this
@@ -119,6 +135,21 @@ class MapPrefsStore : PrefsStore, SharedPreferences {
         }
     }
 
+    override fun batchCommit(block: (PrefsStore) -> Unit): Boolean {
+        val nested = inBatch
+        inBatch = true
+        try {
+            block(this)
+        } finally {
+            inBatch = nested
+            if (!nested) {
+                applyCount++
+                commitCount++
+            }
+        }
+        return true
+    }
+
     private inner class MapEditor : SharedPreferences.Editor {
         override fun putString(key: String, value: String?): SharedPreferences.Editor = apply {
             if (value == null) map.remove(key) else map[key] = value
@@ -133,7 +164,10 @@ class MapPrefsStore : PrefsStore, SharedPreferences {
         override fun remove(key: String): SharedPreferences.Editor = apply { map.remove(key) }
         override fun clear(): SharedPreferences.Editor = apply { map.clear() }
         override fun commit(): Boolean {
-            if (!inBatch) applyCount++
+            if (!inBatch) {
+                applyCount++
+                commitCount++
+            }
             return true
         }
         override fun apply() {

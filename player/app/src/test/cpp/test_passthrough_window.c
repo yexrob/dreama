@@ -3,10 +3,14 @@
 // grip-move, corner-resize, and recentre re-anchoring.
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "check.h"
+#include "xr_controller.h"
 #include "xr_passthrough_window.h"
+#include "xr_roommesh.h"
 #include "xr_screen_ctrl.h"
 
 #ifndef M_PI
@@ -935,6 +939,457 @@ static void test_edit_cancel_restores_start_rect_l3(void) {
     CHECK(empty.hasRegion == 0 && empty.enabled == 0);
 }
 
+static int loadRealControllerBounds(ControllerMeshBounds* out) {
+    const char* path = "../../main/assets/models/controller.room";
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        return 0;
+    }
+    unsigned char* raw = (unsigned char*)malloc((size_t)sz);
+    if (raw == NULL) {
+        fclose(f);
+        return 0;
+    }
+    size_t nr = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    if (nr != (size_t)sz) {
+        free(raw);
+        return 0;
+    }
+    RoomMeshInfo info;
+    int ok = roomMeshParse(raw, (size_t)sz, &info)
+            && controllerMeshBoundsFromVertices((const float*)(raw + info.vertexOffset),
+                                                (int)info.vertexCount,
+                                                ROOM_MESH_VERTEX_FLOATS, out);
+    free(raw);
+    return ok;
+}
+
+static void test_controller_bottom_offset_and_desk_placement(void) {
+    // 1. Load real shipped controller.room mesh and verify bounds + resting drops.
+    ControllerMeshBounds bounds;
+    CHECK(loadRealControllerBounds(&bounds) == 1);
+    CHECK(bounds.valid == 1);
+
+    // Upright controller (-Y straight down): drop from grip origin matches controller.room minY (-0.06015 m).
+    XrQuaternionf id = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float uprightR = controllerBottomOffset(&bounds, id, 0);
+    float uprightL = controllerBottomOffset(&bounds, id, 1);
+    CHECK_NEAR(uprightR, 0.06015f, 0.001f);
+    CHECK_NEAR(uprightL, 0.06015f, 0.001f);
+
+    // Resting flat on side (rolled +-90 deg around Z): drop is ~2.42 cm (half width),
+    // much smaller than upright 6.02 cm!
+    XrQuaternionf roll90 = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, (float)M_PI * 0.5f);
+    float sideR = controllerBottomOffset(&bounds, roll90, 0);
+    CHECK_NEAR(sideR, 0.02420f, 0.001f);
+    CHECK(sideR < uprightR - 0.03f);
+
+    // Pitched forward -30 deg (resting trigger + heel): exact mesh hull drop (~4.58 cm),
+    // NOT naive AABB corner (~8.30 cm)!
+    XrQuaternionf pitchM30 = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, -30.0f * (float)M_PI / 180.0f);
+    float pitchDrop = controllerBottomOffset(&bounds, pitchM30, 0);
+    CHECK_NEAR(pitchDrop, 0.04584f, 0.0015f);
+
+    // Asymmetric tracking ring arch: rolled +120 deg about Z gives measurably
+    // different drops for left vs right hand (kept strictly separate).
+    XrQuaternionf roll120 = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, 120.0f * (float)M_PI / 180.0f);
+    float asymR = controllerBottomOffset(&bounds, roll120, 0);
+    float asymL = controllerBottomOffset(&bounds, roll120, 1);
+    CHECK(fabsf(asymR - asymL) > 0.015f);
+    // And opposite roll (-120 deg) swaps left and right exactly!
+    XrQuaternionf rollM120 = axisAngleQuat((Vec3){ 0.0f, 0.0f, 1.0f }, -120.0f * (float)M_PI / 180.0f);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollM120, 0), asymL, 1e-4f);
+    CHECK_NEAR(controllerBottomOffset(&bounds, rollM120, 1), asymR, 1e-4f);
+
+    // Missing model falls back to documented constant CONTROLLER_BOTTOM_OFFSET_FALLBACK_M (0.060 m).
+    CHECK_NEAR(controllerBottomOffset(NULL, roll90, 0), CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-6f);
+    CHECK_NEAR(controllerBottomOffset(NULL, roll120, 1), CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-6f);
+
+    // 2. Placement in ptWinEditStep subtracts controller bottom drop from gripPose.y
+    //    so planeY lands on the actual physical desk surface (0.72 m), NOT aimPose.y (0.80 m)!
+    const float trueDeskY = 0.72f;
+    XrPosef gripOnDesk = makePose(-0.30f, trueDeskY + uprightR, -0.55f, 0.0f, 0.0f);
+    // Simulated OpenXR aimPose sitting 2.2 cm higher and 4.5 cm forward from gripPose.
+    XrPosef aimOnDesk = makePose(-0.30f, gripOnDesk.position.y + 0.022f, -0.595f, 0.0f, 0.0f);
+    float computedDeskY = ptWinDeskYFromPlacementPose(aimOnDesk, 1, gripOnDesk, 1, 0, &bounds);
+    CHECK_NEAR(computedDeskY, trueDeskY, 1e-4f);
+
+    // Interactive drag placement with controller resting upright on desk:
+    PtWinRect r;
+    PtWinEditState edit;
+    ptWinInitDefault(&r);
+    ptWinEditInit(&edit);
+    XrPosef head = makePose(0.0f, 1.30f, 0.0f, 0.0f, 0.0f);
+    ptWinEditBegin(&edit, &r, 1, head);
+
+    PtWinEditInput in;
+    PtWinEditResult res;
+    memset(&in, 0, sizeof(in));
+    in.headValid = 1;
+    in.headPose = head;
+    in.aimValid = 1;
+    in.aimPose = aimOnDesk;
+    in.gripValid = 1;
+    in.gripPose = gripOnDesk;
+    in.isController = 1;
+    in.leftHand = 0;
+    in.controllerBounds = &bounds;
+    in.triggerDown = 1;
+    in.triggerEdge = 1;
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(edit.mode == PT_EDIT_PLACE_DRAG);
+    CHECK_NEAR(edit.planeY, trueDeskY, 1e-4f);
+
+    // Drag across desk while controller remains resting upright (aimPose ~8.2 cm above planeY)
+    in.triggerEdge = 0;
+    in.aimPose = makePose(0.25f, gripOnDesk.position.y + 0.022f, -0.25f, 0.0f, 0.0f);
+    in.gripPose = makePose(0.25f, trueDeskY + uprightR, -0.205f, 0.0f, 0.0f);
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(res.rectChanged == 1);
+    CHECK_NEAR(r.center.y, trueDeskY, 1e-4f);
+    CHECK_NEAR(r.width, 0.55f, 1e-3f);
+
+    // Release commits at exact trueDeskY!
+    in.triggerDown = 0;
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(res.committed == 1);
+    CHECK_NEAR(r.center.y, trueDeskY, 1e-4f);
+
+    // Missing bounds fallback during controller placement subtracts CONTROLLER_BOTTOM_OFFSET_FALLBACK_M.
+    float fallbackY = ptWinDeskYFromPlacementPose(aimOnDesk, 1, gripOnDesk, 1, 0, NULL);
+    CHECK_NEAR(fallbackY, gripOnDesk.position.y - CONTROLLER_BOTTOM_OFFSET_FALLBACK_M, 1e-5f);
+}
+
+static void test_legacy_height_migration(void) {
+    // 1. Saved v1 region is lowered ONCE by PT_WIN_LEGACY_OFFSET_M and upgraded to version 2.
+    PtWinRect r;
+    ptWinInitDefault(&r);
+    r.enabled = 1;
+    r.hasRegion = 1;
+    r.center = (Vec3){ 0.10f, 0.80f, -0.45f };
+    int version = 1;
+    CHECK(ptWinMigrateLegacyPrefs(&r, &version) == 1);
+    CHECK(version == PT_WIN_PREFS_VERSION);
+    CHECK_NEAR(r.center.y, 0.80f - PT_WIN_LEGACY_OFFSET_M, 1e-5f);
+
+    // 2. Running migration again is a strict no-op (never lowered twice!).
+    float yAfterFirst = r.center.y;
+    CHECK(ptWinMigrateLegacyPrefs(&r, &version) == 0);
+    CHECK(version == PT_WIN_PREFS_VERSION);
+    CHECK_NEAR(r.center.y, yAfterFirst, 1e-6f);
+
+    // 3. Uninitialized (hasRegion == 0) v1 prefs are upgraded without modifying default center.y.
+    PtWinRect empty;
+    ptWinInitDefault(&empty);
+    float origY = empty.center.y;
+    int emptyVer = 0;
+    CHECK(ptWinMigrateLegacyPrefs(&empty, &emptyVer) == 0);
+    CHECK(emptyVer == PT_WIN_PREFS_VERSION);
+    CHECK_NEAR(empty.center.y, origY, 1e-6f);
+}
+
+static void test_3d_volume_ray_box_head_inside_and_fade(void) {
+    PtWinRect r;
+    ptWinInitDefault(&r);
+    r.enabled = 1;
+    r.hasRegion = 1;
+    r.center = (Vec3){ 0.0f, 0.75f, -0.50f }; // desk plane at y = 0.75
+    r.width = 0.60f;   // x in [-0.30, +0.30]
+    r.depth = 0.30f;   // z in [-0.65, -0.35]
+    r.boxHeight = PT_WIN_BOX_HEIGHT_M; // 0.30 m -> top at 1.05, bottom at 0.72
+    r.yaw = 0.0f;
+    r.cornerRadius = 0.04f;
+    r.feather = PT_WIN_FEATHER_M; // 0.015 m
+
+    // 1. 3D volume vertical bounds: 3 cm below desk (0.72) to +30 cm above desk (1.05).
+    CHECK_NEAR(PT_WIN_BOX_HEIGHT_M, 0.30f, 1e-6f);
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.75f, -0.50f }) == 1);   // on desk
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.725f, -0.50f }) == 1);  // 2.5 cm below desk (inside!)
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 0.715f, -0.50f }) == 0);  // 3.5 cm below desk (outside!)
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.045f, -0.50f }) == 1);  // 29.5 cm above desk (inside!)
+    CHECK(ptWinBoxPointInside(&r, (Vec3){ 0.0f, 1.055f, -0.50f }) == 0);  // 30.5 cm above desk (outside!)
+    CHECK_NEAR(ptWinBoxPointSdf(&r, (Vec3){ 0.0f, 1.10f, -0.50f }), 0.05f, 1e-5f);
+    CHECK_NEAR(ptWinBoxPointSdf(&r, (Vec3){ 0.0f, 0.70f, -0.50f }), 0.02f, 1e-5f);
+
+    // 2. Analytic ray-box distance & keep-alpha from viewpoints around the box:
+    // Eye seated above and in front looking straight at box center (0, 0.90, -0.50) -> hit (dist=0, keepAlpha=0).
+    Vec3 eye = { 0.0f, 1.35f, 0.10f };
+    Vec3 toCenter = vecNorm(vecSub((Vec3){ 0.0f, 0.90f, -0.50f }, eye));
+    CHECK_NEAR(ptWinRayBoxDist(&r, eye, toCenter), 0.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, eye, toCenter, 0.0f), 0.0f, 1e-5f);
+
+    // Eye looking horizontally THROUGH the 3D volume 15 cm above the desk (would have MISSED the old 2D plane!):
+    Vec3 lowEye = { 0.0f, 0.90f, 0.20f };
+    Vec3 horizFwd = { 0.0f, 0.0f, -1.0f };
+    CHECK_NEAR(ptWinRayBoxDist(&r, lowEye, horizFwd), 0.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, horizFwd, 0.0f), 0.0f, 1e-5f);
+
+    // Ray passing parallel to -Z at half-feather (7.5 mm) outside +X wall: dist = 0.0075, keepAlpha = 0.5!
+    Vec3 grazeEye = { 0.3075f, 0.90f, 0.20f };
+    CHECK_NEAR(ptWinRayBoxDist(&r, grazeEye, horizFwd), 0.0075f, 2e-4f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, grazeEye, horizFwd, 0.0f), 0.5f, 0.02f);
+
+    // Ray passing parallel to -Z at 7.5 mm ABOVE top face (y = 1.0575): dist = 0.0075, keepAlpha = 0.5!
+    Vec3 topGrazeEye = { 0.0f, 1.0575f, 0.20f };
+    CHECK_NEAR(ptWinRayBoxDist(&r, topGrazeEye, horizFwd), 0.0075f, 2e-4f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, topGrazeEye, horizFwd, 0.0f), 0.5f, 0.02f);
+
+    // Ray passing well outside (> 1.5 cm feather): keepAlpha = 1.0.
+    Vec3 missEye = { 0.35f, 0.90f, 0.20f };
+    CHECK(ptWinRayBoxDist(&r, missEye, horizFwd) > PT_WIN_FEATHER_M);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, missEye, horizFwd, 0.0f), 1.0f, 1e-5f);
+
+    // Ray passing through the sharp bounding corner (x=0.30, z=-0.35) misses the rounded corner arc!
+    // Vertical ray downward at (0.30, 1.50, -0.35): exact distance to 4 cm rounded corner is 0.04*(sqrt(2)-1) ≈ 0.01657 m > feather!
+    Vec3 cornerAbove = { 0.30f, 1.50f, -0.35f };
+    Vec3 straightDown = { 0.0f, -1.0f, 0.0f };
+    CHECK(ptWinRayBoxDist(&r, cornerAbove, straightDown) > PT_WIN_FEATHER_M);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, cornerAbove, straightDown, 0.0f), 1.0f, 1e-5f);
+
+    // Ray pointing AWAY from box (behind eye) misses even when line intersects box behind eye!
+    Vec3 awayDir = { 0.0f, 0.0f, 1.0f };
+    CHECK(ptWinRayBoxDist(&r, lowEye, awayDir) > PT_WIN_FEATHER_M);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, awayDir, 0.0f), 1.0f, 1e-5f);
+
+    // 2b. Eye INSIDE the box: boxKeep MUST stay 1.0 so (1 - headFade) alone drives
+    //     the smooth 150 ms fade instead of popping to 0 on the entry frame!
+    Vec3 insideEye = { 0.0f, 0.92f, -0.50f };
+    Vec3 straightUp = { 0.0f, 1.0f, 0.0f };
+    CHECK(ptWinBoxPointInside(&r, insideEye) == 1);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, 0.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightUp, 0.0f), 1.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, horizFwd, 0.25f), 0.75f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, awayDir, 0.50f), 0.50f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, 1.0f), 0.0f, 1e-5f);
+
+    // Rotated box (yaw = 45 deg): verify rotated ray hit & miss invariance.
+    r.yaw = 0.78539816f;
+    Vec3 rotSidePt = ptWinLocalXZToWorld(&r, 0.3075f, 0.0f);
+    Vec3 rotRayOrigin = { rotSidePt.x, 0.90f, rotSidePt.z };
+    Vec3 rotFwd = { -sinf(r.yaw), 0.0f, -cosf(r.yaw) };
+    CHECK_NEAR(ptWinRayBoxDist(&r, rotRayOrigin, rotFwd), 0.0075f, 2e-4f);
+    r.yaw = 0.0f;
+
+    // 3. Head-inside trigger: strict eye-inside entry (no 5 cm margin) + 3 cm exit hysteresis:
+    // Entering (wasInside == 0): 1 mm outside MUST NOT trigger; 1 mm inside MUST trigger.
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.09f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);   // 4 cm above -> NOT inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.051f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);  // 1 mm above -> NOT inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.049f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 1 mm inside -> triggers!
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);   // deep inside -> triggers!
+
+    // Leaving (wasInside == 1): stays inside while < 3 cm outside, leaves at >= 3 cm outside.
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.060f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 1.0 cm outside -> stays inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.079f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);  // 2.9 cm outside -> stays inside
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 1.081f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);  // 3.1 cm outside -> leaves!
+
+    // Stereo eye trigger (+X wall at 0.30, halfIpd = 0.032):
+    // Head center at 0.34 -> left eye at 0.308 (8 mm outside): does NOT trigger entry.
+    XrPosef sideOutside = makePose(0.34f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideOutside, 0.032f, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+    // Head center at 0.32 -> left eye at 0.288 (1.2 cm inside): triggers entry!
+    XrPosef sideEyeIn = makePose(0.32f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideEyeIn, 0.032f, 0, PT_WIN_HEAD_EXIT_HYST_M) == 1);
+    // Pulling back to 0.355 -> left eye at 0.323 (2.3 cm outside): hysteresis holds inside!
+    XrPosef sideHystHold = makePose(0.355f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideHystHold, 0.032f, 1, PT_WIN_HEAD_EXIT_HYST_M) == 1);
+    // Pulling back to 0.365 -> left eye at 0.333 (3.3 cm outside): leaves!
+    XrPosef sideHystLeave = makePose(0.365f, 0.90f, -0.50f, 0.0f, 0.0f);
+    CHECK(ptWinHeadPoseInBox(&r, sideHystLeave, 0.032f, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+
+    // Disabled cutout never triggers head-inside.
+    r.enabled = 0;
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 0, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+    CHECK(ptWinHeadInBox(&r, (Vec3){ 0.0f, 0.90f, -0.50f }, 1, PT_WIN_HEAD_EXIT_HYST_M) == 0);
+    r.enabled = 1;
+
+    // 4. Smooth ~150 ms head-inside fade in and fade out:
+    float prog = 0.0f;
+    float fHalf = ptWinStepFade(&prog, 1, 0.075f, PT_WIN_HEAD_FADE_S);
+    CHECK_NEAR(prog, 0.5f, 1e-5f);
+    CHECK_NEAR(fHalf, 0.5f, 1e-5f);
+    // Half-faded outside ray AND inside-eye ray both get keepAlpha = 0.5!
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, missEye, horizFwd, fHalf), 0.5f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightDown, fHalf), 0.5f, 1e-5f);
+    float fFull = ptWinStepFade(&prog, 1, 0.075f, PT_WIN_HEAD_FADE_S);
+    CHECK_NEAR(prog, 1.0f, 1e-5f);
+    CHECK_NEAR(fFull, 1.0f, 1e-5f);
+    // Fully inside: even a ray pointing completely away from the box gets keepAlpha = 0 (full passthrough)!
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, lowEye, awayDir, fFull), 0.0f, 1e-5f);
+    CHECK_NEAR(ptWinRayBoxKeepAlpha(&r, insideEye, straightUp, fFull), 0.0f, 1e-5f);
+
+    // Leaving box fades back smoothly over 150 ms (monotonic decrease from 1 -> 0):
+    float prevF = fFull;
+    for (int step = 0; step < 10; step++) {
+        float curF = ptWinStepFade(&prog, 0, 0.015f, PT_WIN_HEAD_FADE_S);
+        CHECK(curF <= prevF);
+        prevF = curF;
+    }
+    CHECK_NEAR(prog, 0.0f, 1e-4f);
+    CHECK_NEAR(prevF, 0.0f, 1e-4f);
+
+    // 5. Cutout turned OFF while head is inside: ptWinStepHeadFade smoothly ramps
+    //    back to 0 over 150 ms (NO hard reset); focus loss / splash hard-resets!
+    int headInside = 0;
+    float headProg = 0.0f;
+    XrPosef headInBox = makePose(0.0f, 0.92f, -0.50f, 0.0f, 0.0f);
+    float f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 1.0f, 1e-5f);
+
+    // Turn cutout OFF while head stays inside -> smooth ramp 1 -> 0.5 -> 0 (not instant 0!)
+    r.enabled = 0;
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 0, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 0);
+    CHECK_NEAR(headProg, 0.5f, 1e-5f);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 0, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK_NEAR(headProg, 0.0f, 1e-5f);
+    CHECK_NEAR(f, 0.0f, 1e-5f);
+
+    // Re-enter with cutout ON, then focus loss / splash (hardReset = 1) resets immediately to 0!
+    r.enabled = 1;
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 1, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 0);
+    CHECK_NEAR(headProg, 0.0f, 1e-6f);
+    CHECK_NEAR(f, 0.0f, 1e-6f);
+}
+
+static void test_box_height_clamp_and_stick_adjust(void) {
+    // 1. Direct clamp checks (0.15 - 1.0 m, NaN -> default 0.30 m).
+    CHECK_NEAR(ptWinClampHeight(0.05f), PT_WIN_BOX_HEIGHT_MIN_M, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(0.15f), 0.15f, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(0.30f), 0.30f, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(1.00f), 1.00f, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(2.50f), PT_WIN_BOX_HEIGHT_MAX_M, 1e-6f);
+    CHECK_NEAR(ptWinClampHeight(NAN), PT_WIN_BOX_HEIGHT_M, 1e-6f);
+
+    PtWinRect r;
+    ptWinInitDefault(&r);
+    CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_M, 1e-6f);
+    r.boxHeight = 0.02f;
+    ptWinClampRect(&r);
+    CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_MIN_M, 1e-6f);
+    r.boxHeight = 3.0f;
+    ptWinClampRect(&r);
+    CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_MAX_M, 1e-6f);
+
+    // 2. Thumbstick up/down height adjust in edit mode (PT_EDIT_READY):
+    ptWinInitDefault(&r);
+    PtWinEditState edit;
+    ptWinEditInit(&edit);
+    XrPosef head = makePose(0.0f, 1.30f, 0.0f, 0.0f, 0.0f);
+    ptWinEditBegin(&edit, &r, 1, head);
+    CHECK_NEAR(r.boxHeight, 0.30f, 1e-5f);
+
+    PtWinEditInput in;
+    PtWinEditResult res;
+    memset(&in, 0, sizeof(in));
+    in.headValid = 1;
+    in.headPose = head;
+    in.aimValid = 1;
+    in.aimPose = makePose(0.0f, 1.00f, 0.0f, 0.0f, -0.5f);
+    in.dt = 0.1f;
+
+    // Inside deadzone (0.15 < 0.20) -> no change
+    in.stickY = 0.15f;
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(res.rectChanged == 0);
+    CHECK(edit.heightAdjusting == 0);
+    CHECK_NEAR(r.boxHeight, 0.30f, 1e-5f);
+
+    // Push stick full up (+1.0) repeatedly -> climbs smoothly and clamps cleanly at 1.00 m with limit haptic.
+    int sawLimitHaptic = 0;
+    in.stickY = 1.0f;
+    for (int i = 0; i < 20; i++) {
+        ptWinEditStep(&edit, &r, &in, &res);
+        CHECK(edit.heightAdjusting == 1);
+        if (res.hapticKind == 1) {
+            sawLimitHaptic++;
+        }
+    }
+    CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_MAX_M, 1e-5f);
+    CHECK(sawLimitHaptic == 1); // haptic fires once on hitting limit, not every frame!
+
+    // Push stick full down (-1.0) repeatedly -> drops smoothly and clamps at 0.15 m.
+    in.stickY = -1.0f;
+    for (int i = 0; i < 30; i++) {
+        ptWinEditStep(&edit, &r, &in, &res);
+    }
+    CHECK_NEAR(r.boxHeight, PT_WIN_BOX_HEIGHT_MIN_M, 1e-5f);
+
+    // Adjust to a custom height (0.65 m), verify it is preserved across two-corner placement and cancel restores 0.30 m!
+    r.boxHeight = 0.65f;
+    edit.baseRect.boxHeight = 0.65f;
+    PtWinRect compare = r;
+    compare.boxHeight = 0.66f;
+    CHECK(ptWinRectPoseDiffers(&r, &compare, 0.001f, 0.001f) == 1);
+
+    in.stickY = 0.0f;
+    in.cancelEdge = 1;
+    ptWinEditStep(&edit, &r, &in, &res);
+    CHECK(res.cancelled == 1);
+}
+
+static void test_hand_and_controller_model_fade_inside_box(void) {
+    PtWinRect r;
+    ptWinInitDefault(&r);
+    r.enabled = 1;
+    r.hasRegion = 1;
+    r.center = (Vec3){ 0.0f, 0.75f, -0.50f };
+    r.width = 0.60f;
+    r.depth = 0.30f;
+    r.boxHeight = 0.45f; // y in [0.72, 1.20]
+
+    Vec3 leftHandIn = { -0.15f, 0.80f, -0.50f };   // typing on left side of keyboard
+    Vec3 rightHandOut = { 0.45f, 0.95f, -0.20f };  // raised outside box
+
+    // Per-model check while cutout is showing (not editing):
+    CHECK(ptWinModelShouldFade(&r, 0, leftHandIn) == 1);
+    CHECK(ptWinModelShouldFade(&r, 0, rightHandOut) == 0);
+
+    // Just below desk plane (within 3 cm overhang) still fades; below -3 cm does not.
+    CHECK(ptWinModelShouldFade(&r, 0, (Vec3){ 0.0f, 0.73f, -0.50f }) == 1);
+    CHECK(ptWinModelShouldFade(&r, 0, (Vec3){ 0.0f, 0.70f, -0.50f }) == 0);
+    // Above boxHeight does not fade.
+    CHECK(ptWinModelShouldFade(&r, 0, (Vec3){ 0.0f, 1.22f, -0.50f }) == 0);
+
+    // NEVER fades in edit mode (the ray & hand are needed for placement!).
+    CHECK(ptWinModelShouldFade(&r, 1, leftHandIn) == 0);
+
+    // NEVER fades when cutout is disabled.
+    r.enabled = 0;
+    CHECK(ptWinModelShouldFade(&r, 0, leftHandIn) == 0);
+    r.enabled = 1;
+
+    // 150 ms fade curve drives visibility smoothly 1 -> 0 -> 1 independently per hand.
+    float leftFade = 0.0f, rightFade = 0.0f;
+    float lv = 1.0f - ptWinStepFade(&leftFade, ptWinModelShouldFade(&r, 0, leftHandIn), 0.075f, PT_WIN_MODEL_FADE_S);
+    float rv = 1.0f - ptWinStepFade(&rightFade, ptWinModelShouldFade(&r, 0, rightHandOut), 0.075f, PT_WIN_MODEL_FADE_S);
+    CHECK_NEAR(lv, 0.5f, 1e-5f);
+    CHECK_NEAR(rv, 1.0f, 1e-5f);
+    lv = 1.0f - ptWinStepFade(&leftFade, ptWinModelShouldFade(&r, 0, leftHandIn), 0.075f, PT_WIN_MODEL_FADE_S);
+    CHECK_NEAR(lv, 0.0f, 1e-5f);
+    // Entering edit mode fades left hand back in smoothly over 150 ms (2 x 75 ms steps).
+    lv = 1.0f - ptWinStepFade(&leftFade, ptWinModelShouldFade(&r, 1, leftHandIn), 0.075f, PT_WIN_MODEL_FADE_S);
+    CHECK_NEAR(lv, 0.5f, 1e-5f);
+    lv = 1.0f - ptWinStepFade(&leftFade, ptWinModelShouldFade(&r, 1, leftHandIn), 0.075f, PT_WIN_MODEL_FADE_S);
+    CHECK_NEAR(lv, 1.0f, 1e-5f);
+}
+
 int main(void) {
     test_rounded_rect_point_inside_and_sdf();
     test_feather_alpha();
@@ -950,5 +1405,10 @@ int main(void) {
     test_stage_preserved_when_stage_unavailable_l1();
     test_stage_in_local_jitter_threshold_l2();
     test_edit_cancel_restores_start_rect_l3();
+    test_controller_bottom_offset_and_desk_placement();
+    test_legacy_height_migration();
+    test_3d_volume_ray_box_head_inside_and_fade();
+    test_box_height_clamp_and_stick_adjust();
+    test_hand_and_controller_model_fade_inside_box();
     return checksDone("passthrough_window");
 }

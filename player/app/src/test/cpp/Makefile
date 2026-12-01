@@ -213,14 +213,19 @@ $(OUT)/test_overlay: test_overlay.c check.h $(SRC)/xr_overlay.c $(SRC)/xr_overla
 		$(SRC)/xr_pointer_geom.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # World-locked passthrough window geometry, feather alpha, STAGE/LOCAL recentre,
-# blend-mode gating, post-commit button swallow, and edit cancel semantics
+# blend-mode gating, post-commit button swallow, edit cancel semantics,
+# controller bottom-offset bounds, 3D ray/box volume, head fade, and hand fade
 $(OUT)/test_passthrough_window: test_passthrough_window.c check.h \
                                 $(SRC)/xr_passthrough_window.c $(SRC)/xr_passthrough_window.h \
+                                $(SRC)/xr_controller.c $(SRC)/xr_controller.h \
+                                $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h \
                                 $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
-                                $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h
+                                $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
+                                ../../main/assets/models/controller.room
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_passthrough_window.c \
-		$(SRC)/xr_passthrough_window.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
+		$(SRC)/xr_passthrough_window.c $(SRC)/xr_controller.c \
+		$(SRC)/xr_roommesh.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # Dreama Host multi-screen arc/row layout (1..16 screens), ray hit picking, and gaze priority
 $(OUT)/test_multiscreen: test_multiscreen.c check.h $(SRC)/xr_multiscreen.c $(SRC)/xr_multiscreen.h \

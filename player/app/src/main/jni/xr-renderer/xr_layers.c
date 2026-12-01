@@ -565,7 +565,8 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers,
     }
     if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid, ctx->passthrough)
             && ctx->roomSwapchain != XR_NULL_HANDLE) {
-        int useAlpha = ((ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx))
+        int useAlpha = ((ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx)
+                         || ptWinHeadFadeActive(ctx))
                         && ctx->ptWinRoomHasCut) ? 1 : 0;
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));
@@ -2978,6 +2979,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->depthReadyRendered = 1;
         ctx->warpRedraw = 1;
     }
+
+    // Step smooth 150 ms head-inside-box full-passthrough fade once per display
+    // frame before room/model passes so both see the same frame's fade state.
+    updatePassthroughWindowHeadFade(ctx);
 
     // Where the controllers are this frame, before anything draws them
     updateControllerModels(ctx);

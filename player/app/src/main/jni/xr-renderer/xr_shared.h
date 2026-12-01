@@ -493,7 +493,8 @@
 #define IN_PT_WIN_CZ            (IN_PT_WIN_CY + 1)
 #define IN_PT_WIN_W             (IN_PT_WIN_CZ + 1)
 #define IN_PT_WIN_D             (IN_PT_WIN_W + 1)
-#define IN_PT_WIN_YAW           (IN_PT_WIN_D + 1)
+#define IN_PT_WIN_H             (IN_PT_WIN_D + 1)
+#define IN_PT_WIN_YAW           (IN_PT_WIN_H + 1)
 #define IN_PT_WIN_FRAME         (IN_PT_WIN_YAW + 1)
 #define IN_PT_WIN_APPLIED_SEQ   (IN_PT_WIN_FRAME + 1)
 // Protocol screen index currently hit by the pointer ray (0 = primary, >= 1 = extra virtual screen)
@@ -503,6 +504,15 @@
 // Upper bound on simultaneous extra virtual screens in Dreama Host (derived from
 // XR_SWAPCHAIN_PICO_CAP (32) - Dreama Host base peak with 3D upgrade & pt backdrop (17) = 15).
 #define XR_MAX_EXTRA_SCREENS    15
+
+// 3D passthrough volume height defaults/limits, below-desk overhang, and prefs
+// migration version/offset shared between native and Kotlin persistence.
+#define PT_WIN_BOX_HEIGHT_M          0.30f
+#define PT_WIN_BOX_HEIGHT_MIN_M      0.15f
+#define PT_WIN_BOX_HEIGHT_MAX_M      1.00f
+#define PT_WIN_BOX_BOTTOM_EXTEND_M   0.03f
+#define PT_WIN_PREFS_VERSION         2
+#define PT_WIN_LEGACY_OFFSET_M       0.060f
 
 // Reference space in which persisted passthrough-window coordinates live.
 #define PT_WIN_FRAME_LOCAL      0
