@@ -6030,6 +6030,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     if (f.xform.ok) {
         ctx->headWorldPose = head.pose;
         ctx->headWorldPoseValid = 1;
+    } else {
+        ctx->headWorldPoseValid = 0;
     }
     if (headOk && (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
         ctx->headWorldOri = head.pose.orientation;
