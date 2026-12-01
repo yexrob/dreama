@@ -947,19 +947,7 @@ static int ensureDanmakuProjSwapchains(XrCtx* ctx, int wantW, int wantH,
     return 1;
 }
 
-static inline uint64_t fnvMixU32(uint64_t h, uint32_t v) {
-    h ^= (uint64_t)v;
-    h *= 1099511628211ULL;
-    return h;
-}
-
-static inline uint32_t floatBitsU32(float f) {
-    uint32_t b = 0;
-    memcpy(&b, &f, sizeof(b));
-    return b;
-}
-
-// Quantized (to-the-texel) content/layout fingerprint for S3 redundant-render avoidance.
+// Quantized content/layout fingerprint for S3 redundant-render avoidance.
 static uint64_t computeDanmakuContentHash(const DanmakuState* dm,
                                           const OverlayDanmakuZoneLayout* renderLayout,
                                           float midPhiDeg, float farRelPhi,
@@ -967,110 +955,50 @@ static uint64_t computeDanmakuContentHash(const DanmakuState* dm,
                                           int texW, int texH, int eyeCount, int dragging,
                                           float backingFeatherU, float backingFeatherV,
                                           float posFadeAlpha, float effOpacity) {
-    uint64_t h = 14695981039346656037ULL;
-    h = fnvMixU32(h, (uint32_t)texW);
-    h = fnvMixU32(h, (uint32_t)texH);
-    h = fnvMixU32(h, (uint32_t)eyeCount);
-    h = fnvMixU32(h, (uint32_t)visible);
-    h = fnvMixU32(h, (uint32_t)showOutline);
-    h = fnvMixU32(h, (uint32_t)outlineMode);
-    h = fnvMixU32(h, (uint32_t)dragging);
-    h = fnvMixU32(h, (uint32_t)(dm->atlasRevision & 0xFFFFFFFFu));
-    h = fnvMixU32(h, (uint32_t)(dm->atlasRevision >> 32));
-    h = fnvMixU32(h, (uint32_t)renderLayout->effectivePos);
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->widthDeg * 100.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->heightDeg * 100.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->featherDeg * 100.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->texMarginV * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picU0 * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picV0 * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picU1 * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(renderLayout->picV1 * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(midPhiDeg * 100.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(farRelPhi * 100.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(dm->backingAlphaCurrent * 1000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(posFadeAlpha * 1000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(effOpacity * 1000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(backingFeatherU * 10000.0f));
-    h = fnvMixU32(h, (uint32_t)lrintf(backingFeatherV * 10000.0f));
-    float fw = (float)texW;
-    float fh = (float)texH;
-    for (int i = 0; i < visible; i++) {
-        const DanmakuGpuInstance* inst = &dm->gpuInst[i];
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[0] * fw));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[1] * fh));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[2] * fw));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->rect[3] * fh));
-        h = fnvMixU32(h, floatBitsU32(inst->uv[0]));
-        h = fnvMixU32(h, floatBitsU32(inst->uv[1]));
-        h = fnvMixU32(h, floatBitsU32(inst->uv[2]));
-        h = fnvMixU32(h, floatBitsU32(inst->uv[3]));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[0] * 255.0f));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[1] * 255.0f));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[2] * 255.0f));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[3] * 255.0f));
-        h = fnvMixU32(h, (uint32_t)lrintf(inst->phiDeg * 100.0f));
-    }
-    return h;
-}
-
-static int poseNearEqual(XrPosef a, XrPosef b, float posEps) {
-    if (fabsf(a.position.x - b.position.x) > posEps
-            || fabsf(a.position.y - b.position.y) > posEps
-            || fabsf(a.position.z - b.position.z) > posEps) {
-        return 0;
-    }
-    float dot = a.orientation.x * b.orientation.x
-            + a.orientation.y * b.orientation.y
-            + a.orientation.z * b.orientation.z
-            + a.orientation.w * b.orientation.w;
-    return fabsf(dot) > 0.9999998f;
+    OverlayDanmakuContentHashIn in;
+    in.renderLayout = renderLayout;
+    in.gpuInst = dm->gpuInst;
+    in.atlasRevision = dm->atlasRevision;
+    in.backingAlphaCurrent = dm->backingAlphaCurrent;
+    in.midPhiDeg = midPhiDeg;
+    in.farRelPhi = farRelPhi;
+    in.visible = visible;
+    in.showOutline = showOutline;
+    in.outlineMode = outlineMode;
+    in.texW = texW;
+    in.texH = texH;
+    in.eyeCount = eyeCount;
+    in.dragging = dragging;
+    in.backingFeatherU = backingFeatherU;
+    in.backingFeatherV = backingFeatherV;
+    in.posFadeAlpha = posFadeAlpha;
+    in.effOpacity = effOpacity;
+    return overlayDanmakuContentHash(&in);
 }
 
 static int danmakuProjSwapUnchanged(const DanmakuState* dm,
                                     const XrView locatedViews[ROOM_EYES],
                                     const OverlayDanmakuProjView pv[ROOM_EYES]) {
-    if (!dm->projSwapCacheValid
-            || dm->surroundProjAllocW != dm->projSwapCacheAllocW
-            || dm->surroundProjAllocH != dm->projSwapCacheAllocH) {
-        return 0;
-    }
-    const OverlaySurfaceGeom* a = &dm->lastSurface;
-    const OverlaySurfaceGeom* b = &dm->projSwapCacheSurface;
-    if (a->useCylinder != b->useCylinder
-            || a->useConicalProjection != b->useConicalProjection
-            || !poseNearEqual(a->axisPose, b->axisPose, 1e-4f)
-            || !poseNearEqual(a->quadPose, b->quadPose, 1e-4f)
-            || fabsf(a->radius - b->radius) > 1e-4f
-            || fabsf(a->centralAngle - b->centralAngle) > 1e-4f
-            || fabsf(a->aspectRatio - b->aspectRatio) > 1e-4f
-            || fabsf(a->quadWidth - b->quadWidth) > 1e-4f
-            || fabsf(a->quadHeight - b->quadHeight) > 1e-4f
-            || fabsf(a->conicalTiltRad - b->conicalTiltRad) > 1e-4f
-            || fabsf(a->conicalBaseRadius - b->conicalBaseRadius) > 1e-4f
-            || fabsf(a->conicalHingeOffsetY - b->conicalHingeOffsetY) > 1e-4f
-            || fabsf(a->conicalHingeOffsetS - b->conicalHingeOffsetS) > 1e-4f
-            || fabsf(a->conicalBandHeight - b->conicalBandHeight) > 1e-4f
-            || fabsf(a->conicalChordTolM - b->conicalChordTolM) > 1e-5f) {
-        return 0;
-    }
+    OverlayDanmakuProjSwapCheck chk;
+    chk.cacheValid = dm->projSwapCacheValid;
+    chk.allocW = dm->surroundProjAllocW;
+    chk.allocH = dm->surroundProjAllocH;
+    chk.cacheAllocW = dm->projSwapCacheAllocW;
+    chk.cacheAllocH = dm->projSwapCacheAllocH;
+    chk.surface = &dm->lastSurface;
+    chk.cacheSurface = &dm->projSwapCacheSurface;
     for (int e = 0; e < ROOM_EYES; e++) {
-        if (pv[e].visible != dm->projSwapCachePvVis[e]
-                || pv[e].width != dm->projSwapCachePvW[e]
-                || pv[e].height != dm->projSwapCachePvH[e]) {
-            return 0;
-        }
-        if (!poseNearEqual(locatedViews[e].pose, dm->projSwapCacheViews[e].pose, 1e-4f)) {
-            return 0;
-        }
-        if (fabsf(locatedViews[e].fov.angleLeft - dm->projSwapCacheViews[e].fov.angleLeft) > 1e-4f
-                || fabsf(locatedViews[e].fov.angleRight - dm->projSwapCacheViews[e].fov.angleRight) > 1e-4f
-                || fabsf(locatedViews[e].fov.angleUp - dm->projSwapCacheViews[e].fov.angleUp) > 1e-4f
-                || fabsf(locatedViews[e].fov.angleDown - dm->projSwapCacheViews[e].fov.angleDown) > 1e-4f) {
-            return 0;
-        }
+        chk.eyePoses[e] = locatedViews[e].pose;
+        chk.eyeFullFovs[e] = locatedViews[e].fov;
+        chk.cacheEyePoses[e] = dm->projSwapCacheViews[e].pose;
+        chk.cacheEyeFullFovs[e] = dm->projSwapCacheViews[e].fov;
+        chk.cacheNarrowFovs[e] = dm->surroundProjViews[e].fov;
+        chk.pv[e] = pv[e];
+        chk.cachePvVis[e] = dm->projSwapCachePvVis[e];
+        chk.cachePvW[e] = dm->projSwapCachePvW[e];
+        chk.cachePvH[e] = dm->projSwapCachePvH[e];
     }
-    return 1;
+    return overlayDanmakuProjSwapUnchanged(&chk);
 }
 
 // Renders great-circle SURROUND or hinged curved ABOVE/BELOW strips into per-eye narrowed-FOV
@@ -1256,35 +1184,13 @@ static int renderConicalDanmakuProjection(XrCtx* ctx, DanmakuState* dm,
     // 2. Build N watertight flat trapezoid vertices with sub-rect UV scale inside projSrcTex
     float uScale = dm->projSrcW > 0 ? ((float)drawTexW / (float)dm->projSrcW) : 1.0f;
     float vScale = dm->projSrcH > 0 ? ((float)drawTexH / (float)dm->projSrcH) : 1.0f;
-    for (int i = 0; i < segCount; i++) {
-        const OverlaySurroundSegment* s = &segs[i];
-        float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
-        float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
-        float hwt = topW * 0.5f;
-        float hwb = botW * 0.5f;
-        float hh = s->height * 0.5f;
-        Vec3 localCorners[4] = {
-            { -hwt,  hh, 0.0f }, // top-left
-            {  hwt,  hh, 0.0f }, // top-right
-            { -hwb, -hh, 0.0f }, // bottom-left
-            {  hwb, -hh, 0.0f }  // bottom-right
-        };
-        float uvqCorners[4][3] = {
-            { s->u0 * uScale * topW, vScale * topW, topW },
-            { s->u1 * uScale * topW, vScale * topW, topW },
-            { s->u0 * uScale * botW, 0.0f,          botW },
-            { s->u1 * uScale * botW, 0.0f,          botW }
-        };
-        float* vDst = dm->surroundVerts + i * 4 * 6;
-        for (int c = 0; c < 4; c++) {
-            Vec3 rot = quatRotate(s->pose.orientation, localCorners[c]);
-            vDst[c * 6 + 0] = s->pose.position.x + rot.x;
-            vDst[c * 6 + 1] = s->pose.position.y + rot.y;
-            vDst[c * 6 + 2] = s->pose.position.z + rot.z;
-            vDst[c * 6 + 3] = uvqCorners[c][0];
-            vDst[c * 6 + 4] = uvqCorners[c][1];
-            vDst[c * 6 + 5] = uvqCorners[c][2];
-        }
+    if (overlayBuildSurroundProjVertices(segs, segCount, drawTexW, drawTexH,
+                                         dm->projSrcW, dm->projSrcH,
+                                         dm->surroundVerts,
+                                         (int)(sizeof(dm->surroundVerts) / sizeof(dm->surroundVerts[0])))
+            != segCount) {
+        dm->projSwapCacheValid = 0;
+        return 0;
     }
 
     // 3. Acquire per-eye narrowed-FOV projection swapchains BEFORE opening GPU timer
