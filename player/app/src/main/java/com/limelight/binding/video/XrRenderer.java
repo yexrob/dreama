@@ -217,15 +217,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         final int screenIndex;
         final int width;
         final int height;
+        /** Non-null on DESTROY/RESIZE to match only a specific Surface instance (M3). */
+        final Surface expectedSurface;
         final CountDownLatch latch;
         final AtomicReference<Surface> surfaceOut;
+        /** Set when acquireExtraScreenSurface times out so render thread skips allocation (LOW 4). */
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
 
         ExtraScreenCmd(int kind, int screenIndex, int width, int height,
+                       Surface expectedSurface,
                        CountDownLatch latch, AtomicReference<Surface> surfaceOut) {
             this.kind = kind;
             this.screenIndex = screenIndex;
             this.width = width;
             this.height = height;
+            this.expectedSurface = expectedSurface;
             this.latch = latch;
             this.surfaceOut = surfaceOut;
         }
@@ -6152,6 +6158,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return maxExtraScreens;
     }
 
+    private static final int MAX_EXTRA_SCREEN_DIM = 4096;
+
     /**
      * Allocates an OpenXR swapchain + SurfaceTexture + Surface for a Dreama Host secondary
      * screen on the render thread and returns the decoder target {@link Surface}, or {@code null}
@@ -6163,17 +6171,31 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 || screenIndex <= 0 || width <= 0 || height <= 0) {
             return null;
         }
+        int clampedW = Math.min(width, MAX_EXTRA_SCREEN_DIM);
+        int clampedH = Math.min(height, MAX_EXTRA_SCREEN_DIM);
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<Surface> out = new AtomicReference<>();
-        extraScreenCmds.add(new ExtraScreenCmd(
-                ExtraScreenCmd.CREATE, screenIndex, width, height, latch, out));
+        ExtraScreenCmd cmd = new ExtraScreenCmd(
+                ExtraScreenCmd.CREATE, screenIndex, clampedW, clampedH, null, latch, out);
+        extraScreenCmds.add(cmd);
         try {
             if (!latch.await(3, TimeUnit.SECONDS)) {
+                cmd.cancelled.set(true);
                 LimeLog.warning("depth3d: timed out acquiring extra screen surface index=" + screenIndex);
+                // If the render thread raced and created a surface right at timeout, release that exact surface.
+                Surface raced = out.get();
+                if (raced != null) {
+                    releaseExtraScreenSurface(screenIndex, raced);
+                }
                 return null;
             }
         } catch (InterruptedException e) {
+            cmd.cancelled.set(true);
             Thread.currentThread().interrupt();
+            Surface raced = out.get();
+            if (raced != null) {
+                releaseExtraScreenSurface(screenIndex, raced);
+            }
             return null;
         }
         return out.get();
@@ -6181,12 +6203,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /** Updates the decoded picture size for an active secondary screen. Any thread. */
     public void updateExtraScreenSize(int screenIndex, int width, int height) {
+        updateExtraScreenSize(screenIndex, width, height, null);
+    }
+
+    /** Updates the decoded picture size only if the slot still holds [expectedSurface] (M3). */
+    public void updateExtraScreenSize(int screenIndex, int width, int height, Surface expectedSurface) {
         if (stopping || nativeCtx == 0 || sessionKind != SESSION_KIND_DREAMA_HOST
                 || screenIndex <= 0 || width <= 0 || height <= 0) {
             return;
         }
+        int clampedW = Math.min(width, MAX_EXTRA_SCREEN_DIM);
+        int clampedH = Math.min(height, MAX_EXTRA_SCREEN_DIM);
         extraScreenCmds.add(new ExtraScreenCmd(
-                ExtraScreenCmd.RESIZE, screenIndex, width, height, null, null));
+                ExtraScreenCmd.RESIZE, screenIndex, clampedW, clampedH, expectedSurface, null, null));
     }
 
     /**
@@ -6194,6 +6223,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * render thread. Caller MUST release the screen's MediaCodec decoder first.
      */
     public void releaseExtraScreenSurface(int screenIndex) {
+        releaseExtraScreenSurface(screenIndex, null);
+    }
+
+    /**
+     * Destroys the secondary screen slot only when its current Surface matches [expectedSurface]
+     * (identity check), preventing a delayed drop from tearing down a restarted stream's new surface (M3).
+     */
+    public void releaseExtraScreenSurface(int screenIndex, Surface expectedSurface) {
         if (screenIndex <= 0 || sessionKind != SESSION_KIND_DREAMA_HOST) {
             return;
         }
@@ -6201,7 +6238,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             return;
         }
         extraScreenCmds.add(new ExtraScreenCmd(
-                ExtraScreenCmd.DESTROY, screenIndex, 0, 0, null, null));
+                ExtraScreenCmd.DESTROY, screenIndex, 0, 0, expectedSurface, null, null));
     }
 
     /**
@@ -6215,7 +6252,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
         CountDownLatch latch = new CountDownLatch(1);
         extraScreenCmds.add(new ExtraScreenCmd(
-                ExtraScreenCmd.DESTROY_ALL, 0, 0, 0, latch, null));
+                ExtraScreenCmd.DESTROY_ALL, 0, 0, 0, null, latch, null));
         try {
             latch.await(500, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
@@ -6226,6 +6263,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private void cancelPendingExtraScreenCmds() {
         ExtraScreenCmd cmd;
         while ((cmd = extraScreenCmds.poll()) != null) {
+            cmd.cancelled.set(true);
             if (cmd.latch != null) {
                 cmd.latch.countDown();
             }
@@ -6261,7 +6299,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             switch (cmd.kind) {
                 case ExtraScreenCmd.CREATE: {
                     Surface created = null;
-                    if (!stopping && nativeCtx != 0) {
+                    if (!cmd.cancelled.get() && !stopping && nativeCtx != 0) {
                         for (int i = 0; i < extraSlots.length; i++) {
                             if (extraSlots[i] != null && extraSlots[i].screenIndex == cmd.screenIndex) {
                                 releaseExtraSlotOnRenderThread(i);
@@ -6287,7 +6325,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                 slot.surfaceTexture = st;
                                 slot.surface = surf;
                                 extraSlots[freeSlot] = slot;
-                                created = surf;
+                                if (cmd.cancelled.get() || stopping) {
+                                    // Cancelled while allocating: release immediately so swapchain never leaks.
+                                    releaseExtraSlotOnRenderThread(freeSlot);
+                                } else {
+                                    created = surf;
+                                }
                             }
                         }
                     }
@@ -6303,7 +6346,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     if (!stopping && nativeCtx != 0) {
                         for (int i = 0; i < extraSlots.length; i++) {
                             ExtraScreenSlot s = extraSlots[i];
-                            if (s != null && s.screenIndex == cmd.screenIndex) {
+                            if (s != null && s.screenIndex == cmd.screenIndex
+                                    && (cmd.expectedSurface == null || s.surface == cmd.expectedSurface)) {
                                 nativeSetExtraScreenSize(nativeCtx, i, cmd.width, cmd.height);
                                 if (s.surfaceTexture != null) {
                                     s.surfaceTexture.setDefaultBufferSize(cmd.width, cmd.height);
@@ -6316,7 +6360,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 case ExtraScreenCmd.DESTROY: {
                     for (int i = 0; i < extraSlots.length; i++) {
-                        if (extraSlots[i] != null && extraSlots[i].screenIndex == cmd.screenIndex) {
+                        ExtraScreenSlot s = extraSlots[i];
+                        if (s != null && s.screenIndex == cmd.screenIndex
+                                && (cmd.expectedSurface == null || s.surface == cmd.expectedSurface)) {
                             releaseExtraSlotOnRenderThread(i);
                             break;
                         }

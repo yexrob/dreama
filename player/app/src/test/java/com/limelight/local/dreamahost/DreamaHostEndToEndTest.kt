@@ -746,6 +746,8 @@ class DreamaHostEndToEndTest {
         }
         s.dropSecondaryScreen(1, ControlMessage.ScreenStatus.REASON_DECODER_FAILED)
         s.dropSecondaryScreen(2, ControlMessage.ScreenStatus.REASON_SURFACE_FAILED)
+        // notifyHost=false (Mac-originated drop) must not echo SCREEN_STATUS back to the host.
+        s.dropSecondaryScreen(3, ControlMessage.ScreenStatus.REASON_DISPLAY_REMOVED, notifyHost = false)
         val expected1 = ControlMessage.ScreenStatus(
             screenIndex = 1,
             state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
@@ -756,8 +758,14 @@ class DreamaHostEndToEndTest {
             state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
             reason = ControlMessage.ScreenStatus.REASON_SURFACE_FAILED,
         )
+        val notExpected3 = ControlMessage.ScreenStatus(
+            screenIndex = 3,
+            state = ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
+            reason = ControlMessage.ScreenStatus.REASON_DISPLAY_REMOVED,
+        )
         waitFor("client SCREEN_STATUS") {
             h.received.contains(expected1) && h.received.contains(expected2)
         }
+        assertFalse(h.received.contains(notExpected3))
     }
 }

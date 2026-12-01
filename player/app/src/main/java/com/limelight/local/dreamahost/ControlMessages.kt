@@ -14,6 +14,35 @@ data class ExtraScreenInfo(
     companion object {
         const val FLAG_CREATED = 1
         const val ENTRY_BYTES = 16
+        /** Hard per-axis pixel ceiling for secondary virtual displays (M2). */
+        const val MAX_DIM = 4096
+
+        /**
+         * Filters and sanitizes a peer-supplied STREAM_STARTED extra-screens list:
+         * - keeps only `created` entries with `screenIndex > 0` and positive dimensions
+         * - deduplicates by `screenIndex` (first entry wins)
+         * - clamps `width` and `height` to `1..MAX_DIM`
+         * - caps total entries to `min(maxRequested, maxRenderer)` (>= 0).
+         */
+        fun sanitizeActive(
+            extras: List<ExtraScreenInfo>,
+            maxRequested: Int,
+            maxRenderer: Int,
+        ): List<ExtraScreenInfo> {
+            val limit = minOf(maxRequested, maxRenderer).coerceAtLeast(0)
+            if (limit == 0 || extras.isEmpty()) return emptyList()
+            val seen = HashSet<Int>()
+            val out = ArrayList<ExtraScreenInfo>(minOf(extras.size, limit))
+            for (sc in extras) {
+                if (!sc.created || sc.screenIndex <= 0 || sc.width <= 0 || sc.height <= 0) continue
+                if (!seen.add(sc.screenIndex)) continue
+                val w = sc.width.coerceIn(1, MAX_DIM)
+                val h = sc.height.coerceIn(1, MAX_DIM)
+                out.add(if (w == sc.width && h == sc.height) sc else sc.copy(width = w, height = h))
+                if (out.size >= limit) break
+            }
+            return out
+        }
     }
 }
 
@@ -584,8 +613,8 @@ object ControlCodec {
                         val sFlags = r.u8()
                         val sCodec = r.u8()
                         val sFps = r.u8()
-                        val sW = r.u16()
-                        val sH = r.u16()
+                        val sW = r.u16().coerceAtMost(ExtraScreenInfo.MAX_DIM)
+                        val sH = r.u16().coerceAtMost(ExtraScreenInfo.MAX_DIM)
                         val sDw = r.u32()
                         val sDh = r.u32()
                         list.add(ExtraScreenInfo(idx, (sFlags and ExtraScreenInfo.FLAG_CREATED) != 0,

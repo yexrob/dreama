@@ -446,7 +446,11 @@ class DreamaHostSession(
                 }
             }
         }
-        val activeExtra = streamInfo.activeExtraScreens.map { it.screenIndex }.toSet()
+        val activeExtra = ExtraScreenInfo.sanitizeActive(
+            streamInfo.extraScreens,
+            maxRequested = request.extraScreens,
+            maxRenderer = DreamaProtocol.MAX_EXTRA_SCREENS_WIRE,
+        ).map { it.screenIndex }.toSet()
         val thread = try {
             MediaThread(socket, address, reply.udpPort,
                 MediaReceiverConfig(reply.sessionId, reply.mediaKey, reply.depthWidth, reply.depthHeight,
@@ -488,15 +492,17 @@ class DreamaHostSession(
 
     /**
      * Stops media reassembly for a secondary screen that failed locally (e.g. MediaCodec or swapchain
-     * failure) and notifies the Mac via `SCREEN_STATUS` so it releases that virtual display, capture,
-     * encoder, and bitrate share.
+     * failure) and, when [notifyHost] is true, notifies the Mac via `SCREEN_STATUS` so it releases
+     * that virtual display, capture, encoder, and bitrate share.
      */
     fun dropSecondaryScreen(
         screenIndex: Int,
         reason: Int = ControlMessage.ScreenStatus.REASON_DECODER_FAILED,
+        notifyHost: Boolean = true,
     ) {
         if (screenIndex !in 1..DreamaProtocol.MAX_EXTRA_SCREENS_WIRE) return
         media?.dropSecondaryScreen(screenIndex)
+        if (!notifyHost) return
         val st = stateCell.value
         if ((st is SessionState.Streaming || st is SessionState.Reconnecting) && host?.supportsMultiScreen == true) {
             control?.send(
