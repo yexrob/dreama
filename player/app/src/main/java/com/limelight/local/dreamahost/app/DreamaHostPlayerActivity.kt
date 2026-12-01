@@ -33,6 +33,7 @@ import com.limelight.local.PaletteSaveDebouncer
 import com.limelight.local.PaletteSessionKind
 import com.limelight.local.PaletteStore
 import com.limelight.local.PaletteStrings
+import com.limelight.local.PassthroughWindowConfig
 import com.limelight.local.VideoPaletteOverrides
 import com.limelight.local.applyDrainedPaletteInput
 import com.limelight.local.dreamahost.AudioDelayController
@@ -152,6 +153,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var palette: PaletteController? = null
     private var paletteRenderer: PaletteRenderer? = null
     private var sessionStrip: HostSessionStrip? = null
+    private var ptWindowConfigOnWorker: PassthroughWindowConfig = PassthroughWindowConfig()
     private var lastPaletteRowMask = -1
     private var stripHotDisconnectRender = false
     private var stripDimFallbackRender = false
@@ -936,9 +938,20 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 strings = buildPaletteStrings(),
                 cylinderSupported = r.isCylinderSupported,
                 sessionKind = PaletteSessionKind.DREAMA_HOST,
+                alphaBlendSupported = r.isAlphaBlendSupported,
             )
             ctrl.hostStrings = buildHostPaletteStrings()
             ctrl.seedDreamaHostState(ui, settings.depthAlign, settings.statsOverlay, defaultConvPct)
+            val ptCfg = DreamaHostPaletteStore.readPassthroughWindow(prefsStore)
+            ptWindowConfigOnWorker = ptCfg
+            ctrl.syncPassthroughWindow(ptCfg.enabled, ptCfg.hasRegion, false)
+            if (r.isAlphaBlendSupported) {
+                r.setPassthroughWindow(
+                    ptCfg.enabled, ptCfg.hasRegion,
+                    ptCfg.centerX, ptCfg.centerY, ptCfg.centerZ,
+                    ptCfg.width, ptCfg.depth, ptCfg.yawRad,
+                )
+            }
             if (depthModelUnavailableUi) {
                 ctrl.depthModelUnavailable = true
             }
@@ -1013,6 +1026,23 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             val snap = p.snapshotDreamaHostUiState()
             r.setLocalEnvironment(snap.envCell(), snap.passthroughDim)
         }
+        if (res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE) {
+            val next = ptWindowConfigOnWorker.copy(enabled = p.ptWindowEnabled)
+            ptWindowConfigOnWorker = next
+            if (res.ptWindowToggleChanged) {
+                r.setPassthroughWindow(
+                    next.enabled, next.hasRegion,
+                    next.centerX, next.centerY, next.centerZ,
+                    next.width, next.depth, next.yawRad,
+                )
+                DreamaHostPaletteStore.savePassthroughWindow(prefsStore, next)
+            }
+            when (res.ptWindowEditCommand) {
+                XrShared.PT_WIN_EDIT_CMD_BEGIN -> r.beginPassthroughWindowEdit()
+                XrShared.PT_WIN_EDIT_CMD_COMMIT -> r.commitPassthroughWindowEdit()
+                XrShared.PT_WIN_EDIT_CMD_CANCEL -> r.cancelPassthroughWindowEdit()
+            }
+        }
         if (res.pictureChanged) {
             r.setPicture(p.hostPictureArray())
         }
@@ -1050,7 +1080,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
 
         val editedNow = res.stereoChanged || res.screenChanged || res.environmentChanged ||
-            res.handModeChanged || res.pictureChanged || res.depthAlignChanged || res.statsOverlayChanged
+            res.handModeChanged || res.pictureChanged || res.depthAlignChanged || res.statsOverlayChanged ||
+            res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE
         if (editedNow) {
             r.markPaletteEdited()
         }
@@ -1290,6 +1321,14 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         rowHandMode = getString(R.string.vr_palette_row_hand_mode),
         handModeHint = getString(R.string.vr_palette_hand_mode_hint),
         handModeModelOffHint = getString(R.string.vr_palette_hand_mode_model_off_hint),
+        rowPtWindow = getString(R.string.vr_palette_row_pt_window),
+        ptWindowMark = getString(R.string.vr_palette_pt_window_mark),
+        ptWindowRemark = getString(R.string.vr_palette_pt_window_remark),
+        ptWindowDone = getString(R.string.vr_palette_pt_window_done),
+        ptWindowHint = getString(R.string.vr_palette_pt_window_hint),
+        ptWindowEditingHint = getString(R.string.vr_palette_pt_window_editing_hint),
+        ptWindowFirstToast = getString(R.string.vr_palette_pt_window_first_toast),
+        ptWindowEditToast = getString(R.string.vr_palette_pt_window_edit_toast),
         danmakuBack = getString(R.string.vr_palette_danmaku_back),
         toggleOn = getString(R.string.vr_palette_toggle_on),
         toggleOff = getString(R.string.vr_palette_toggle_off),
@@ -1349,6 +1388,47 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         postToPaletteWorker {
             val p = palette ?: return@postToPaletteWorker
             p.applyFallbackEnvironment(PaletteEnvironment.DIM)
+            if (r != null) {
+                redrawPaletteOnWorker(r)
+            }
+        }
+    }
+
+    override fun onVrPassthroughWindowChanged(
+        enabled: Boolean,
+        hasRegion: Boolean,
+        editing: Boolean,
+        cx: Float,
+        cy: Float,
+        cz: Float,
+        width: Float,
+        depth: Float,
+        yawRad: Float,
+        dirty: Boolean,
+        commitToast: Boolean,
+    ) {
+        if (commitToast) {
+            renderer?.showNotice(getString(R.string.vr_palette_pt_window_committed_toast), null)
+        }
+        postToPaletteWorker {
+            val cfg = PassthroughWindowConfig(
+                enabled = enabled,
+                hasRegion = hasRegion,
+                centerX = cx,
+                centerY = cy,
+                centerZ = cz,
+                width = width,
+                depth = depth,
+                yawRad = yawRad,
+                referenceFrame = PassthroughWindowConfig.FRAME_LOCAL,
+            )
+            ptWindowConfigOnWorker = cfg
+            if (dirty) {
+                DreamaHostPaletteStore.savePassthroughWindow(prefsStore, cfg)
+            }
+            val p = palette ?: return@postToPaletteWorker
+            p.syncPassthroughWindow(enabled, hasRegion, editing)
+            val r = renderer
             if (r != null) {
                 redrawPaletteOnWorker(r)
             }

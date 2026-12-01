@@ -387,6 +387,10 @@ class PaletteRenderer {
             drawTabScreenHandMode(c)
             return
         }
+        if (c.onPtWindowPage) {
+            drawTabScreenPtWindow(c)
+            return
+        }
         val s = c.strings
         val sizeErr = c.screenSizeDisabledMessage
         if (sizeErr != null) {
@@ -432,8 +436,11 @@ class PaletteRenderer {
         val envErr = c.environmentDisabledMessage
         if (envErr != null) {
             drawDisabledRow(c, 3, s.rowScreenEnv, envErr)
-            // The way to 「手模式」 stays, the gesture hint goes with the room
+            // The way to 「手模式」 and 「透视键盘区」 stays, the gesture hint goes with the room
             drawFooterDivider()
+            if (c.canShowPtWindow) {
+                drawScreenPtWinLink(c)
+            }
             drawScreenMoreLink(c)
         } else {
             drawChipsRowWithHint(
@@ -474,6 +481,86 @@ class PaletteRenderer {
             )
         }
         drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+    }
+
+    /**
+     * The 屏幕 tab's passthrough keyboard window page (only shown when ALPHA_BLEND is supported):
+     * Row 0 = 「透视键盘区」 [开] [关], Row 1 = 「重新划定」/「划定区域」/「完成划定」 action button,
+     * Row 2 = usage/editing hint, Row 3 = "‹ 返回".
+     */
+    private fun drawTabScreenPtWindow(c: PaletteController) {
+        val s = c.strings
+        drawChipsRow(
+            c, PaletteController.SCREEN_PT_WIN_TOGGLE_ROW, s.rowPtWindow,
+            arrayOf(s.toggleOn, s.toggleOff),
+            if (c.ptWindowEnabled) 0 else 1,
+            enabled = true,
+        )
+
+        // Row 1: 「重新划定」 / 「划定区域」 / 「完成划定」 action pill
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + PaletteController.SCREEN_PT_WIN_ACTION_ROW * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val hot = rowHover(c, PaletteController.SCREEN_PT_WIN_ACTION_ROW) != null
+        val editing = c.ptWindowEditing
+        val pillY = ry + 24f
+        val pillH = 96f
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            editing -> COLOR_AMBER
+            hot -> COLOR_CHIP_HOVER_BG
+            else -> COLOR_CHIP_BG
+        }
+        rect.set(rx + 12f, pillY, rx + rw - 12f, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        val actionLabel = when {
+            editing -> s.ptWindowDone
+            c.ptWindowHasRegion -> s.ptWindowRemark
+            else -> s.ptWindowMark
+        }
+        textPaint.typeface = if (editing) boldTypeface else regularTypeface
+        textPaint.textSize = 32f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = when {
+            editing -> COLOR_ON_AMBER
+            hot -> COLOR_TEXT
+            else -> COLOR_TEXT2
+        }
+        canvas.drawText(actionLabel, rx + rw * 0.5f, pillY + pillH * 0.5f + 11f, textPaint)
+
+        val hint = if (editing) s.ptWindowEditingHint else s.ptWindowHint
+        drawInfoRow(2, hint, primary = editing)
+        drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+    }
+
+    /** The 「透视键盘区 ›」 pill beside 「手模式 ›」 on the 屏幕 tab's first page footer. */
+    private fun drawScreenPtWinLink(c: PaletteController) {
+        val x0 = PaletteController.SCREEN_PT_WIN_BTN_X0
+        val x1 = PaletteController.SCREEN_PT_WIN_BTN_X1
+        val hot = c.hover is PaletteHover.ScreenPtWinFooter
+        paint.style = Paint.Style.FILL
+        paint.color = if (hot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+        rect.set(x0, 718f, x1, 760f)
+        canvas.drawRoundRect(rect, 14f, 14f, paint)
+
+        val textShift = if (c.ptWindowEnabled) 10f else 0f
+        if (c.ptWindowEnabled) {
+            paint.color = COLOR_AMBER
+            canvas.drawCircle(x0 + 20f, 739f, 5.5f, paint)
+        }
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 25f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = when {
+            hot -> COLOR_TEXT
+            c.ptWindowEnabled -> COLOR_AMBER
+            else -> COLOR_TEXT2
+        }
+        canvas.drawText(
+            ellipsize("${c.strings.rowPtWindow}  ›", x1 - x0 - 24f - textShift),
+            (x0 + x1) * 0.5f + textShift * 0.5f, 748f, textPaint,
+        )
     }
 
     /**
@@ -607,9 +694,14 @@ class PaletteRenderer {
         textPaint.textSize = 26f
         textPaint.color = COLOR_TEXT3
         if (screenMoreLink) {
-            // The hint moves left to make room for the 「手模式 ›」 link
+            // The hint moves left to make room for 「透视键盘区 ›」 (when offered) and 「手模式 ›」
             textPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText(ellipsize(hint, PaletteController.SCREEN_MORE_BTN_X0 - 56f), 40f, 748f, textPaint)
+            val showPtLink = c.canShowPtWindow
+            val hintRight = if (showPtLink) PaletteController.SCREEN_PT_WIN_BTN_X0 else PaletteController.SCREEN_MORE_BTN_X0
+            canvas.drawText(ellipsize(hint, hintRight - 56f), 40f, 748f, textPaint)
+            if (showPtLink) {
+                drawScreenPtWinLink(c)
+            }
             drawScreenMoreLink(c)
         } else {
             textPaint.textAlign = Paint.Align.CENTER

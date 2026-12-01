@@ -320,6 +320,15 @@ data class PaletteStrings(
     val handModeHint: String = "开：手代替手柄 · 关：显示手柄",
     // In place of the hint while the 显示 panel has the controller model off
     val handModeModelOffHint: String = "手柄模型已在显示面板关闭，点开或关恢复显示",
+    // Passthrough window ("透视键盘区") on 屏幕 tab
+    val rowPtWindow: String = "透视键盘区",
+    val ptWindowMark: String = "划定区域",
+    val ptWindowRemark: String = "重新划定",
+    val ptWindowDone: String = "完成划定",
+    val ptWindowHint: String = "手柄轻放桌面扣扳机划定对角 · 握持移动 · 拖四角调大小",
+    val ptWindowEditingHint: String = "划定中：轻放桌面扣扳机定对角，握持可移动，按 B 完成",
+    val ptWindowFirstToast: String = "已开启透视键盘区：轻放桌面扣扳机划定对角，按 B 完成",
+    val ptWindowEditToast: String = "轻放桌面扣扳机划定对角，握持可移动，按 B 完成",
 )
 
 /** Localized strings specific to Dreama Host streaming tabs (injected on [PaletteController.hostStrings]). */
@@ -502,6 +511,8 @@ sealed class PaletteHover {
     data object StoragePermAction : PaletteHover()
     /** The 「手模式 ›」 link at the right of the 屏幕 tab's first page footer. */
     data object ScreenMoreFooter : PaletteHover()
+    /** The 「透视键盘区 ›」 link on the 屏幕 tab's first page footer (hidden without ALPHA_BLEND). */
+    data object ScreenPtWinFooter : PaletteHover()
     data class Row(
         val index: Int,
         val chipIndex: Int = -1,
@@ -554,6 +565,10 @@ data class PaletteActionResult(
     val statsOverlayChanged: Boolean = false,
     /** Dreama Host 串流 tab: user tapped 断开连接. */
     val disconnectRequested: Boolean = false,
+    /** Passthrough window ("透视键盘区") toggle changed. */
+    val ptWindowToggleChanged: Boolean = false,
+    /** Passthrough window edit command (XrShared.PT_WIN_EDIT_CMD_*). */
+    val ptWindowEditCommand: Int = XrShared.PT_WIN_EDIT_CMD_NONE,
 )
 
 /**
@@ -572,7 +587,39 @@ class PaletteController @JvmOverloads constructor(
     var depthModelUnavailable: Boolean = false,
     var danmakuGlUnavailable: Boolean = false,
     val sessionKind: PaletteSessionKind = PaletteSessionKind.LOCAL_FILE,
+    alphaBlendSupported: Boolean = true,
 ) {
+    /** Whether the OpenXR runtime offers XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND. */
+    var alphaBlendSupported: Boolean = alphaBlendSupported
+        set(value) {
+            field = value
+            if (!value && screenPage == SCREEN_PAGE_PT_WINDOW) {
+                screenPage = 0
+            }
+        }
+
+    /** Passthrough window ("透视键盘区") UI state synced with native renderer & session store. */
+    var ptWindowEnabled: Boolean = false
+        private set
+    var ptWindowHasRegion: Boolean = false
+        private set
+    var ptWindowEditing: Boolean = false
+        private set
+
+    fun syncPassthroughWindow(enabled: Boolean, hasRegion: Boolean, editing: Boolean) {
+        ptWindowEnabled = enabled
+        ptWindowHasRegion = hasRegion
+        ptWindowEditing = editing
+    }
+
+    /** True when the passthrough window controls are offered (requires ALPHA_BLEND, flat screen). */
+    val canShowPtWindow: Boolean
+        get() = alphaBlendSupported && !immersiveActive
+
+    fun isPtWindowPage(page: Int): Boolean = canShowPtWindow && page == SCREEN_PAGE_PT_WINDOW
+
+    val onPtWindowPage: Boolean
+        get() = activeTab == XrShared.PALETTE_TAB_SCREEN && isPtWindowPage(activePage)
     /** True when this palette drives a live Dreama Host Mac desktop stream. */
     val isDreamaHost: Boolean
         get() = sessionKind == PaletteSessionKind.DREAMA_HOST
@@ -1264,7 +1311,7 @@ class PaletteController @JvmOverloads constructor(
      * True for the 「手模式」 page's last row, "‹ 返回" to the first page of the 屏幕 tab (round
      * the viewer the 舒适 tab).
      */
-    private fun isScreenBackRow(row: Int): Boolean = onHandModePage && row == 3
+    private fun isScreenBackRow(row: Int): Boolean = (onHandModePage || onPtWindowPage) && row == 3
 
     /** Page a click on subtitle-tab nav row [row] leads to, or -1 when the row is not a live nav row. */
     private fun subtitleNavTarget(row: Int, splitSide: Int): Int {
@@ -1736,6 +1783,8 @@ class PaletteController @JvmOverloads constructor(
                 }
                 XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
                     row == SCREEN_HAND_MODE_ROW || row == HOST_SCREEN_ROOM_ROW
+                } else if (isPtWindowPage(page)) {
+                    row == SCREEN_PT_WIN_TOGGLE_ROW
                 } else when (row) {
                     0 -> screenSizeDisabledMessage == null
                     1 -> screenDistDisabledMessage == null
@@ -1759,6 +1808,8 @@ class PaletteController @JvmOverloads constructor(
         // its 「手模式」 page is the 屏幕 tab's
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             row == SCREEN_HAND_MODE_ROW // Rows 1, 2 nothing to adjust; row 3 is "‹ 返回"
+        } else if (isPtWindowPage(page)) {
+            row == SCREEN_PT_WIN_TOGGLE_ROW
         } else if (immersiveActive) comfortRowAdjustable(page, row) else when (row) {
             0 -> screenSizeDisabledMessage == null
             1 -> screenDistDisabledMessage == null
@@ -1830,6 +1881,8 @@ class PaletteController @JvmOverloads constructor(
                         HOST_SCREEN_ROOM_ROW -> hostRoomEnvId != PreferenceConfiguration.VR_ENV_HOME_THEATER
                         else -> false
                     }
+                } else if (isPtWindowPage(page)) {
+                    row == SCREEN_PT_WIN_TOGGLE_ROW && ptWindowEnabled
                 } else when (row) {
                     0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
                     1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
@@ -1861,6 +1914,8 @@ class PaletteController @JvmOverloads constructor(
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             // Hands are where a new install starts
             row == SCREEN_HAND_MODE_ROW && !handModeOn
+        } else if (isPtWindowPage(page)) {
+            row == SCREEN_PT_WIN_TOGGLE_ROW && ptWindowEnabled
         } else if (immersiveActive) comfortResetVisible(page, row) else when (row) {
             0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
             1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
@@ -1979,7 +2034,11 @@ class PaletteController @JvmOverloads constructor(
     fun stepPage(dir: Int): PaletteActionResult {
         if (dir == 0) return PaletteActionResult()
         if (activeTab == XrShared.PALETTE_TAB_SCREEN) {
-            val last = if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE
+            val last = when {
+                immersiveActive -> COMFORT_PAGE_HAND_MODE
+                alphaBlendSupported -> SCREEN_PAGE_PT_WINDOW
+                else -> SCREEN_PAGE_HAND_MODE
+            }
             val cur = activePage
             val target = (cur + if (dir < 0) 1 else -1).coerceIn(0, last)
             if (target == cur) {
@@ -2062,6 +2121,68 @@ class PaletteController @JvmOverloads constructor(
         )
     }
 
+    /** Toggles the passthrough keyboard window. First enable with no region starts placement + toast. */
+    fun setPassthroughWindowEnabled(on: Boolean): PaletteActionResult {
+        if (!canShowPtWindow) return PaletteActionResult()
+        if (ptWindowEnabled == on && (!on || ptWindowHasRegion || ptWindowEditing)) {
+            return PaletteActionResult()
+        }
+        ptWindowEnabled = on
+        if (on) {
+            if (!ptWindowHasRegion) {
+                ptWindowEditing = true
+                return PaletteActionResult(
+                    changed = true,
+                    ptWindowToggleChanged = true,
+                    ptWindowEditCommand = XrShared.PT_WIN_EDIT_CMD_BEGIN,
+                    toastMessage = strings.ptWindowFirstToast,
+                    hapticKind = XrShared.PALETTE_HAPTIC_CLICK,
+                    clickSound = true,
+                )
+            }
+            return PaletteActionResult(
+                changed = true,
+                ptWindowToggleChanged = true,
+                hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                clickSound = true,
+            )
+        }
+        val wasEditing = ptWindowEditing
+        ptWindowEditing = false
+        return PaletteActionResult(
+            changed = true,
+            ptWindowToggleChanged = true,
+            ptWindowEditCommand = if (wasEditing) XrShared.PT_WIN_EDIT_CMD_COMMIT else XrShared.PT_WIN_EDIT_CMD_NONE,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
+    }
+
+    /** Clicks the 「重新划定」 / 「划定区域」 / 「完成划定」 action button on the passthrough window page. */
+    fun triggerPassthroughWindowEditAction(): PaletteActionResult {
+        if (!canShowPtWindow) return PaletteActionResult()
+        if (ptWindowEditing) {
+            ptWindowEditing = false
+            return PaletteActionResult(
+                changed = true,
+                ptWindowEditCommand = XrShared.PT_WIN_EDIT_CMD_COMMIT,
+                hapticKind = XrShared.PALETTE_HAPTIC_CLICK,
+                clickSound = true,
+            )
+        }
+        val toggled = !ptWindowEnabled
+        ptWindowEnabled = true
+        ptWindowEditing = true
+        return PaletteActionResult(
+            changed = true,
+            ptWindowToggleChanged = toggled,
+            ptWindowEditCommand = XrShared.PT_WIN_EDIT_CMD_BEGIN,
+            toastMessage = if (!ptWindowHasRegion) strings.ptWindowFirstToast else strings.ptWindowEditToast,
+            hapticKind = XrShared.PALETTE_HAPTIC_CLICK,
+            clickSound = true,
+        )
+    }
+
     /** Toggles danmaku globally via Y button or TransportBar 「弹」 button. */
     fun toggleDanmakuQuick(): PaletteActionResult {
         if (!danmakuSupported) {
@@ -2123,13 +2244,16 @@ class PaletteController @JvmOverloads constructor(
         ) {
             return PaletteHover.StoragePermAction
         }
-        // 屏幕 tab page 0: the 「手模式 ›」 link at the right of the gesture hint strip (round the
-        // viewer the 舒适 tab's first page, under its 更多 row)
+        // 屏幕 tab page 0: 「透视键盘区 ›」 (when ALPHA_BLEND available) and 「手模式 ›」 links
         if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 &&
-            py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
-            px >= SCREEN_MORE_BTN_X0 && px <= SCREEN_MORE_BTN_X1
+            py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1
         ) {
-            return PaletteHover.ScreenMoreFooter
+            if (px >= SCREEN_MORE_BTN_X0 && px <= SCREEN_MORE_BTN_X1) {
+                return PaletteHover.ScreenMoreFooter
+            }
+            if (canShowPtWindow && px >= SCREEN_PT_WIN_BTN_X0 && px <= SCREEN_PT_WIN_BTN_X1) {
+                return PaletteHover.ScreenPtWinFooter
+            }
         }
         // Rows 0..3
         val rx = XrShared.PALETTE_ROW_X.toFloat()
@@ -2326,6 +2450,13 @@ class PaletteController @JvmOverloads constructor(
                 PaletteActionResult()
             }
         }
+        PaletteHover.ScreenPtWinFooter -> {
+            if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 && canShowPtWindow) {
+                setScreenPage(SCREEN_PAGE_PT_WINDOW)
+            } else {
+                PaletteActionResult()
+            }
+        }
         is PaletteHover.Row -> {
             val row = target.index
             val page = activePage
@@ -2369,6 +2500,8 @@ class PaletteController @JvmOverloads constructor(
                 )
             } else if (isScreenBackRow(row)) {
                 setScreenPage(0)
+            } else if (onPtWindowPage && row == SCREEN_PT_WIN_ACTION_ROW) {
+                triggerPassthroughWindowEditAction()
             } else if (!isDreamaHost && subtitleNavTarget(row, target.splitSide) >= 0) {
                 setSubtitlePageResettingCursor(subtitleNavTarget(row, target.splitSide))
                 PaletteActionResult(
@@ -2426,6 +2559,9 @@ class PaletteController @JvmOverloads constructor(
                         HOST_SCREEN_ROOM_ROW -> setHostRoomEnvId(DreamaHostPaletteStore.roomEnvIdForIndex(chipIdx))
                         else -> PaletteActionResult()
                     }
+                } else if (onPtWindowPage) {
+                    if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(chipIdx == 0)
+                    else PaletteActionResult()
                 } else if (row == 3) {
                     setEnvironment(PaletteEnvironment.fromOrdinal(chipIdx))
                 } else {
@@ -2458,6 +2594,9 @@ class PaletteController @JvmOverloads constructor(
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
                 // [开] then [关]
                 if (row == SCREEN_HAND_MODE_ROW) setHandMode(chipIdx == 0) else PaletteActionResult()
+            } else if (onPtWindowPage) {
+                if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(chipIdx == 0)
+                else PaletteActionResult()
             } else if (row == 3) {
                 setEnvironment(PaletteEnvironment.fromOrdinal(chipIdx))
             } else {
@@ -2544,6 +2683,12 @@ class PaletteController @JvmOverloads constructor(
                         }
                         else -> PaletteActionResult()
                     }
+                } else if (onPtWindowPage) {
+                    if (row == SCREEN_PT_WIN_TOGGLE_ROW) {
+                        val wantOn = steps < 0
+                        val res = setPassthroughWindowEnabled(wantOn)
+                        if (res.changed) res else PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                    } else PaletteActionResult()
                 } else when (row) {
                     0 -> stepScreenFov(steps)
                     1 -> stepScreenDist(steps)
@@ -2613,6 +2758,14 @@ class PaletteController @JvmOverloads constructor(
                 if (row == SCREEN_HAND_MODE_ROW) {
                     val wantOn = steps < 0 // Left chip is 开 (0), right chip is 关 (1)
                     val res = setHandMode(wantOn)
+                    if (res.changed) res else PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                } else {
+                    PaletteActionResult()
+                }
+            } else if (onPtWindowPage) {
+                if (row == SCREEN_PT_WIN_TOGGLE_ROW) {
+                    val wantOn = steps < 0
+                    val res = setPassthroughWindowEnabled(wantOn)
                     if (res.changed) res else PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                 } else {
                     PaletteActionResult()
@@ -2838,6 +2991,9 @@ class PaletteController @JvmOverloads constructor(
                         HOST_SCREEN_ROOM_ROW -> setHostRoomEnvId(PreferenceConfiguration.VR_ENV_HOME_THEATER)
                         else -> PaletteActionResult()
                     }
+                } else if (onPtWindowPage) {
+                    if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(false)
+                    else PaletteActionResult()
                 } else when (row) {
                     0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
                     1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
@@ -2907,6 +3063,9 @@ class PaletteController @JvmOverloads constructor(
             }
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
                 if (row == SCREEN_HAND_MODE_ROW) setHandMode(true) else PaletteActionResult()
+            } else if (onPtWindowPage) {
+                if (row == SCREEN_PT_WIN_TOGGLE_ROW) setPassthroughWindowEnabled(false)
+                else PaletteActionResult()
             } else if (immersiveActive) resetComfort(activePage, row) else when (row) {
                 0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
                 1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
@@ -3995,6 +4154,10 @@ class PaletteController @JvmOverloads constructor(
         mixBool(danmakuGlUnavailable)
         mixBool(subtitleLoadFailed)
         mixBool(subtitleGlUnavailable)
+        mixBool(alphaBlendSupported)
+        mixBool(ptWindowEnabled)
+        mixBool(ptWindowHasRegion)
+        mixBool(ptWindowEditing)
 
         when (val hv = hover) {
             PaletteHover.None -> mixInt(0)
@@ -4017,6 +4180,7 @@ class PaletteController @JvmOverloads constructor(
             PaletteHover.SubtitleMoreFooter -> mixInt(4)
             PaletteHover.StoragePermAction -> mixInt(5)
             PaletteHover.ScreenMoreFooter -> mixInt(6)
+            PaletteHover.ScreenPtWinFooter -> mixInt(7)
         }
 
         if (isDreamaHost) {
@@ -4171,6 +4335,8 @@ class PaletteController @JvmOverloads constructor(
                 XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
                     if (row == SCREEN_HAND_MODE_ROW || row == HOST_SCREEN_ROOM_ROW) RowControlKind.CHIPS
                     else RowControlKind.NONE
+                } else if (isPtWindowPage(page)) {
+                    if (row == SCREEN_PT_WIN_TOGGLE_ROW) RowControlKind.CHIPS else RowControlKind.NONE
                 } else when (row) {
                     0, 2 -> RowControlKind.SLIDER
                     1 -> RowControlKind.FLOAT_SLIDER
@@ -4190,6 +4356,8 @@ class PaletteController @JvmOverloads constructor(
         }
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             if (row == SCREEN_HAND_MODE_ROW) RowControlKind.CHIPS else RowControlKind.NONE // [开] [关]
+        } else if (isPtWindowPage(page)) {
+            if (row == SCREEN_PT_WIN_TOGGLE_ROW) RowControlKind.CHIPS else RowControlKind.NONE
         } else if (immersiveActive) {
             if (ImmersiveComfortRow.at(page, row) != null) RowControlKind.SLIDER else RowControlKind.NONE
         } else when (row) {
@@ -4260,6 +4428,8 @@ class PaletteController @JvmOverloads constructor(
                         HOST_SCREEN_ROOM_ROW -> DreamaHostPaletteStore.ROOM_ENV_IDS.size
                         else -> 0
                     }
+                } else if (isPtWindowPage(page)) {
+                    if (row == SCREEN_PT_WIN_TOGGLE_ROW) 2 else 0
                 } else if (row == 3) 4 else 0
                 XrShared.PALETTE_TAB_SUBTITLE -> if (row == 0 || row == 1) 2 else 0
                 else -> 0
@@ -4275,6 +4445,8 @@ class PaletteController @JvmOverloads constructor(
         }
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             if (row == SCREEN_HAND_MODE_ROW) 2 else 0
+        } else if (isPtWindowPage(page)) {
+            if (row == SCREEN_PT_WIN_TOGGLE_ROW) 2 else 0
         } else if (row == 3 && !immersiveActive) 4 else 0
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> when (row) {
@@ -4385,12 +4557,18 @@ class PaletteController @JvmOverloads constructor(
         const val SUB_MORE_FOOTER_Y1 = 764f
         const val STORAGE_PERM_BTN_X0 = 804f
         const val STORAGE_PERM_BTN_X1 = 984f
-        // 屏幕 tab page 0: the 「手模式 ›」 link, in the strip under 环境 where 去授权 sits elsewhere
+        // 屏幕 tab page 0: 「透视键盘区 ›」 and 「手模式 ›」 footer links
+        const val SCREEN_PT_WIN_BTN_X0 = 564f
+        const val SCREEN_PT_WIN_BTN_X1 = 792f
         const val SCREEN_MORE_BTN_X0 = 804f
         const val SCREEN_MORE_BTN_X1 = 984f
         /** The 屏幕 tab's second page and its one row: 「手模式」 [开] [关]. */
         const val SCREEN_PAGE_HAND_MODE = 1
         const val SCREEN_HAND_MODE_ROW = 0
+        /** The 屏幕 tab's passthrough keyboard window page (hidden when ALPHA_BLEND is unavailable). */
+        const val SCREEN_PAGE_PT_WINDOW = 2
+        const val SCREEN_PT_WIN_TOGGLE_ROW = 0
+        const val SCREEN_PT_WIN_ACTION_ROW = 1
         /** Dreama Host 屏幕 page 1 row 2: 「影院房间」 (家庭影院 / 巨幕影厅 / 霓虹空间). */
         const val HOST_SCREEN_ROOM_ROW = 2
         /** Dreama Host 串流 tab row 3: full-width 「断开连接」 action button. */
@@ -4484,6 +4662,12 @@ class PaletteController @JvmOverloads constructor(
                 depthAlignChanged = a.depthAlignChanged || b.depthAlignChanged,
                 statsOverlayChanged = a.statsOverlayChanged || b.statsOverlayChanged,
                 disconnectRequested = a.disconnectRequested || b.disconnectRequested,
+                ptWindowToggleChanged = a.ptWindowToggleChanged || b.ptWindowToggleChanged,
+                ptWindowEditCommand = if (b.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE) {
+                    b.ptWindowEditCommand
+                } else {
+                    a.ptWindowEditCommand
+                },
             )
     }
 }

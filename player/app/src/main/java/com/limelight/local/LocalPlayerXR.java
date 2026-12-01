@@ -219,6 +219,7 @@ public class LocalPlayerXR extends Activity
     private String activeSubtitleTrackIdOnWorker;
     private boolean activeSubtitleIsExternalOnWorker;
     private boolean activeSubtitleIsUnsupportedOnWorker;
+    private volatile PassthroughWindowConfig ptWindowConfigOnWorker = new PassthroughWindowConfig();
     private final TransportScrubCoordinator scrubCoordinator = new TransportScrubCoordinator();
     private final TransportScrubCoordinator.Listener scrubListener =
             new TransportScrubCoordinator.Listener() {
@@ -919,6 +920,7 @@ public class LocalPlayerXR extends Activity
         checkShape = check;
         updateTransportBarAspect();
         final boolean cylOk = r.isCylinderSupported();
+        final boolean alphaBlendOk = r.isAlphaBlendSupported();
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             dm.attachRenderer(r);
@@ -935,6 +937,19 @@ public class LocalPlayerXR extends Activity
             }
             if (palette != null) {
                 palette.setCylinderSupported(cylOk);
+                palette.setAlphaBlendSupported(alphaBlendOk);
+            }
+            if (globalPaletteStore != null) {
+                PassthroughWindowConfig ptCfg = PaletteStore.readPassthroughWindow(globalPaletteStore);
+                ptWindowConfigOnWorker = ptCfg;
+                if (palette != null) {
+                    palette.syncPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(), false);
+                }
+                if (alphaBlendOk) {
+                    r.setPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(),
+                            ptCfg.getCenterX(), ptCfg.getCenterY(), ptCfg.getCenterZ(),
+                            ptCfg.getWidth(), ptCfg.getDepth(), ptCfg.getYawRad());
+                }
             }
             lastPaletteRowMask = -1;
             applyPaletteStereoOnWorker(r);
@@ -3134,6 +3149,33 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
+    public void onVrPassthroughWindowChanged(boolean enabled, boolean hasRegion, boolean editing,
+                                             float cx, float cy, float cz,
+                                             float width, float depth, float yawRad,
+                                             boolean dirty, boolean commitToast) {
+        final XrRenderer r = renderer;
+        if (commitToast && r != null) {
+            r.showNotice(getString(R.string.vr_palette_pt_window_committed_toast), null);
+        }
+        postToPaletteWorker(() -> {
+            PassthroughWindowConfig cfg = new PassthroughWindowConfig(
+                    enabled, hasRegion, cx, cy, cz, width, depth, yawRad,
+                    PassthroughWindowConfig.FRAME_LOCAL);
+            ptWindowConfigOnWorker = cfg;
+            if (dirty && globalPaletteStore != null) {
+                PaletteStore.savePassthroughWindow(globalPaletteStore, cfg);
+            }
+            if (palette != null) {
+                palette.syncPassthroughWindow(enabled, hasRegion, editing);
+                XrRenderer cur = renderer;
+                if (cur != null) {
+                    redrawPaletteOnWorker(cur);
+                }
+            }
+        });
+    }
+
+    @Override
     public void onVrPaletteUntrackedToast() {
         final XrRenderer r = renderer;
         if (r != null) {
@@ -3225,7 +3267,9 @@ public class LocalPlayerXR extends Activity
                 || res.getScreenChanged() || res.getEnvironmentChanged()
                 || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
                 || res.getSubtitleTrackChanged() || res.getAudioTrackChanged()
-                || res.getImmersiveComfortChanged() || res.getHandModeChanged();
+                || res.getImmersiveComfortChanged() || res.getHandModeChanged()
+                || res.getPtWindowToggleChanged()
+                || res.getPtWindowEditCommand() != XrShared.PT_WIN_EDIT_CMD_NONE;
         if (editedNow) {
             r.markPaletteEdited();
         }
@@ -3259,6 +3303,32 @@ public class LocalPlayerXR extends Activity
                 PaletteEnvironment env = palette.getGlobal().getEnvironment();
                 int envCell = PaletteStore.envCellFor(globalPaletteStore, env);
                 r.setLocalEnvironment(envCell, env == PaletteEnvironment.DIM);
+            }
+        }
+        if (res.getPtWindowToggleChanged()
+                || res.getPtWindowEditCommand() != XrShared.PT_WIN_EDIT_CMD_NONE) {
+            PassthroughWindowConfig prev = ptWindowConfigOnWorker;
+            PassthroughWindowConfig next = new PassthroughWindowConfig(
+                    palette.getPtWindowEnabled(), prev.getHasRegion(),
+                    prev.getCenterX(), prev.getCenterY(), prev.getCenterZ(),
+                    prev.getWidth(), prev.getDepth(), prev.getYawRad(),
+                    prev.getReferenceFrame());
+            ptWindowConfigOnWorker = next;
+            if (res.getPtWindowToggleChanged()) {
+                r.setPassthroughWindow(next.getEnabled(), next.getHasRegion(),
+                        next.getCenterX(), next.getCenterY(), next.getCenterZ(),
+                        next.getWidth(), next.getDepth(), next.getYawRad());
+                if (globalPaletteStore != null) {
+                    PaletteStore.savePassthroughWindow(globalPaletteStore, next);
+                }
+            }
+            int editCmd = res.getPtWindowEditCommand();
+            if (editCmd == XrShared.PT_WIN_EDIT_CMD_BEGIN) {
+                r.beginPassthroughWindowEdit();
+            } else if (editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT) {
+                r.commitPassthroughWindowEdit();
+            } else if (editCmd == XrShared.PT_WIN_EDIT_CMD_CANCEL) {
+                r.cancelPassthroughWindowEdit();
             }
         }
         if (res.getDanmakuRetryRequested()) {
@@ -3596,7 +3666,15 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_screen_more_hand_mode),
                 getString(R.string.vr_palette_row_hand_mode),
                 getString(R.string.vr_palette_hand_mode_hint),
-                getString(R.string.vr_palette_hand_mode_model_off_hint));
+                getString(R.string.vr_palette_hand_mode_model_off_hint),
+                getString(R.string.vr_palette_row_pt_window),
+                getString(R.string.vr_palette_pt_window_mark),
+                getString(R.string.vr_palette_pt_window_remark),
+                getString(R.string.vr_palette_pt_window_done),
+                getString(R.string.vr_palette_pt_window_hint),
+                getString(R.string.vr_palette_pt_window_editing_hint),
+                getString(R.string.vr_palette_pt_window_first_toast),
+                getString(R.string.vr_palette_pt_window_edit_toast));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -3668,9 +3746,20 @@ public class LocalPlayerXR extends Activity
             activeSubtitleIsExternalOnWorker = false;
             activeSubtitleIsUnsupportedOnWorker = false;
             boolean cylOk = palette == null || palette.getCylinderSupported();
+            XrRenderer curRenderer = renderer;
+            boolean alphaOk = curRenderer != null
+                    ? curRenderer.isAlphaBlendSupported()
+                    : (palette == null || palette.getAlphaBlendSupported());
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
-                    depthModelUnavailableUi, danmakuGlUnavailableUi);
+                    depthModelUnavailableUi, danmakuGlUnavailableUi,
+                    PaletteSessionKind.LOCAL_FILE, alphaOk);
+            if (globalPaletteStore != null) {
+                PassthroughWindowConfig ptCfg = PaletteStore.readPassthroughWindow(globalPaletteStore);
+                ptWindowConfigOnWorker = ptCfg;
+                palette.syncPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(),
+                        curRenderer != null && curRenderer.isPassthroughWindowEditing());
+            }
             palette.setImmersiveStrings(immersiveStrings);
             palette.seedSourceShape(sourceShape.current());
             // 「手模式」 starts from the saved look, then follows the renderer each drain

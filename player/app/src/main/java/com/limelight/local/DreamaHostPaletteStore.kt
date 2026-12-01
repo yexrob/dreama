@@ -295,4 +295,15 @@ object DreamaHostPaletteStore {
             b.putBoolean(KEY_SCREEN_GIANT, stillGiant)
         }
     }
+
+    /** Reads the Dreama Host passthrough window config (isolated from local playback / Moonlight). */
+    @JvmStatic
+    fun readPassthroughWindow(store: PrefsStore): PassthroughWindowConfig =
+        PassthroughWindowStore.read(store, XrShared.SESSION_KIND_DREAMA_HOST)
+
+    /** Saves the Dreama Host passthrough window config (isolated from local playback / Moonlight). */
+    @JvmStatic
+    fun savePassthroughWindow(store: PrefsStore, config: PassthroughWindowConfig) {
+        PassthroughWindowStore.save(store, XrShared.SESSION_KIND_DREAMA_HOST, config)
+    }
 }

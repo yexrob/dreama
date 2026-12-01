@@ -654,4 +654,15 @@ object PaletteStore {
             else b.remove(immersiveLayoutKey)
         }
     }
+
+    /** Reads the local-playback passthrough window config (isolated from Dreama Host / Moonlight). */
+    @JvmStatic
+    fun readPassthroughWindow(store: PrefsStore): PassthroughWindowConfig =
+        PassthroughWindowStore.read(store, com.limelight.binding.video.XrShared.SESSION_KIND_LOCAL_FILE)
+
+    /** Saves the local-playback passthrough window config (isolated from Dreama Host / Moonlight). */
+    @JvmStatic
+    fun savePassthroughWindow(store: PrefsStore, config: PassthroughWindowConfig) {
+        PassthroughWindowStore.save(store, com.limelight.binding.video.XrShared.SESSION_KIND_LOCAL_FILE, config)
+    }
 }

@@ -189,6 +189,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final AtomicInteger pendingFrames = new AtomicInteger(0);
     private final float[] texMatrix = new float[16];
     private volatile boolean stopping;
+    private volatile boolean alphaBlendSupported;
+    private volatile boolean ptWinEnabled;
+    private volatile boolean ptWinHasRegion;
+    private volatile boolean ptWinEditing;
+    private volatile float ptWinCx;
+    private volatile float ptWinCy = -com.limelight.local.PassthroughWindowConfig.DEFAULT_DOWN_M;
+    private volatile float ptWinCz = -com.limelight.local.PassthroughWindowConfig.DEFAULT_FWD_M;
+    private volatile float ptWinW = com.limelight.local.PassthroughWindowConfig.DEFAULT_WIDTH_M;
+    private volatile float ptWinD = com.limelight.local.PassthroughWindowConfig.DEFAULT_DEPTH_M;
+    private volatile float ptWinYaw;
+    private boolean pickerPtWinDrawnOn;
+    private boolean pickerPtWinDrawnEditing;
     // Set once the session has been focused, which is when a launch is through
     private volatile boolean focusedOnce;
     // The session gone to stopping or idle after that, as the listener was
@@ -542,6 +554,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                              float azOffsetDeg, float elevDeg, float radiusM,
                                              boolean saved, boolean undone, boolean hover,
                                              boolean resetToAuto) { }
+        default void onVrPassthroughWindowChanged(boolean enabled, boolean hasRegion,
+                                                  boolean editing, float cx, float cy, float cz,
+                                                  float width, float depth, float yawRad,
+                                                  boolean dirty, boolean commitToast) { }
     }
 
     public void setInputListener(InputListener listener) {
@@ -839,6 +855,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // waiting for one. Any thread.
     private native void nativeDepthGaveUp(long ctx);
     private native int nativeTakeReclaimedSwapchains(long ctx);
+    private native boolean nativeGetAlphaBlendSupported(long ctx);
+    private native void nativeSetPassthroughWindow(long ctx, boolean enabled, boolean hasRegion,
+                                                   float cx, float cy, float cz,
+                                                   float width, float depth, float yaw);
+    private native void nativeSetPassthroughWindowEdit(long ctx, int cmd);
     private native void nativePanelArtGaveUp(long ctx);
     private native void nativeSetEnvironment(long ctx, int choice);
     private native void nativeUploadOverlay(long ctx, ByteBuffer pixels, int width, int height);
@@ -2041,10 +2062,27 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     immersiveSent = true;
                 }
                 prefsContext = appContext;
+                alphaBlendSupported = nativeGetAlphaBlendSupported(nativeCtx);
                 if (sessionKind == SESSION_KIND_MOONLIGHT) {
                     int[] streamCells = com.limelight.local.stream.StreamSettingsMapper
                             .readVrStreamCells(prefsContext);
                     nativeSetStreamOptions(nativeCtx, streamCells[0], streamCells[1], streamCells[2]);
+                    if (alphaBlendSupported && prefsContext != null) {
+                        com.limelight.local.PassthroughWindowConfig ptCfg =
+                                com.limelight.local.PassthroughWindowStore.read(
+                                        PreferenceManager.getDefaultSharedPreferences(prefsContext),
+                                        SESSION_KIND_MOONLIGHT);
+                        ptWinEnabled = ptCfg.getEnabled();
+                        ptWinHasRegion = ptCfg.getHasRegion();
+                        ptWinCx = ptCfg.getCenterX();
+                        ptWinCy = ptCfg.getCenterY();
+                        ptWinCz = ptCfg.getCenterZ();
+                        ptWinW = ptCfg.getWidth();
+                        ptWinD = ptCfg.getDepth();
+                        ptWinYaw = ptCfg.getYawRad();
+                        nativeSetPassthroughWindow(nativeCtx, ptWinEnabled, ptWinHasRegion,
+                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw);
+                    }
                 }
                 gazeAllowed = EyeTrackingPermission.gazeAllowed(prefsContext);
                 // Kept for a report, which can be made long after this session,
@@ -3751,10 +3789,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 || stopping || staging.isCancelled()) {
             return;
         }
-        if (!stageSheet(staging, artPanels::buildPickerGridInto,
+        if (!stageSheet(staging,
+                buf -> artPanels.buildPickerGridInto(buf, ptWinEnabled, ptWinEditing),
                 (buf, btn) -> sink.uploadPickerGrid(buf, ENV_CELL_COUNT))) {
             return;
         }
+        pickerPtWinDrawnOn = ptWinEnabled;
+        pickerPtWinDrawnEditing = ptWinEditing;
         if (!stageSheet(staging, artPanels::buildEnvButtonInto,
                 (buf, btn) -> sink.uploadEnvButton(buf, ENV_CELL_COUNT))) {
             return;
@@ -4308,6 +4349,171 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (setting >= 0) {
             applySetting(setting, (int)inputState[IN_SETTING_VALUE],
                     (int)inputState[IN_SETTING_ROOM]);
+        }
+
+        handlePassthroughWindowInput();
+    }
+
+    /** True once the OpenXR session reports XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND support. */
+    public boolean isAlphaBlendSupported() {
+        return alphaBlendSupported;
+    }
+
+    /** True while the passthrough keyboard window is actively being placed/edited. */
+    public boolean isPassthroughWindowEditing() {
+        return ptWinEditing;
+    }
+
+    /** Pushes a persisted or toggled passthrough window geometry to the native renderer. Any thread. */
+    public void setPassthroughWindow(boolean enabled, boolean hasRegion,
+                                     float cx, float cy, float cz,
+                                     float width, float depth, float yawRad) {
+        ptWinEnabled = enabled;
+        ptWinHasRegion = hasRegion;
+        ptWinCx = cx;
+        ptWinCy = cy;
+        ptWinCz = cz;
+        ptWinW = width;
+        ptWinD = depth;
+        ptWinYaw = yawRad;
+        if (!enabled) {
+            ptWinEditing = false;
+        }
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPassthroughWindow(nativeCtx, enabled, hasRegion, cx, cy, cz,
+                        width, depth, yawRad);
+            }
+        }
+    }
+
+    /** Enters passthrough window placement/edit mode (glowing outline + corners). Any thread. */
+    public void beginPassthroughWindowEdit() {
+        ptWinEnabled = true;
+        ptWinEditing = true;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_BEGIN);
+            }
+        }
+    }
+
+    /** Commits current passthrough window placement and hides the glowing outline. Any thread. */
+    public void commitPassthroughWindowEdit() {
+        ptWinEditing = false;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_COMMIT);
+            }
+        }
+    }
+
+    /** Cancels in-progress passthrough window edits and restores previous rect. Any thread. */
+    public void cancelPassthroughWindowEdit() {
+        ptWinEditing = false;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_CANCEL);
+            }
+        }
+    }
+
+    // Render thread: drains IN_PT_WIN_* state, persists Moonlight updates, refreshes Moonlight
+    // picker pills on state change, and notifies palette activities (Local & Dreama Host).
+    private void handlePassthroughWindowInput() {
+        if (!alphaBlendSupported) {
+            return;
+        }
+        boolean enabled = inputState[IN_PT_WIN_ENABLED] != 0.0f;
+        boolean hasRegion = inputState[IN_PT_WIN_HAS_REGION] != 0.0f;
+        boolean editing = inputState[IN_PT_WIN_EDITING] != 0.0f;
+        boolean dirty = inputState[IN_PT_WIN_DIRTY] != 0.0f;
+        boolean commitToast = inputState[IN_PT_WIN_COMMIT_TOAST] != 0.0f;
+        int pickerAct = (int)inputState[IN_PT_WIN_PICKER_ACTION];
+        float cx = inputState[IN_PT_WIN_CX];
+        float cy = inputState[IN_PT_WIN_CY];
+        float cz = inputState[IN_PT_WIN_CZ];
+        float w = inputState[IN_PT_WIN_W];
+        float d = inputState[IN_PT_WIN_D];
+        float yaw = inputState[IN_PT_WIN_YAW];
+
+        boolean stateChanged = (enabled != ptWinEnabled) || (hasRegion != ptWinHasRegion)
+                || (editing != ptWinEditing);
+        ptWinEnabled = enabled;
+        ptWinHasRegion = hasRegion;
+        ptWinEditing = editing;
+        if (hasRegion) {
+            ptWinCx = cx;
+            ptWinCy = cy;
+            ptWinCz = cz;
+            ptWinW = w;
+            ptWinD = d;
+            ptWinYaw = yaw;
+        }
+
+        if (sessionKind == SESSION_KIND_MOONLIGHT) {
+            if (pickerAct == PT_WIN_PICKER_ACT_TOGGLE) {
+                boolean nextOn = !ptWinEnabled;
+                if (nextOn && !ptWinHasRegion) {
+                    ptWinEnabled = true;
+                    ptWinEditing = true;
+                    if (prefsContext != null) {
+                        showNotice(prefsContext.getString(R.string.vr_palette_pt_window_first_toast), null);
+                    }
+                    nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_BEGIN);
+                } else {
+                    ptWinEnabled = nextOn;
+                    if (!nextOn) {
+                        ptWinEditing = false;
+                    }
+                    nativeSetPassthroughWindow(nativeCtx, ptWinEnabled, ptWinHasRegion,
+                            ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw);
+                    dirty = true;
+                }
+            } else if (pickerAct == PT_WIN_PICKER_ACT_EDIT) {
+                if (ptWinEditing) {
+                    ptWinEditing = false;
+                    nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_COMMIT);
+                } else {
+                    ptWinEnabled = true;
+                    ptWinEditing = true;
+                    if (prefsContext != null) {
+                        int msgId = !ptWinHasRegion
+                                ? R.string.vr_palette_pt_window_first_toast
+                                : R.string.vr_palette_pt_window_edit_toast;
+                        showNotice(prefsContext.getString(msgId), null);
+                    }
+                    nativeSetPassthroughWindowEdit(nativeCtx, PT_WIN_EDIT_CMD_BEGIN);
+                }
+            }
+
+            if (dirty && prefsContext != null) {
+                com.limelight.local.PassthroughWindowStore.save(
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext),
+                        SESSION_KIND_MOONLIGHT,
+                        new com.limelight.local.PassthroughWindowConfig(
+                                ptWinEnabled, ptWinHasRegion,
+                                ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw,
+                                com.limelight.local.PassthroughWindowConfig.FRAME_LOCAL));
+            }
+            if (commitToast && prefsContext != null) {
+                showNotice(prefsContext.getString(R.string.vr_palette_pt_window_committed_toast), null);
+            }
+            if (panels != null && nativeCtx != 0
+                    && (ptWinEnabled != pickerPtWinDrawnOn || ptWinEditing != pickerPtWinDrawnEditing)) {
+                ByteBuffer updated = panels.buildPickerGridInto(null, ptWinEnabled, ptWinEditing);
+                if (updated != null) {
+                    nativeUploadPicker(nativeCtx, updated, null, ENV_CELL_COUNT);
+                    pickerPtWinDrawnOn = ptWinEnabled;
+                    pickerPtWinDrawnEditing = ptWinEditing;
+                }
+            }
+        }
+
+        InputListener listener = inputListener;
+        if (listener != null && (dirty || commitToast || stateChanged)) {
+            listener.onVrPassthroughWindowChanged(ptWinEnabled, ptWinHasRegion, ptWinEditing,
+                    ptWinCx, ptWinCy, ptWinCz, ptWinW, ptWinD, ptWinYaw, dirty, commitToast);
         }
     }
 
