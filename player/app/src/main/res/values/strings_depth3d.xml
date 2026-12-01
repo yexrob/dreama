@@ -1542,6 +1542,12 @@
     <string name="vr_palette_multi_screen_disabled_on_mac">Mac 端未开启允许创建虚拟屏幕</string>
     <string name="vr_palette_multi_screen_virtual_unavailable">当前 Mac 无法创建虚拟屏幕</string>
     <string name="vr_palette_multi_screen_headset_limit">当前头显画面资源不足，暂不可添加更多屏幕</string>
+    <string name="vr_palette_multi_screen_rearrange">重新排列</string>
+    <string name="vr_palette_multi_screen_rearrange_confirm">确认重新排列</string>
+    <string name="vr_palette_multi_screen_rearrange_cancel">取消</string>
+    <string name="vr_palette_multi_screen_rearranged_toast">已重新排列所有副屏</string>
+    <string name="vr_host_move_bar_primary">主屏</string>
+    <string name="vr_host_move_bar_extra_fmt">屏幕 %1$d</string>
     <string name="dreama_multi_screen_decoder_failed">屏幕 %1$d 解码不可用，已关闭该副屏</string>
     <string name="dreama_multi_screen_surface_failed">头显画面资源不足，已关闭屏幕 %1$d</string>
     <string name="dreama_multi_screen_partial">Mac 仅创建了 %1$d 块屏幕（请求 %2$d 块）</string>

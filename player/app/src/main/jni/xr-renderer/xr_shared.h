@@ -499,11 +499,38 @@
 #define IN_PT_WIN_APPLIED_SEQ   (IN_PT_WIN_FRAME + 1)
 // Protocol screen index currently hit by the pointer ray (0 = primary, >= 1 = extra virtual screen)
 #define IN_HIT_SCREEN           (IN_PT_WIN_APPLIED_SEQ + 1)
-#define IN_SLOTS                (IN_HIT_SCREEN + 1)
+// 1 on frames where at least one placed extra screen changed and should be saved
+#define IN_EXTRA_POSE_DIRTY     (IN_HIT_SCREEN + 1)
+// 1 on frames where relative screen directions changed and should be sent via SCREEN_ARRANGE
+#define IN_ARRANGE_DIRTY        (IN_EXTRA_POSE_DIRTY + 1)
+// Dreama Host move bar target screen: -1 = hidden, 0 = primary, >= 1 = extra screen
+#define IN_BAR_SCREEN           (IN_ARRANGE_DIRTY + 1)
+// Dreama Host move bar visual state: 0 = resting (screen hovered), 1 = bar hovered, 2 = dragging
+#define IN_BAR_STATE            (IN_BAR_SCREEN + 1)
+#define IN_SLOTS                (IN_BAR_STATE + 1)
 
 // Upper bound on simultaneous extra virtual screens in Dreama Host (derived from
 // XR_SWAPCHAIN_PICO_CAP (32) - Dreama Host base peak with 3D upgrade & pt backdrop (17) = 15).
 #define XR_MAX_EXTRA_SCREENS    15
+// Capacity of persisted/in-session per-screen placement overrides (keyed by screenIndex 1..255).
+#define XR_MAX_STORED_EXTRA_PLACEMENTS 32
+
+// Dreama Host per-screen move bar & thin hover outline atlas dimensions (shared with Java renderer).
+#define HOST_OUTLINE_TEX_W      512
+#define HOST_OUTLINE_TEX_H      288
+#define HOST_BAR_TEX_W          512
+#define HOST_BAR_TEX_H          96
+#define HOST_BAR_STATE_REST     0
+#define HOST_BAR_STATE_HOVER    1
+#define HOST_BAR_STATE_DRAG     2
+
+// Floats per placed extra screen returned by nativeGetExtraScreenPlacements:
+// [screenIndex, hasExplicitPitch, px, py, pz, qx, qy, qz, qw, width, radius, panelCurve,
+//  faceRefX, faceRefY, faceRefZ, nominalWidthM]
+#define EXTRA_POSE_FLOATS       16
+// Floats per active extra screen returned by nativeGetScreenDirections:
+// [screenIndex, azCentiDeg, elCentiDeg]
+#define SCREEN_DIR_FLOATS       3
 
 // 3D passthrough volume height defaults/limits, below-desk overhang, and prefs
 // migration version/offset shared between native and Kotlin persistence.

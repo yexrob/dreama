@@ -128,7 +128,9 @@ int createPointerSwapchain(XrCtx* ctx) {
 
     // Report sheet and hand lock hint swapchains are created lazily on first upload.
 
-    createArtSwapchain(ctx, OUTLINE_TEX, OUTLINE_TEX, "create outline swapchain",
+    int outlineW = ctx->sessionKind == SESSION_KIND_DREAMA_HOST ? HOST_ATLAS_W : OUTLINE_TEX;
+    int outlineH = ctx->sessionKind == SESSION_KIND_DREAMA_HOST ? HOST_ATLAS_H : OUTLINE_TEX;
+    createArtSwapchain(ctx, outlineW, outlineH, "create outline swapchain",
                        &ctx->outlineSwapchain, &ctx->outlineImages, &ctx->outlineImageCount);
 
     // The one chain here that is redrawn every frame rather than filled once,
@@ -259,33 +261,69 @@ static void buildHandleArt(XrCtx* ctx) {
         }
     }
 
-    unsigned char* outline = calloc(OUTLINE_TEX * OUTLINE_TEX * 4, 1);
-    if (outline != NULL) {
-        // Rounded rectangle border, used to mark the hovered and the selected
-        // cell in the picker
-        const float radius = 16.0f;
-        const float border = 2.5f;
-        const float half = OUTLINE_TEX * 0.5f;
-        for (int y = 0; y < OUTLINE_TEX; y++) {
-            for (int x = 0; x < OUTLINE_TEX; x++) {
-                // Signed distance to a rounded rectangle, so the ring is just
-                // the pixels whose distance is under the border width
-                float qx = fabsf(x + 0.5f - half) - (half - radius);
-                float qy = fabsf(y + 0.5f - half) - (half - radius);
-                float mx = qx > 0.0f ? qx : 0.0f;
-                float my = qy > 0.0f ? qy : 0.0f;
-                float outside = sqrtf(mx * mx + my * my);
-                float inside = (qx > qy ? qx : qy);
-                if (inside > 0.0f) {
-                    inside = 0.0f;
-                }
-                float dist = fabsf(outside + inside);
-
-                unsigned char a = (unsigned char)(edgeAlpha(dist, border) * 255.0f);
-                unsigned char* p = outline + ((y * OUTLINE_TEX) + x) * 4;
-                p[0] = p[1] = p[2] = a;
-                p[3] = a;
+    if (ctx->sessionKind == SESSION_KIND_DREAMA_HOST) {
+        // Dreama Host packs the thin 16:9 hover outline (Tile 0: x=0..511) and the
+        // screen move-bar pill (Tile 1: x=512..1023, centered vertically) side-by-side
+        // in ctx->outlineSwapchain at full height (offset.y == 0), costing 0 extra swapchains.
+        free(ctx->hostAtlasBuf);
+        ctx->hostAtlasBuf = calloc((size_t)HOST_ATLAS_W * HOST_ATLAS_H * 4, 1);
+        unsigned char* hostOutline = calloc((size_t)HOST_OUTLINE_TEX_W * HOST_OUTLINE_TEX_H * 4, 1);
+        unsigned char* hostBar = calloc((size_t)HOST_BAR_TEX_W * HOST_BAR_TEX_H * 4, 1);
+        if (ctx->hostAtlasBuf != NULL && hostOutline != NULL && hostBar != NULL) {
+            xrMultiScreenBuildHoverOutlineRGBA(hostOutline, HOST_OUTLINE_TEX_W, HOST_OUTLINE_TEX_H);
+            xrMultiScreenBuildDefaultMoveBarRGBA(hostBar, HOST_BAR_TEX_W, HOST_BAR_TEX_H);
+            for (int y = 0; y < HOST_OUTLINE_TEX_H; y++) {
+                memcpy(ctx->hostAtlasBuf + ((size_t)y * HOST_ATLAS_W) * 4,
+                       hostOutline + ((size_t)y * HOST_OUTLINE_TEX_W) * 4,
+                       (size_t)HOST_OUTLINE_TEX_W * 4);
             }
+            int yOff = (HOST_ATLAS_H - HOST_BAR_TEX_H) / 2;
+            for (int y = 0; y < HOST_BAR_TEX_H; y++) {
+                int dstY = yOff + (HOST_BAR_TEX_H - 1 - y);
+                memcpy(ctx->hostAtlasBuf + ((size_t)dstY * HOST_ATLAS_W + HOST_OUTLINE_TEX_W) * 4,
+                       hostBar + ((size_t)y * HOST_BAR_TEX_W) * 4,
+                       (size_t)HOST_BAR_TEX_W * 4);
+            }
+            int ok = uploadArt(ctx, ctx->outlineSwapchain, ctx->outlineImages,
+                               ctx->hostAtlasBuf, HOST_ATLAS_W, HOST_ATLAS_H);
+            ctx->outlineReady = ok;
+            ctx->hostBarReady = ok;
+        }
+        free(hostOutline);
+        free(hostBar);
+    }
+    else {
+        unsigned char* outline = calloc(OUTLINE_TEX * OUTLINE_TEX * 4, 1);
+        if (outline != NULL) {
+            // Rounded rectangle border, used to mark the hovered and the selected
+            // cell in the picker
+            const float radius = 16.0f;
+            const float border = 2.5f;
+            const float half = OUTLINE_TEX * 0.5f;
+            for (int y = 0; y < OUTLINE_TEX; y++) {
+                for (int x = 0; x < OUTLINE_TEX; x++) {
+                    // Signed distance to a rounded rectangle, so the ring is just
+                    // the pixels whose distance is under the border width
+                    float qx = fabsf(x + 0.5f - half) - (half - radius);
+                    float qy = fabsf(y + 0.5f - half) - (half - radius);
+                    float mx = qx > 0.0f ? qx : 0.0f;
+                    float my = qy > 0.0f ? qy : 0.0f;
+                    float outside = sqrtf(mx * mx + my * my);
+                    float inside = (qx > qy ? qx : qy);
+                    if (inside > 0.0f) {
+                        inside = 0.0f;
+                    }
+                    float dist = fabsf(outside + inside);
+
+                    unsigned char a = (unsigned char)(edgeAlpha(dist, border) * 255.0f);
+                    unsigned char* p = outline + ((y * OUTLINE_TEX) + x) * 4;
+                    p[0] = p[1] = p[2] = a;
+                    p[3] = a;
+                }
+            }
+            ctx->outlineReady = uploadArt(ctx, ctx->outlineSwapchain, ctx->outlineImages,
+                                          outline, OUTLINE_TEX, OUTLINE_TEX);
+            free(outline);
         }
     }
 
@@ -315,11 +353,6 @@ static void buildHandleArt(XrCtx* ctx) {
                                            thumb, COG_THUMB_TEX, COG_THUMB_TEX);
         }
         free(thumb);
-    }
-    if (outline != NULL) {
-        ctx->outlineReady = uploadArt(ctx, ctx->outlineSwapchain, ctx->outlineImages,
-                                      outline, OUTLINE_TEX, OUTLINE_TEX);
-        free(outline);
     }
     int cornerOk = uploadArt(ctx, ctx->cornerSwapchain, ctx->cornerImages, corner,
                              CORNER_TEX_W, CORNER_TEX_H);
@@ -683,6 +716,8 @@ void freeArtSheets(XrCtx* ctx) {
     ctx->subtitleFlipBuf = NULL;
     free(ctx->stickBadgeFlipBuf);
     ctx->stickBadgeFlipBuf = NULL;
+    free(ctx->hostAtlasBuf);
+    ctx->hostAtlasBuf = NULL;
 }
 
 // The thumbnail grid and the button that opens it, both drawn as Bitmaps in
@@ -1749,4 +1784,42 @@ Java_com_limelight_binding_video_XrRenderer_nativeEnsureDepthModel(JNIEnv* env, 
         return JNI_FALSE;
     }
     return ensureDepthModelGl(ctx) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Render-thread only: updates Tile 1 (move-bar pill with screen name) in Dreama Host's
+// shared outlineSwapchain atlas without disturbing Tile 0 (thin hover outline) or
+// allocating an extra swapchain.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadHostMoveBar(JNIEnv* env, jobject thiz,
+                                                                    jlong handle, jobject sheet) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || sheet == NULL || ctx->sessionKind != SESSION_KIND_DREAMA_HOST
+            || ctx->outlineSwapchain == XR_NULL_HANDLE || ctx->hostAtlasBuf == NULL) {
+        return;
+    }
+    const unsigned char* src = (const unsigned char*)(*env)->GetDirectBufferAddress(env, sheet);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, sheet);
+    const jlong need = (jlong)HOST_BAR_TEX_W * HOST_BAR_TEX_H * 4;
+    if (src == NULL || cap < need) {
+        return;
+    }
+    // Clear Tile 1 completely, then copy incoming top-down Bitmap flipped vertically into
+    // the vertically-centered band so offset.y == 0 renders right-side up on every runtime.
+    for (int y = 0; y < HOST_ATLAS_H; y++) {
+        memset(ctx->hostAtlasBuf + ((size_t)y * HOST_ATLAS_W + HOST_OUTLINE_TEX_W) * 4,
+               0, (size_t)HOST_BAR_TEX_W * 4);
+    }
+    int yOff = (HOST_ATLAS_H - HOST_BAR_TEX_H) / 2;
+    for (int y = 0; y < HOST_BAR_TEX_H; y++) {
+        int dstY = yOff + (HOST_BAR_TEX_H - 1 - y);
+        memcpy(ctx->hostAtlasBuf + ((size_t)dstY * HOST_ATLAS_W + HOST_OUTLINE_TEX_W) * 4,
+               src + ((size_t)y * HOST_BAR_TEX_W) * 4,
+               (size_t)HOST_BAR_TEX_W * 4);
+    }
+    int ok = uploadArt(ctx, ctx->outlineSwapchain, ctx->outlineImages,
+                       ctx->hostAtlasBuf, HOST_ATLAS_W, HOST_ATLAS_H);
+    if (ok) {
+        ctx->outlineReady = 1;
+        ctx->hostBarReady = 1;
+    }
 }

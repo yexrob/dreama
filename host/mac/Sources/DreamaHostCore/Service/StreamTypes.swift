@@ -199,13 +199,20 @@ public enum HostCapabilities {
     public static let input: UInt32 = 1 << 6
     public static let displaySelection: UInt32 = 1 << 7
     public static let multiScreen: UInt32 = 1 << 11
+    public static let screenArrange: UInt32 = 1 << 12
 
-    public static func compute(videoCodecs: [VideoCodec], audioCodecs: [AudioCodec], multiScreen: Bool = false) -> UInt32 {
+    public static func compute(videoCodecs: [VideoCodec], audioCodecs: [AudioCodec],
+                               multiScreen: Bool = false, screenArrange: Bool? = nil) -> UInt32 {
         var caps: UInt32 = depthKind0 | input | displaySelection
         if videoCodecs.contains(.hevc) { caps |= hevc }
         if videoCodecs.contains(.h264) { caps |= h264 }
         for codec in audioCodecs { caps |= codec.hostCapBit }
-        if multiScreen { caps |= Self.multiScreen }
+        if multiScreen {
+            caps |= Self.multiScreen
+            if screenArrange ?? true {
+                caps |= Self.screenArrange
+            }
+        }
         return caps
     }
 }

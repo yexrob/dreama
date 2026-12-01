@@ -19,6 +19,7 @@ public enum ControlType {
     public static let requestKeyframe: UInt8 = 0x15
     public static let screenStatus: UInt8 = 0x16
     public static let requestKeyframeScreen: UInt8 = 0x17
+    public static let screenArrange: UInt8 = 0x18
     public static let ping: UInt8 = 0x20
     public static let pong: UInt8 = 0x21
     public static let status: UInt8 = 0x30
@@ -114,6 +115,8 @@ public enum ClientCaps {
     public static let sbs: UInt32 = 1 << 8
     /// Protocol v1.1: supports extra virtual screens alongside the primary display.
     public static let multiScreen: UInt32 = 1 << 9
+    /// Protocol v1.2: sends per-screen VR centre directions (`SCREEN_ARRANGE`) to the Mac.
+    public static let screenArrange: UInt32 = 1 << 10
 }
 
 /// Mac capability bits (`HELLO_ACK.hostCaps`).
@@ -131,6 +134,8 @@ public enum HostCaps {
     public static let sceneCutFlag: UInt32 = 1 << 10
     /// Protocol v1.1: can create virtual displays for extra screens and the user allows it.
     public static let multiScreen: UInt32 = 1 << 11
+    /// Protocol v1.2: accepts `SCREEN_ARRANGE` and updates macOS display origins to match VR layout.
+    public static let screenArrange: UInt32 = 1 << 12
     public static let frameInterpolation: UInt32 = 1 << 16
     public static let sbs: UInt32 = 1 << 17
 }
@@ -563,6 +568,62 @@ public struct ScreenStatus: Equatable, Sendable {
     }
 }
 
+/// One extra screen's VR centre direction relative to primary inside `SCREEN_ARRANGE` (0x18, v1.2).
+public struct ScreenArrangeEntry: Equatable, Sendable {
+    public static let entrySize = 5
+    public var screenIndex: UInt8
+    /// Azimuth in degrees × 100 (`+` right, `-` left).
+    public var azCentiDeg: Int16
+    /// Elevation in degrees × 100 (`+` up, `-` down).
+    public var elCentiDeg: Int16
+
+    public init(screenIndex: UInt8, azCentiDeg: Int16, elCentiDeg: Int16) {
+        self.screenIndex = screenIndex
+        self.azCentiDeg = azCentiDeg
+        self.elCentiDeg = elCentiDeg
+    }
+}
+
+/// `SCREEN_ARRANGE` (0x18, headset → Mac, v1.2): directional coordinates for user-placed extra screens.
+/// An empty `entries` list asks the Mac to restore its default automatic arrangement.
+public struct ScreenArrange: Equatable, Sendable {
+    public static let minSize = 1
+    public var entries: [ScreenArrangeEntry]
+
+    public init(entries: [ScreenArrangeEntry] = []) {
+        self.entries = entries
+    }
+
+    func encode(_ w: inout ByteWriter) {
+        let count = min(entries.count, Int(UInt8.max))
+        w.u8(UInt8(count))
+        for i in 0..<count {
+            let e = entries[i]
+            w.u8(e.screenIndex)
+            w.i16(e.azCentiDeg)
+            w.i16(e.elCentiDeg)
+        }
+    }
+
+    static func decode(_ r: inout ByteReader) throws -> ScreenArrange {
+        let count = Int(try r.u8())
+        let needed = count * ScreenArrangeEntry.entrySize
+        guard r.remaining >= needed else {
+            throw WireError.truncated(needed: needed, available: r.remaining)
+        }
+        var items: [ScreenArrangeEntry] = []
+        items.reserveCapacity(count)
+        for _ in 0..<count {
+            items.append(ScreenArrangeEntry(
+                screenIndex: try r.u8(),
+                azCentiDeg: try r.i16(),
+                elCentiDeg: try r.i16()
+            ))
+        }
+        return ScreenArrange(entries: items)
+    }
+}
+
 /// `PING` / `UDP_PING`.
 public struct PingMessage: Equatable, Sendable {
     public static let size = 12
@@ -728,6 +789,7 @@ public enum ControlMessage: Equatable, Sendable {
     case requestKeyframe(KeyframeRequest)
     case screenStatus(ScreenStatus)
     case requestKeyframeScreen(KeyframeRequest)
+    case screenArrange(ScreenArrange)
     case ping(PingMessage)
     case pong(PongMessage)
     case status(HostStatusSnapshot)
@@ -755,6 +817,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .requestKeyframe: return ControlType.requestKeyframe
         case .screenStatus: return ControlType.screenStatus
         case .requestKeyframeScreen: return ControlType.requestKeyframeScreen
+        case .screenArrange: return ControlType.screenArrange
         case .ping: return ControlType.ping
         case .pong: return ControlType.pong
         case .status: return ControlType.status
@@ -784,6 +847,7 @@ public enum ControlMessage: Equatable, Sendable {
         case .requestKeyframe: return "REQUEST_KEYFRAME"
         case .screenStatus: return "SCREEN_STATUS"
         case .requestKeyframeScreen: return "REQUEST_KEYFRAME_SCREEN"
+        case .screenArrange: return "SCREEN_ARRANGE"
         case .ping: return "PING"
         case .pong: return "PONG"
         case .status: return "STATUS"
@@ -813,6 +877,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .requestKeyframe(m): w.raw(m.encoded())
         case let .screenStatus(m): m.encode(&w)
         case let .requestKeyframeScreen(m): w.raw(m.encodedWithScreen())
+        case let .screenArrange(m): m.encode(&w)
         case let .ping(m): w.raw(m.encoded())
         case let .pong(m): w.raw(m.encoded())
         case let .status(m): m.encode(&w)
@@ -851,6 +916,7 @@ public enum ControlMessage: Equatable, Sendable {
         case ControlType.requestKeyframe: return KeyframeRequest.size
         case ControlType.screenStatus: return ScreenStatus.minSize
         case ControlType.requestKeyframeScreen: return KeyframeRequest.screenSize
+        case ControlType.screenArrange: return ScreenArrange.minSize
         case ControlType.ping: return PingMessage.size
         case ControlType.pong: return PongMessage.size
         case ControlType.status: return HostStatusSnapshot.minSize
@@ -888,6 +954,7 @@ public enum ControlMessage: Equatable, Sendable {
         case ControlType.requestKeyframe: return .requestKeyframe(try KeyframeRequest.decode(payload))
         case ControlType.screenStatus: return .screenStatus(try ScreenStatus.decode(&r))
         case ControlType.requestKeyframeScreen: return .requestKeyframeScreen(try KeyframeRequest.decodeWithScreen(payload))
+        case ControlType.screenArrange: return .screenArrange(try ScreenArrange.decode(&r))
         case ControlType.ping: return .ping(try PingMessage.decode(payload))
         case ControlType.pong: return .pong(try PongMessage.decode(payload))
         case ControlType.status: return .status(try HostStatusSnapshot.decode(&r))

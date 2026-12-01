@@ -47,6 +47,49 @@ int hoverTest(float u, float v, float width, float height, float cornerSide, int
     return HOVER_NONE;
 }
 
+int hostScreenHoverTest(float u, float v, float width, float height, float cornerSide,
+                        int allowBar, int* corner) {
+    if (width <= 1e-4f || height <= 1e-4f) {
+        return HOVER_NONE;
+    }
+    if (cornerSide > 0.0f) {
+        float reachM = cornerSide * CORNER_HOVER * 0.5f;
+        float cu = reachM / width;
+        float cv = reachM / height;
+        float outU = cornerSide * 0.5f / width;
+        float outV = cornerSide * 0.5f / height;
+
+        int left = fabsf(u + outU) < cu;
+        int right = fabsf(u - (1.0f + outU)) < cu;
+        int top = fabsf(v + outV) < cv;
+        int bottom = fabsf(v - (1.0f + outV)) < cv;
+        if ((left || right) && (top || bottom)) {
+            if (corner != NULL) {
+                *corner = (top ? 0 : 2) + (right ? 1 : 0);
+            }
+            return HOVER_CORNER;
+        }
+    }
+
+    if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+        return HOVER_SCREEN;
+    }
+
+    if (allowBar) {
+        float barHalfU = HOST_BAR_WIDTH_FRAC * HOST_BAR_HOVER_X * 0.5f;
+        float barReachV = (HOST_BAR_DROP_FRAC + HOST_BAR_VIS_H_FRAC * 0.85f) * width / height;
+        if (v > 1.0f && v < 1.0f + barReachV && fabsf(u - 0.5f) < barHalfU) {
+            return HOVER_BAR;
+        }
+    }
+
+    if (u > -HALO_FRAC && u < 1.0f + HALO_FRAC && v > -HALO_FRAC && v < 1.0f + HALO_FRAC) {
+        return HOVER_HALO;
+    }
+
+    return HOVER_NONE;
+}
+
 // Straight ahead at eye level, facing back at the seat the way the picture
 // faces the viewer, which is the pose the screen starts at outside a room
 XrPosef standInPose(void) {

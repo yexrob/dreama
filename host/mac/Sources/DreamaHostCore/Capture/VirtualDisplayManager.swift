@@ -287,6 +287,24 @@ public struct VirtualDisplayRecoveryMarker: Codable, Equatable, Sendable {
     public var entries: [Entry]
 }
 
+/// Relative VR direction of one extra screen's centre with respect to primary (protocol v1.2).
+public struct ScreenDirection: Equatable, Sendable {
+    public var screenIndex: UInt8
+    /// Azimuth in degrees × 100 (`+` right, `-` left).
+    public var azCentiDeg: Int16
+    /// Elevation in degrees × 100 (`+` up, `-` down).
+    public var elCentiDeg: Int16
+
+    public init(screenIndex: UInt8, azCentiDeg: Int16, elCentiDeg: Int16) {
+        self.screenIndex = screenIndex
+        self.azCentiDeg = azCentiDeg
+        self.elCentiDeg = elCentiDeg
+    }
+
+    public var azDeg: Double { Double(azCentiDeg) / 100.0 }
+    public var elDeg: Double { Double(elCentiDeg) / 100.0 }
+}
+
 /// Manages lifecycle, macOS display arrangement, and crash-recovery markers for Dreama's virtual screens
 /// (`Dreama 屏幕 2`, `Dreama 屏幕 3`, `Dreama 屏幕 4`, …).
 public final class VirtualDisplayManager: @unchecked Sendable {
@@ -319,6 +337,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
     private var managed: [UInt8: ManagedDisplay] = [:]
     private var lastMainDisplayID: CGDirectDisplayID = 0
+    private var lastDirections: [ScreenDirection]?
     private var _recoveredFromCrash = false
 
     public init(backend: VirtualDisplayBackend = CoreGraphicsVirtualDisplayBackend(),
@@ -447,6 +466,346 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         return origins
     }
 
+    /// Elevation threshold separating Row 0 (horizon) from upper (`+1..`) and lower (`-1..`) rows.
+    private static let rowHorizonBandDeg: Double = 15.0
+    /// Minimum vertical angular separation to split upper/lower displays into distinct stacked rows.
+    private static let rowVerticalStepDeg: Double = 22.0
+
+    private static func rectsOverlap(_ a: CGRect, _ b: CGRect) -> Bool {
+        a.minX < b.maxX && b.minX < a.maxX && a.minY < b.maxY && b.minY < a.maxY
+    }
+
+    /// Maps headset-reported relative `(azimuth, elevation)` directions for virtual displays into a
+    /// non-overlapping, edge-snapped macOS display arrangement that never overlaps `mainBounds` or
+    /// any physical display in `existingDisplayBounds`.
+    ///
+    /// - Empty `directions` restores the default v1.1 `computeArrangement`.
+    /// - Screens are partitioned into rows by elevation (`+el` = macOS `-Y` above, `-el` = `+Y` below),
+    ///   sorted into left-to-right columns by azimuth within each row, snapped edge-to-edge so mouse
+    ///   crossings stay continuous, and shifted cleanly around any physical display obstacles.
+    public static func computeDirectionalArrangement(
+        mainBounds: CGRect,
+        existingDisplayBounds: [CGRect] = [],
+        displays: [(screenIndex: UInt8, displayID: CGDirectDisplayID, size: CGSize)],
+        directions: [ScreenDirection]
+    ) -> [(displayID: CGDirectDisplayID, origin: CGPoint)] {
+        let validDisplays = displays.filter { $0.screenIndex > 0 && $0.size.width > 0 && $0.size.height > 0 }
+        guard !validDisplays.isEmpty else { return [] }
+
+        // Deduplicate directions by screenIndex (ignoring 0; last entry wins).
+        var dirByScreen: [UInt8: ScreenDirection] = [:]
+        for d in directions where d.screenIndex > 0 {
+            dirByScreen[d.screenIndex] = d
+        }
+        if dirByScreen.isEmpty {
+            return computeArrangement(mainBounds: mainBounds,
+                                      existingDisplayBounds: existingDisplayBounds,
+                                      displays: validDisplays)
+        }
+
+        struct Item {
+            var screenIndex: UInt8
+            var displayID: CGDirectDisplayID
+            var width: CGFloat
+            var height: CGFloat
+            var azDeg: Double
+            var elDeg: Double
+        }
+
+        let items: [Item] = validDisplays.map { d in
+            let dir = dirByScreen[d.screenIndex]
+            let az = dir?.azDeg ?? (d.screenIndex % 2 == 1 ? 35.0 : -35.0)
+            let el = dir?.elDeg ?? 0.0
+            return Item(
+                screenIndex: d.screenIndex,
+                displayID: d.displayID,
+                width: d.size.width.rounded(),
+                height: d.size.height.rounded(),
+                azDeg: az,
+                elDeg: el
+            )
+        }
+
+        // Start occupied obstacle list with primary + every non-empty physical display.
+        let mainRect = CGRect(x: mainBounds.minX.rounded(), y: mainBounds.minY.rounded(),
+                              width: mainBounds.width.rounded(), height: mainBounds.height.rounded())
+        var placedRects: [CGRect] = [mainRect]
+        for b in existingDisplayBounds where b.width > 0 && b.height > 0 {
+            let r = CGRect(x: b.minX.rounded(), y: b.minY.rounded(),
+                           width: b.width.rounded(), height: b.height.rounded())
+            if r != mainRect {
+                placedRects.append(r)
+            }
+        }
+
+        // Partition into Row 0 (horizon), Upper rows (+1, +2, ...), and Lower rows (-1, -2, ...).
+        var horizonItems: [Item] = []
+        var upperRaw: [Item] = []
+        var lowerRaw: [Item] = []
+        for it in items {
+            if it.elDeg > rowHorizonBandDeg {
+                upperRaw.append(it)
+            } else if it.elDeg < -rowHorizonBandDeg {
+                lowerRaw.append(it)
+            } else {
+                horizonItems.append(it)
+            }
+        }
+
+        func clusterRows(_ raw: [Item], ascendingEl: Bool) -> [[Item]] {
+            let sorted = raw.sorted {
+                if $0.elDeg != $1.elDeg {
+                    return ascendingEl ? ($0.elDeg < $1.elDeg) : ($0.elDeg > $1.elDeg)
+                }
+                return $0.screenIndex < $1.screenIndex
+            }
+            var rows: [[Item]] = []
+            var anchorEl: Double = 0
+            for it in sorted {
+                if rows.isEmpty || abs(it.elDeg - anchorEl) >= rowVerticalStepDeg {
+                    rows.append([it])
+                    anchorEl = it.elDeg
+                } else {
+                    rows[rows.count - 1].append(it)
+                }
+            }
+            return rows.map { row in
+                row.sorted {
+                    if $0.azDeg != $1.azDeg { return $0.azDeg < $1.azDeg }
+                    return $0.screenIndex < $1.screenIndex
+                }
+            }
+        }
+
+        let upperRows = clusterRows(upperRaw, ascendingEl: true)
+        let lowerRows = clusterRows(lowerRaw, ascendingEl: false)
+
+        var originByID: [CGDirectDisplayID: CGPoint] = [:]
+
+        // 1. Place Row 0 right wing (az >= 0, closest to primary first) and left wing (az < 0, closest first).
+        let rightWing = horizonItems.filter { $0.azDeg >= 0 }.sorted {
+            if $0.azDeg != $1.azDeg { return $0.azDeg < $1.azDeg }
+            return $0.screenIndex < $1.screenIndex
+        }
+        let leftWing = horizonItems.filter { $0.azDeg < 0 }.sorted {
+            if $0.azDeg != $1.azDeg { return $0.azDeg > $1.azDeg }
+            return $0.screenIndex < $1.screenIndex
+        }
+
+        var row0SpanMinX = mainRect.minX
+        var row0SpanMaxX = mainRect.maxX
+        for p in placedRects where p.minY < mainRect.maxY && p.maxY > mainRect.minY {
+            row0SpanMinX = min(row0SpanMinX, p.minX)
+            row0SpanMaxX = max(row0SpanMaxX, p.maxX)
+        }
+
+        var nextRightX = mainRect.maxX
+        for it in rightWing {
+            let y = (mainRect.minY + (mainRect.height - it.height) * 0.5).rounded()
+            var x = nextRightX.rounded()
+            var candidate = CGRect(x: x, y: y, width: it.width, height: it.height)
+            while let hit = placedRects.first(where: { rectsOverlap(candidate, $0) }) {
+                x = hit.maxX.rounded()
+                candidate.origin.x = x
+            }
+            placedRects.append(candidate)
+            originByID[it.displayID] = candidate.origin
+            nextRightX = candidate.maxX
+            row0SpanMaxX = max(row0SpanMaxX, candidate.maxX)
+        }
+
+        var nextLeftX = mainRect.minX
+        for it in leftWing {
+            let y = (mainRect.minY + (mainRect.height - it.height) * 0.5).rounded()
+            var x = (nextLeftX - it.width).rounded()
+            var candidate = CGRect(x: x, y: y, width: it.width, height: it.height)
+            while let hit = placedRects.first(where: { rectsOverlap(candidate, $0) }) {
+                x = (hit.minX - it.width).rounded()
+                candidate.origin.x = x
+            }
+            placedRects.append(candidate)
+            originByID[it.displayID] = candidate.origin
+            nextLeftX = candidate.minX
+            row0SpanMinX = min(row0SpanMinX, candidate.minX)
+        }
+
+        // Helper to place a horizontal band of upper (-Y) or lower (+Y) rows edge-to-edge while
+        // guaranteeing continuous horizontal border contact with the supporting band and zero overlap
+        // with every physical and previously placed virtual display.
+        func placeStackedBand(_ rows: [[Item]], above: Bool) {
+            var supportMinX = row0SpanMinX
+            var supportMaxX = row0SpanMaxX
+            var supportAnchorY = above ? mainRect.minY : mainRect.maxY
+
+            for row in rows where !row.isEmpty {
+                let rowW = row.reduce(CGFloat(0)) { $0 + $1.width }
+                let meanAz = row.reduce(0.0) { $0 + $1.azDeg } / Double(row.count)
+                let desiredCenterX = mainRect.midX + CGFloat(meanAz / 35.0) * (mainRect.width * 0.75)
+                var startX = (desiredCenterX - rowW * 0.5).rounded()
+
+                // Clamp startX so this row always overlaps the supporting band horizontally by >= minTouch px.
+                let supportW = max(0, supportMaxX - supportMinX)
+                let minTouch = min(64, min(rowW, supportW) * 0.5)
+                if supportW > 0 {
+                    let minAllowedX = (supportMinX - rowW + minTouch).rounded()
+                    let maxAllowedX = (supportMaxX - minTouch).rounded()
+                    if minAllowedX <= maxAllowedX {
+                        startX = min(max(startX, minAllowedX), maxAllowedX)
+                    } else {
+                        startX = (supportMinX + (supportW - rowW) * 0.5).rounded()
+                    }
+                }
+                let rowMinX = startX
+                let rowMaxX = startX + rowW
+
+                // Compute X offsets of displays packed flush edge-to-edge across the row.
+                var xOffsets: [CGFloat] = []
+                xOffsets.reserveCapacity(row.count)
+                var curX = startX
+                for it in row {
+                    xOffsets.append(curX)
+                    curX += it.width
+                }
+
+                // Snap edge vertically flush against the outermost horizontally-overlapping placed display.
+                let overlappingX = placedRects.filter { $0.minX < rowMaxX && $0.maxX > rowMinX }
+                var edgeY: CGFloat
+                if above {
+                    edgeY = (overlappingX.map(\.minY).min() ?? supportAnchorY).rounded()
+                    // Lift if any taller obstacle intersects any display in this row.
+                    var changed = true
+                    while changed {
+                        changed = false
+                        for (idx, it) in row.enumerated() {
+                            let cand = CGRect(x: xOffsets[idx], y: (edgeY - it.height).rounded(),
+                                              width: it.width, height: it.height)
+                            if let hit = placedRects.first(where: { rectsOverlap(cand, $0) }) {
+                                edgeY = min(edgeY, hit.minY.rounded())
+                                changed = true
+                                break
+                            }
+                        }
+                    }
+                    var nextSupportY = edgeY
+                    for (idx, it) in row.enumerated() {
+                        let rect = CGRect(x: xOffsets[idx], y: (edgeY - it.height).rounded(),
+                                          width: it.width, height: it.height)
+                        placedRects.append(rect)
+                        originByID[it.displayID] = rect.origin
+                        nextSupportY = min(nextSupportY, rect.minY)
+                    }
+                    supportAnchorY = nextSupportY
+                } else {
+                    edgeY = (overlappingX.map(\.maxY).max() ?? supportAnchorY).rounded()
+                    var changed = true
+                    while changed {
+                        changed = false
+                        for (idx, it) in row.enumerated() {
+                            let cand = CGRect(x: xOffsets[idx], y: edgeY.rounded(),
+                                              width: it.width, height: it.height)
+                            if let hit = placedRects.first(where: { rectsOverlap(cand, $0) }) {
+                                edgeY = max(edgeY, hit.maxY.rounded())
+                                changed = true
+                                break
+                            }
+                        }
+                    }
+                    var nextSupportY = edgeY
+                    for (idx, it) in row.enumerated() {
+                        let rect = CGRect(x: xOffsets[idx], y: edgeY.rounded(),
+                                          width: it.width, height: it.height)
+                        placedRects.append(rect)
+                        originByID[it.displayID] = rect.origin
+                        nextSupportY = max(nextSupportY, rect.maxY)
+                    }
+                    supportAnchorY = nextSupportY
+                }
+
+                supportMinX = rowMinX
+                supportMaxX = rowMaxX
+            }
+        }
+
+        placeStackedBand(upperRows, above: true)
+        placeStackedBand(lowerRows, above: false)
+
+        return validDisplays.sorted { $0.screenIndex < $1.screenIndex }.compactMap { d in
+            guard let pt = originByID[d.displayID] else { return nil }
+            return (displayID: d.displayID, origin: pt)
+        }
+    }
+
+    /// Sets or clears the last client directional arrangement so topology changes (e.g. recreating
+    /// displays on preset switch or reconnect) can re-apply it when the active screen indices match.
+    public func setStoredArrangement(_ directions: [ScreenDirection]?) {
+        lock.withLock {
+            if let dirs = directions, !dirs.isEmpty {
+                lastDirections = dirs
+            } else {
+                lastDirections = nil
+            }
+        }
+    }
+
+    /// Clears any stored directional arrangement (e.g. on host stop or when a different client connects).
+    public func clearStoredArrangement() {
+        setStoredArrangement(nil)
+    }
+
+    /// Rearranges active virtual displays in macOS to match headset-reported VR centre directions
+    /// (protocol v1.2 `SCREEN_ARRANGE`), snapping touching edges and avoiding all physical displays.
+    @discardableResult
+    public func rearrangeDisplays(directions: [ScreenDirection],
+                                  relativeTo mainDisplayID: CGDirectDisplayID) -> Bool {
+        var allEntries: [ManagedDisplay] = lock.withLock {
+            lastDirections = directions.isEmpty ? nil : directions
+            return managed.values.sorted { $0.slot.screenIndex < $1.slot.screenIndex }
+        }
+        guard !allEntries.isEmpty else { return true }
+
+        let mainBounds = backend.displayBounds(mainDisplayID)
+        guard mainBounds.width > 0 && mainBounds.height > 0 else { return false }
+
+        let virtualIDs = Set(allEntries.map(\.slot.displayID))
+        var existingPhysicalBounds: [CGRect] = [mainBounds]
+        for activeID in backend.activeDisplayIDs() where !virtualIDs.contains(activeID) && activeID != mainDisplayID {
+            let b = backend.displayBounds(activeID)
+            if b.width > 0 && b.height > 0 {
+                existingPhysicalBounds.append(b)
+            }
+        }
+        // Refresh latest display sizes in case the user changed scaling on a virtual display.
+        for i in allEntries.indices {
+            let live = backend.displayBounds(allEntries[i].slot.displayID)
+            if live.width > 0 && live.height > 0 {
+                allEntries[i].slot.bounds.size = live.size
+            }
+        }
+
+        let inputs = allEntries.map { ($0.slot.screenIndex, $0.slot.displayID, $0.slot.bounds.size) }
+        let origins = Self.computeDirectionalArrangement(
+            mainBounds: mainBounds,
+            existingDisplayBounds: existingPhysicalBounds,
+            displays: inputs,
+            directions: directions
+        )
+        guard backend.configureOrigins(origins) else {
+            DreamaLog.warning("depth3d: CGConfigureDisplayOrigin failed for directional rearrange", category: "display")
+            return false
+        }
+        lock.withLock {
+            for item in origins {
+                for (idx, var current) in managed where current.slot.displayID == item.displayID {
+                    current.slot.bounds.origin = item.origin
+                    managed[idx] = current
+                }
+            }
+        }
+        DreamaLog.info("depth3d: rearranged \(origins.count) virtual display(s) from \(directions.count) VR direction(s)",
+                       category: "display")
+        return true
+    }
+
     /// Creates up to `count` (`u8`) virtual displays arranged around `mainDisplayID` from scratch.
     /// Existing virtual displays are destroyed first. If the API is unavailable or creation fails for a
     /// screen, stops immediately and keeps the displays that succeeded so primary streaming is unaffected.
@@ -478,12 +837,13 @@ public final class VirtualDisplayManager: @unchecked Sendable {
             return []
         }
 
-        // If any existing display uses a different preset, recreate cleanly.
+        // If any existing display uses a different preset, recreate cleanly while retaining any
+        // stored directional arrangement so the recreated displays re-apply it if indices still match.
         let presetMismatch: Bool = lock.withLock {
             managed.values.contains { $0.slot.preset != preset }
         }
         if presetMismatch {
-            destroyAllDisplays()
+            destroyAllDisplays(clearArrangement: false)
         }
 
         // Remove surplus displays (> wanted) and update termination callbacks on retained displays.
@@ -569,11 +929,27 @@ public final class VirtualDisplayManager: @unchecked Sendable {
                     }
                 }
                 let inputs = allEntries.map { ($0.slot.screenIndex, $0.slot.displayID, $0.slot.bounds.size) }
-                let origins = Self.computeArrangement(
-                    mainBounds: mainBounds,
-                    existingDisplayBounds: existingPhysicalBounds,
-                    displays: inputs
-                )
+                let storedDirs: [ScreenDirection]? = lock.withLock { lastDirections }
+                let activeIndices = Set(allEntries.map(\.slot.screenIndex))
+                let matchingDirections: [ScreenDirection]? = storedDirs.flatMap { dirs in
+                    let dirIndices = Set(dirs.compactMap { $0.screenIndex > 0 ? $0.screenIndex : nil })
+                    return (!dirIndices.isEmpty && activeIndices.isSubset(of: dirIndices)) ? dirs : nil
+                }
+                let origins: [(displayID: CGDirectDisplayID, origin: CGPoint)]
+                if let dirs = matchingDirections {
+                    origins = Self.computeDirectionalArrangement(
+                        mainBounds: mainBounds,
+                        existingDisplayBounds: existingPhysicalBounds,
+                        displays: inputs,
+                        directions: dirs
+                    )
+                } else {
+                    origins = Self.computeArrangement(
+                        mainBounds: mainBounds,
+                        existingDisplayBounds: existingPhysicalBounds,
+                        displays: inputs
+                    )
+                }
                 if backend.configureOrigins(origins) {
                     for i in allEntries.indices {
                         if let placed = origins.first(where: { $0.displayID == allEntries[i].slot.displayID }) {
@@ -640,11 +1016,14 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     /// Destroys all managed virtual displays and clears the crash-recovery marker.
-    public func destroyAllDisplays() {
+    public func destroyAllDisplays(clearArrangement: Bool = true) {
         let handles: [VirtualDisplayHandle] = lock.withLock {
             let h = managed.values.map(\.handle)
             managed.removeAll()
             lastMainDisplayID = 0
+            if clearArrangement {
+                lastDirections = nil
+            }
             return h
         }
         for h in handles {

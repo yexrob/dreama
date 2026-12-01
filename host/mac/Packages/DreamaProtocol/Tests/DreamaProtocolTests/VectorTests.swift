@@ -204,6 +204,48 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(try ControlMessage.decode(type: ControlType.streamStarted, payload: payload),
                        .streamStarted(started))
     }
+
+    func testV12ScreenArrangeVectors() throws {
+        XCTAssertEqual(DreamaConstants.protocolMinorVersion, 2)
+        XCTAssertEqual(ClientCaps.screenArrange, 1 << 10)
+        XCTAssertEqual(HostCaps.screenArrange, 1 << 12)
+
+        // HELLO_ACK v1.2 (hostCaps = 0x0000183f = v1.1 + screenArrange, minorVersion = 2)
+        let ack = ControlMessage.helloAck(HelloAck(
+            version: 1, hostCaps: 0x0000_183f, paired: true, minorVersion: 2,
+            hostId: "h1", hostName: "Mac", hostVersion: "1.2", maxExtraScreens: 14
+        ))
+        let ackExpected = hex("""
+            00 00 00 1e 02
+            44 52 4d 48 00 01 00 00 18 3f 01 02
+            00 02 68 31 00 03 4d 61 63 00 03 31 2e 32
+            00 01 0e
+            """)
+        XCTAssertEqual(ack.encoded(), ackExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.helloAck, payload: ack.payload()), ack)
+
+        // SCREEN_ARRANGE (0x18): 2 entries
+        let arrange = ControlMessage.screenArrange(ScreenArrange(entries: [
+            ScreenArrangeEntry(screenIndex: 1, azCentiDeg: 3500, elCentiDeg: 0),
+            ScreenArrangeEntry(screenIndex: 2, azCentiDeg: -2850, elCentiDeg: 1525),
+        ]))
+        let arrangeExpected = hex("00 00 00 0c 18 02 01 0d ac 00 00 02 f4 de 05 f5")
+        XCTAssertEqual(arrange.encoded(), arrangeExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenArrange, payload: arrange.payload()), arrange)
+
+        // SCREEN_ARRANGE (0x18): empty reset
+        let reset = ControlMessage.screenArrange(ScreenArrange(entries: []))
+        let resetExpected = hex("00 00 00 02 18 00")
+        XCTAssertEqual(reset.encoded(), resetExpected)
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenArrange, payload: reset.payload()), reset)
+
+        // Truncated entry list must throw; trailing bytes are ignored
+        XCTAssertThrowsError(try ControlMessage.decode(type: ControlType.screenArrange,
+                                                       payload: hex("02 01 0d ac 00 00")))
+        XCTAssertEqual(try ControlMessage.decode(type: ControlType.screenArrange,
+                                                 payload: arrange.payload() + Data([0xaa, 0xbb])),
+                       arrange)
+    }
 }
 
 /// Raw DEFLATE (RFC 1951) decoding with the Compression framework (COMPRESSION_ZLIB is raw deflate).

@@ -46,6 +46,7 @@ data class DreamaHostUiState(
     val paletteOnRightHand: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
     val multiScreenCount: Int = DreamaHostPaletteStore.DEFAULT_MULTI_SCREEN_COUNT,
     val extraScreenFps: Int = DreamaHostPaletteStore.DEFAULT_EXTRA_SCREEN_FPS,
+    val extraScreenPlacements: Map<Int, ExtraScreenPlacement> = emptyMap(),
 ) {
     /** Native `ENV_CELL_*` index for this state's environment & room choice. */
     fun envCell(): Int = when (environment) {
@@ -87,6 +88,39 @@ data class DreamaHostUiState(
     )
 }
 
+/**
+ * Persisted world-locked placement for one Dreama Host extra virtual screen (`screenIndex >= 1`),
+ * stored in the exact same reference frame and pose format (`ScreenReadout.formatSavedPose`) as
+ * primary's saved pose.
+ */
+data class ExtraScreenPlacement(
+    val screenIndex: Int,
+    val pose: FloatArray,
+    val hasExplicitPitch: Boolean = false,
+    val faceRef: FloatArray? = null,
+    val nominalWidthM: Float = 0f,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ExtraScreenPlacement) return false
+        return screenIndex == other.screenIndex &&
+            pose.contentEquals(other.pose) &&
+            hasExplicitPitch == other.hasExplicitPitch &&
+            ((faceRef == null && other.faceRef == null) ||
+                (faceRef != null && other.faceRef != null && faceRef.contentEquals(other.faceRef))) &&
+            nominalWidthM == other.nominalWidthM
+    }
+
+    override fun hashCode(): Int {
+        var result = screenIndex
+        result = 31 * result + pose.contentHashCode()
+        result = 31 * result + hasExplicitPitch.hashCode()
+        result = 31 * result + (faceRef?.contentHashCode() ?: 0)
+        result = 31 * result + nominalWidthM.hashCode()
+        return result
+    }
+}
+
 object DreamaHostPaletteStore {
     const val DEFAULT_CONVERGENCE_PCT = 50
     const val DEFAULT_MULTI_SCREEN_COUNT = 1
@@ -114,6 +148,9 @@ object DreamaHostPaletteStore {
     const val KEY_PICTURE_SATURATION = "vr_dreama_host_picture_saturation"
     const val KEY_MULTI_SCREEN_COUNT = "vr_dreama_host_multi_screen_count"
     const val KEY_EXTRA_SCREEN_FPS = "vr_dreama_host_extra_screen_fps"
+    const val KEY_EXTRA_SCREEN_POSE_INDICES = "vr_dreama_host_extra_screen_pose_indices"
+    const val KEY_EXTRA_SCREEN_POSE_PREFIX = "vr_dreama_host_extra_screen_pose_"
+    const val KEY_EXTRA_SCREEN_NOMINAL_PREFIX = "vr_dreama_host_extra_screen_nominal_mm_"
 
     /**
      * Effective maximum total screens (primary + extra virtual screens) allowed by the
@@ -259,6 +296,7 @@ object DreamaHostPaletteStore {
             paletteOnRightHand = rightHand,
             multiScreenCount = multiScreenCount,
             extraScreenFps = extraScreenFps,
+            extraScreenPlacements = readExtraScreenPlacements(store),
         )
     }
 
@@ -343,5 +381,179 @@ object DreamaHostPaletteStore {
     @JvmStatic
     fun savePassthroughWindow(store: PrefsStore, config: PassthroughWindowConfig) {
         PassthroughWindowStore.save(store, XrShared.SESSION_KIND_DREAMA_HOST, config)
+    }
+
+    /**
+     * Reads all persisted per-screen placements keyed by `screenIndex` (`1..255`), including
+     * placements for screen indices above the current [DreamaHostUiState.multiScreenCount] so
+     * shrinking and growing back restores them seamlessly.
+     */
+    @JvmStatic
+    fun readExtraScreenPlacements(store: PrefsStore): Map<Int, ExtraScreenPlacement> {
+        val rawIndices = store.getString(KEY_EXTRA_SCREEN_POSE_INDICES, null) ?: return emptyMap()
+        if (rawIndices.isBlank()) return emptyMap()
+        val result = LinkedHashMap<Int, ExtraScreenPlacement>()
+        for (token in rawIndices.split(',')) {
+            val idx = token.trim().toIntOrNull() ?: continue
+            if (idx !in 1..255) continue
+            val saved = store.getString(KEY_EXTRA_SCREEN_POSE_PREFIX + idx, null) ?: continue
+            val pose = FloatArray(XrShared.POSE_VALUES)
+            val explicitPitch = BooleanArray(1)
+            val faceRefOut = FloatArray(XrShared.FACE_REF_VALUES + 1)
+            if (!ScreenReadout.parseSavedPose(saved, pose, explicitPitch, faceRefOut, null)) {
+                continue
+            }
+            if (!pose.all { it.isFinite() } || pose[7] <= 0f) continue
+            val faceRef = if (faceRefOut[XrShared.FACE_REF_VALUES] != 0f) {
+                faceRefOut.copyOf(XrShared.FACE_REF_VALUES)
+            } else {
+                null
+            }
+            val nominalMm = store.getInt(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx, 0).coerceAtLeast(0)
+            result[idx] = ExtraScreenPlacement(
+                screenIndex = idx,
+                pose = pose,
+                hasExplicitPitch = explicitPitch[0],
+                faceRef = faceRef,
+                nominalWidthM = nominalMm / 1000f,
+            )
+        }
+        return result
+    }
+
+    /**
+     * Synchronizes persisted per-screen placements with the authoritative native [placements]
+     * snapshot for the active screens (`1 until currentScreenCount`).
+     *
+     * - Every valid entry in [placements] is written/updated.
+     * - Any previously stored entry whose `screenIndex` is `< currentScreenCount` and is no longer
+     *   in [placements] (e.g. undone via B or focus loss) is explicitly removed.
+     * - Any previously stored entry whose `screenIndex >= currentScreenCount` (screens temporarily
+     *   gone after shrinking the screen count) is preserved intact so growing the count back
+     *   restores it, until [clearExtraScreenPlacements] is called.
+     */
+    @JvmStatic
+    fun saveExtraScreenPlacements(
+        store: PrefsStore,
+        placements: Map<Int, ExtraScreenPlacement>,
+        currentScreenCount: Int,
+    ) {
+        val activeLimit = currentScreenCount.coerceAtLeast(1)
+        store.batch { b ->
+            writeExtraScreenPlacementsLocked(store, b, placements, activeLimit)
+        }
+    }
+
+    /** Clears every stored per-screen placement (called on 「重新排列」). */
+    @JvmStatic
+    fun clearExtraScreenPlacements(store: PrefsStore) {
+        val existingIndices = parseIndexSet(store.getString(KEY_EXTRA_SCREEN_POSE_INDICES, null))
+        store.batch { b ->
+            for (idx in existingIndices) {
+                b.remove(KEY_EXTRA_SCREEN_POSE_PREFIX + idx)
+                b.remove(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx)
+            }
+            b.remove(KEY_EXTRA_SCREEN_POSE_INDICES)
+        }
+    }
+
+    /**
+     * Parses the flat float array returned by `XrRenderer.nativeGetExtraScreenPlacements`
+     * (`count * XrShared.EXTRA_POSE_FLOATS`) into a map keyed by `screenIndex`.
+     */
+    @JvmStatic
+    fun parseNativeExtraScreenPlacements(
+        rawEntries: FloatArray,
+        count: Int,
+    ): Map<Int, ExtraScreenPlacement> {
+        val stride = XrShared.EXTRA_POSE_FLOATS
+        val limit = minOf(count, rawEntries.size / stride)
+        if (limit <= 0) return emptyMap()
+        val out = LinkedHashMap<Int, ExtraScreenPlacement>(limit)
+        for (i in 0 until limit) {
+            val base = i * stride
+            val idx = rawEntries[base].roundToInt()
+            if (idx !in 1..255) continue
+            val hasExplicitPitch = rawEntries[base + 1] != 0f
+            val pose = FloatArray(XrShared.POSE_VALUES) { k -> rawEntries[base + 2 + k] }
+            if (!pose.all { it.isFinite() } || pose[7] <= 0f) continue
+            val frX = rawEntries[base + 12]
+            val frY = rawEntries[base + 13]
+            val frZ = rawEntries[base + 14]
+            val faceRef = if (frX.isFinite() && frY.isFinite() && frZ.isFinite()) {
+                floatArrayOf(frX, frY, frZ)
+            } else {
+                null
+            }
+            val nominalW = rawEntries[base + 15].let { if (it.isFinite() && it > 0f) it else 0f }
+            out[idx] = ExtraScreenPlacement(
+                screenIndex = idx,
+                pose = pose,
+                hasExplicitPitch = hasExplicitPitch,
+                faceRef = faceRef,
+                nominalWidthM = nominalW,
+            )
+        }
+        return out
+    }
+
+    private fun writeExtraScreenPlacementsLocked(
+        reader: PrefsStore,
+        writer: PrefsStore,
+        placements: Map<Int, ExtraScreenPlacement>,
+        currentScreenCount: Int,
+    ) {
+        val existing = parseIndexSet(reader.getString(KEY_EXTRA_SCREEN_POSE_INDICES, null))
+        val validIncoming = LinkedHashMap<Int, ExtraScreenPlacement>(placements.size)
+        for ((keyIdx, entry) in placements) {
+            val idx = entry.screenIndex.takeIf { it in 1..255 } ?: keyIdx
+            if (idx !in 1..255) continue
+            if (entry.pose.size < XrShared.POSE_VALUES || !entry.pose.all { it.isFinite() } || entry.pose[7] <= 0f) {
+                continue
+            }
+            validIncoming[idx] = entry
+        }
+
+        val indices = LinkedHashSet<Int>()
+        for (idx in existing) {
+            if (idx < currentScreenCount && !validIncoming.containsKey(idx)) {
+                writer.remove(KEY_EXTRA_SCREEN_POSE_PREFIX + idx)
+                writer.remove(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx)
+            } else {
+                indices.add(idx)
+            }
+        }
+
+        for ((idx, entry) in validIncoming) {
+            val fr = entry.faceRef?.takeIf { it.size >= XrShared.FACE_REF_VALUES && it.all(Float::isFinite) }
+            val serialized = ScreenReadout.formatSavedPose(
+                entry.pose, 0, entry.hasExplicitPitch, fr, 0,
+            )
+            writer.putString(KEY_EXTRA_SCREEN_POSE_PREFIX + idx, serialized)
+            val nominalMm = if (entry.nominalWidthM.isFinite() && entry.nominalWidthM > 0f) {
+                (entry.nominalWidthM * 1000f).roundToInt().coerceAtLeast(0)
+            } else {
+                0
+            }
+            writer.putInt(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx, nominalMm)
+            indices.add(idx)
+        }
+
+        val sorted = indices.filter { it in 1..255 }.sorted()
+        if (sorted.isEmpty()) {
+            writer.remove(KEY_EXTRA_SCREEN_POSE_INDICES)
+        } else {
+            writer.putString(KEY_EXTRA_SCREEN_POSE_INDICES, sorted.joinToString(","))
+        }
+    }
+
+    private fun parseIndexSet(raw: String?): Set<Int> {
+        if (raw.isNullOrBlank()) return emptySet()
+        val out = LinkedHashSet<Int>()
+        for (token in raw.split(',')) {
+            val idx = token.trim().toIntOrNull() ?: continue
+            if (idx in 1..255) out.add(idx)
+        }
+        return out
     }
 }

@@ -2050,6 +2050,19 @@ typedef struct XrCtx {
     DragRamp grabRamp;
     int roomScreenUnsaved;
     int poseDirty;
+    // Dreama Host multi-screen independent placement state:
+    // activeScreenId (0 = primary, >= 1 = extra screen) owns active grab, stick adjust,
+    // glide, and screenLevel settle (strictly one screen at a time).
+    XrMultiScreenPlacementStore extraPlacements;
+    int activeScreenId;
+    int hoverHandleScreen;
+    int adjustSnapWasPlaced;
+    int extraPosesDirty;
+    int arrangeDirty;
+    int barScreenShown;
+    int barStateShown;
+    unsigned char* hostAtlasBuf;
+    int hostBarReady;
 
     // depth3d G1: local-playback screen manipulation, continuous curvature & UI haptics
     int triggerScreenAdjustOn;

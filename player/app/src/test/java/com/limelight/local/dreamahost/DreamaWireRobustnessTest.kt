@@ -32,6 +32,12 @@ class DreamaWireRobustnessTest {
         ControlMessage.ScreenStatus(2, ControlMessage.ScreenStatus.STATE_UNAVAILABLE,
             ControlMessage.ScreenStatus.REASON_DISPLAY_REMOVED),
         ControlMessage.RequestKeyframeScreen(41, 7, 1),
+        ControlMessage.ScreenArrange(
+            listOf(
+                ScreenArrangeEntry(1, 3500, 0),
+                ScreenArrangeEntry(2, -2850, 1525),
+            ),
+        ),
         ControlMessage.Ping(1, 2),
         ControlMessage.Pong(1, 2, 3, 4),
         ControlMessage.Status(0x1F, 20000, 600, 300, 42, 180),

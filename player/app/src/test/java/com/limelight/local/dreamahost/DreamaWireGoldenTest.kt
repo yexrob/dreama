@@ -3,8 +3,10 @@ package com.limelight.local.dreamahost
 import com.limelight.local.dreamahost.DreamaTestSupport.bytes
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Every test vector in docs/specs/dreama-host-protocol.md ("测试向量"), byte for byte. */
@@ -244,5 +246,61 @@ class DreamaWireGoldenTest {
         assertEquals(1L, fragDec.frameId)
         assertEquals(0x05, fragDec.frameFlags)
         assertArrayEquals(fragData, fragDec.data.copyOfRange(fragDec.dataOffset, fragDec.dataOffset + fragDec.dataLength))
+    }
+
+    @Test
+    fun v12ScreenArrangeWireVectors() {
+        // Capability bits & minorVersion
+        assertEquals(2, DreamaProtocol.MINOR_VERSION)
+        assertEquals(1L shl 10, DreamaCaps.bit(DreamaCaps.CLIENT_SCREEN_ARRANGE))
+        assertEquals(1L shl 12, DreamaCaps.bit(DreamaCaps.HOST_SCREEN_ARRANGE))
+        assertTrue(DreamaCaps.has(DecoderSupport.ALL.clientCaps(), DreamaCaps.CLIENT_SCREEN_ARRANGE))
+        assertFalse(DreamaCaps.has(DecoderSupport.ALL.clientCaps(multiScreen = false), DreamaCaps.CLIENT_SCREEN_ARRANGE))
+
+        // HELLO_ACK v1.2 (hostCaps = 0x0000183f = multiScreen | screenArrange | v1.0 base,
+        // minorVersion = 2, hostId = "h1", hostName = "Mac", hostVersion = "1.2", extLen = 1, maxExtra = 14)
+        val ackExpected = bytes(
+            "00 00 00 1e 02 " +
+                "44 52 4d 48 00 01 00 00 18 3f 01 02 " +
+                "00 02 68 31 00 03 4d 61 63 00 03 31 2e 32 " +
+                "00 01 0e"
+        )
+        val ackMsg = ControlMessage.HelloAck(
+            version = 1, hostCaps = 0x0000183fL, paired = true,
+            hostId = "h1", hostName = "Mac", hostVersion = "1.2",
+            minorVersion = 2, maxExtraScreens = 14,
+        )
+        assertArrayEquals(ackExpected, ControlCodec.frame(ackMsg))
+        assertEquals(ackMsg, ControlFrameDecoder().feed(ackExpected).single())
+
+        // SCREEN_ARRANGE (0x18): 2 entries:
+        //   screen 1: az = +35.00 deg (+3500 = 0x0dac), el = 0.00 deg (0 = 0x0000)
+        //   screen 2: az = -28.50 deg (-2850 = 0xf4de), el = +15.25 deg (+1525 = 0x05f5)
+        val arrExpected = bytes("00 00 00 0c 18 02 01 0d ac 00 00 02 f4 de 05 f5")
+        val arrMsg = ControlMessage.ScreenArrange(
+            listOf(
+                ScreenArrangeEntry(screenIndex = 1, azCentiDeg = 3500, elCentiDeg = 0),
+                ScreenArrangeEntry(screenIndex = 2, azCentiDeg = -2850, elCentiDeg = 1525),
+            ),
+        )
+        assertArrayEquals(arrExpected, ControlCodec.frame(arrMsg))
+        assertEquals(arrMsg, ControlFrameDecoder().feed(arrExpected).single())
+
+        // SCREEN_ARRANGE (0x18): empty reset (count = 0)
+        val resetExpected = bytes("00 00 00 02 18 00")
+        val resetMsg = ControlMessage.ScreenArrange(emptyList())
+        assertArrayEquals(resetExpected, ControlCodec.frame(resetMsg))
+        assertEquals(resetMsg, ControlFrameDecoder().feed(resetExpected).single())
+
+        // Trailing bytes ignored; truncated entry list rejected
+        val arrWithTrail = bytes("00 00 00 0e 18 02 01 0d ac 00 00 02 f4 de 05 f5 aa bb")
+        assertEquals(arrMsg, ControlFrameDecoder().feed(arrWithTrail).single())
+        var threw = false
+        try {
+            ControlCodec.decode(ControlType.SCREEN_ARRANGE, bytes("02 01 0d ac 00 00"), 0, 6)
+        } catch (_: ProtocolException) {
+            threw = true
+        }
+        assertTrue("truncated SCREEN_ARRANGE must throw ProtocolException", threw)
     }
 }

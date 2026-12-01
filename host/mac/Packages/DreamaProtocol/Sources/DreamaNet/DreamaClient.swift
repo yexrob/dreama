@@ -576,6 +576,13 @@ public final class DreamaClient: @unchecked Sendable {
         }
     }
 
+    /// Sends a v1.2 `SCREEN_ARRANGE` directional placement update to the Mac.
+    public func sendScreenArrange(_ arrange: ScreenArrange) {
+        queue.async { [self] in
+            conn?.send(.screenArrange(arrange))
+        }
+    }
+
     private func handleStreamStarted(_ s: StreamStarted) {
         guard let cont = startCont else { return }
         startCont = nil

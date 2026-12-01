@@ -182,4 +182,172 @@ class DreamaHostPaletteStoreTest {
         assertEquals(16, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 255, 15))
         assertEquals(9, DreamaHostPaletteStore.effectiveMaxTotalScreens(true, 12, 8))
     }
+
+    @Test
+    fun extraScreenPlacementsPersistRoundTripAndSurviveCountShrinkAndGrow() {
+        val store = MapPrefsStore()
+        val pose1 = floatArrayOf(1.6f, 0.2f, -2.5f, 0f, -0.25881904f, 0f, 0.9659258f, 2.2f, 0f, 0f)
+        val pose2 = floatArrayOf(-1.8f, 0.5f, -2.9f, 0f, 0.25881904f, 0f, 0.9659258f, 2.5f, 3.1f, 0.4f)
+        val pose3 = floatArrayOf(0.0f, 1.3f, -3.2f, 0.1f, 0f, 0f, 0.9949874f, 2.8f, 0f, 0f)
+        val faceRef2 = floatArrayOf(0.05f, 0.12f, -0.04f)
+
+        val pl1 = ExtraScreenPlacement(
+            screenIndex = 1,
+            pose = pose1,
+            hasExplicitPitch = false,
+            faceRef = floatArrayOf(0f, 0f, 0f),
+            nominalWidthM = 2.2f,
+        )
+        val pl2 = ExtraScreenPlacement(
+            screenIndex = 2,
+            pose = pose2,
+            hasExplicitPitch = true,
+            faceRef = faceRef2,
+            nominalWidthM = 2.65f,
+        )
+        val pl3 = ExtraScreenPlacement(
+            screenIndex = 3,
+            pose = pose3,
+            hasExplicitPitch = false,
+            faceRef = null,
+            nominalWidthM = 2.8f,
+        )
+
+        val initial = DreamaHostPaletteStore.read(store)
+        DreamaHostPaletteStore.save(store, initial.copy(multiScreenCount = 4))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(1 to pl1, 2 to pl2, 3 to pl3),
+            currentScreenCount = 4,
+        )
+
+        val reloaded = DreamaHostPaletteStore.read(store)
+        assertEquals(4, reloaded.multiScreenCount)
+        assertEquals(setOf(1, 2, 3), reloaded.extraScreenPlacements.keys)
+        assertEquals(1.6f, reloaded.extraScreenPlacements[1]!!.pose[0], 1e-4f)
+        assertEquals(2.2f, reloaded.extraScreenPlacements[1]!!.pose[7], 1e-4f)
+        assertEquals(2.2f, reloaded.extraScreenPlacements[1]!!.nominalWidthM, 1e-3f)
+        assertTrue(reloaded.extraScreenPlacements[2]!!.hasExplicitPitch)
+        assertEquals(0.12f, reloaded.extraScreenPlacements[2]!!.faceRef!![1], 1e-4f)
+        assertEquals(2.65f, reloaded.extraScreenPlacements[2]!!.nominalWidthM, 1e-3f)
+        assertEquals(1.3f, reloaded.extraScreenPlacements[3]!!.pose[1], 1e-4f)
+
+        // Shrink count from 4 -> 2 (screens 2 and 3 are gone); their placements MUST be kept!
+        DreamaHostPaletteStore.save(
+            store,
+            reloaded.copy(multiScreenCount = 2, extraScreenPlacements = emptyMap()),
+        )
+        val shrunk = DreamaHostPaletteStore.read(store)
+        assertEquals(2, shrunk.multiScreenCount)
+        assertEquals(setOf(1, 2, 3), shrunk.extraScreenPlacements.keys)
+
+        // Update screen 1 while count is 2 -> screens 2 and 3 (>= 2) still preserved!
+        val movedPose1 = pose1.copyOf().also { it[0] = 2.1f; it[2] = -2.0f }
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(1 to pl1.copy(pose = movedPose1)),
+            currentScreenCount = 2,
+        )
+        // Grow count back to 4 -> screen 1 has new pose, screens 2 and 3 restore previous poses!
+        DreamaHostPaletteStore.save(store, shrunk.copy(multiScreenCount = 4))
+        val regrown = DreamaHostPaletteStore.read(store)
+        assertEquals(4, regrown.multiScreenCount)
+        assertEquals(setOf(1, 2, 3), regrown.extraScreenPlacements.keys)
+        assertEquals(2.1f, regrown.extraScreenPlacements[1]!!.pose[0], 1e-4f)
+        assertEquals(-1.8f, regrown.extraScreenPlacements[2]!!.pose[0], 1e-4f)
+        assertEquals(1.3f, regrown.extraScreenPlacements[3]!!.pose[1], 1e-4f)
+
+        // Clear all placements (「重新排列」) leaves multiScreenCount & other prefs intact
+        DreamaHostPaletteStore.clearExtraScreenPlacements(store)
+        val afterClear = DreamaHostPaletteStore.read(store)
+        assertEquals(4, afterClear.multiScreenCount)
+        assertTrue(afterClear.extraScreenPlacements.isEmpty())
+        assertFalse(store.contains(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING))
+        assertFalse(store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING))
+    }
+
+    @Test
+    fun undoExtraScreenPlacementRemovesStoredEntryWhilePreservingShrunkHiddenScreens() {
+        val store = MapPrefsStore()
+        val pose1 = floatArrayOf(1.6f, 0.2f, -2.5f, 0f, 0f, 0f, 1f, 2.2f, 0f, 0f)
+        val pose2 = floatArrayOf(-1.8f, 0.4f, -2.7f, 0f, 0f, 0f, 1f, 2.5f, 0f, 0f)
+        val pose3 = floatArrayOf(0.0f, 1.3f, -2.9f, 0f, 0f, 0f, 1f, 2.8f, 0f, 0f)
+        val pl1 = ExtraScreenPlacement(1, pose1, false, null, 2.2f)
+        val pl2 = ExtraScreenPlacement(2, pose2, true, floatArrayOf(0f, 0.1f, 0f), 2.5f)
+        val pl3 = ExtraScreenPlacement(3, pose3, false, null, 2.8f)
+
+        // Place screen 1 in a 2-screen session, then undo it (empty native placed set, count=2)
+        DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 2))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(store, mapOf(1 to pl1), currentScreenCount = 2)
+        assertEquals(setOf(1), DreamaHostPaletteStore.read(store).extraScreenPlacements.keys)
+
+        DreamaHostPaletteStore.saveExtraScreenPlacements(store, emptyMap(), currentScreenCount = 2)
+        val afterUndo = DreamaHostPaletteStore.read(store)
+        assertTrue("undone screen must return to auto on reload", afterUndo.extraScreenPlacements.isEmpty())
+
+        // Place screens 1, 2, 3 (count=4), shrink to count=2, then undo screen 1:
+        // screen 1 (< 2) MUST be removed, while hidden screens 2 and 3 (>= 2) MUST stay preserved.
+        DreamaHostPaletteStore.save(store, afterUndo.copy(multiScreenCount = 4))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(1 to pl1, 2 to pl2, 3 to pl3),
+            currentScreenCount = 4,
+        )
+        DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 2))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            emptyMap(),
+            currentScreenCount = 2,
+        )
+        val shrunkAfterUndo = DreamaHostPaletteStore.read(store)
+        assertFalse("active screen 1 must be unplaced after undo", shrunkAfterUndo.extraScreenPlacements.containsKey(1))
+        assertEquals("hidden screens >= 2 must be preserved across shrink", setOf(2, 3), shrunkAfterUndo.extraScreenPlacements.keys)
+
+        // Grow back to 4 -> screens 2 and 3 restore; screen 1 stays auto.
+        DreamaHostPaletteStore.save(store, shrunkAfterUndo.copy(multiScreenCount = 4))
+        val regrown = DreamaHostPaletteStore.read(store)
+        assertEquals(setOf(2, 3), regrown.extraScreenPlacements.keys)
+        assertEquals(-1.8f, regrown.extraScreenPlacements[2]!!.pose[0], 1e-4f)
+        assertEquals(1.3f, regrown.extraScreenPlacements[3]!!.pose[1], 1e-4f)
+
+        // Undo screen 2 while count=4 -> only screen 3 remains.
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(3 to pl3),
+            currentScreenCount = 4,
+        )
+        val afterSingleUndo = DreamaHostPaletteStore.read(store)
+        assertEquals(setOf(3), afterSingleUndo.extraScreenPlacements.keys)
+    }
+
+    @Test
+    fun parseNativeExtraScreenPlacementsHandlesValidAndMalformedEntries() {
+        val raw = FloatArray(XrShared.EXTRA_POSE_FLOATS * 3)
+        // Entry 0: valid screenIndex 2
+        val b0 = 0
+        raw[b0 + 0] = 2f
+        raw[b0 + 1] = 1f // hasExplicitPitch
+        raw[b0 + 2] = -1.4f; raw[b0 + 3] = 0.3f; raw[b0 + 4] = -2.8f
+        raw[b0 + 5] = 0f; raw[b0 + 6] = 0f; raw[b0 + 7] = 0f; raw[b0 + 8] = 1f
+        raw[b0 + 9] = 2.4f; raw[b0 + 10] = 0f; raw[b0 + 11] = 0f
+        raw[b0 + 12] = 0.1f; raw[b0 + 13] = 0.2f; raw[b0 + 14] = -0.3f
+        raw[b0 + 15] = 2.45f
+        // Entry 1: invalid screenIndex 0 (primary must be ignored)
+        val b1 = XrShared.EXTRA_POSE_FLOATS
+        raw[b1 + 0] = 0f
+        raw[b1 + 9] = 2.0f
+        // Entry 2: NaN width (must be rejected)
+        val b2 = XrShared.EXTRA_POSE_FLOATS * 2
+        raw[b2 + 0] = 3f
+        raw[b2 + 9] = Float.NaN
+
+        val parsed = DreamaHostPaletteStore.parseNativeExtraScreenPlacements(raw, 3)
+        assertEquals(setOf(2), parsed.keys)
+        val e = parsed[2]!!
+        assertTrue(e.hasExplicitPitch)
+        assertEquals(-1.4f, e.pose[0], 1e-5f)
+        assertEquals(2.4f, e.pose[7], 1e-5f)
+        assertEquals(0.2f, e.faceRef!![1], 1e-5f)
+        assertEquals(2.45f, e.nominalWidthM, 1e-5f)
+    }
 }

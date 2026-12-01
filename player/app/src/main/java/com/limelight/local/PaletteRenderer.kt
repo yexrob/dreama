@@ -545,8 +545,8 @@ class PaletteRenderer {
      * Dreama Host 屏幕 tab's multi-screen page (「多屏」):
      * - Row 0: 「多屏」 stepper (1..min(Mac max, headset limit)), or greyed with reason if unsupported
      * - Row 1: 「副屏帧率」 chips ([30 fps] [60 fps]), or greyed when multi-screen unavailable
-     * - Row 2: live status («正在添加屏幕…»), >3-screen smoothness soft hint, or runtime limit hint
-     * - Row 3: "‹ 返回"
+     * - Row 2: 「重新排列」 action pill (with inline 「确认重新排列」 | 「取消」 confirmation)
+     * - Row 3: "‹ 返回" + bottom status strip (applying / >3-screen smoothness hint / limit hint)
      */
     private fun drawTabScreenMultiScreen(c: PaletteController) {
         val s = c.strings
@@ -555,38 +555,133 @@ class PaletteRenderer {
         if (disabledReason != null) {
             drawDisabledRow(c, PaletteController.SCREEN_MULTI_COUNT_ROW, hs.rowMultiScreen, disabledReason)
             drawDisabledRow(c, PaletteController.SCREEN_MULTI_FPS_ROW, hs.rowExtraScreenFps, disabledReason)
-        } else {
-            val count = c.hostMultiScreenDisplayCount
-            val maxTotal = c.hostMultiScreenMaxTotal
-            val applyText = if (c.hostMultiScreenAdding) hs.multiScreenApplying else hs.multiScreenUpdating
-            drawStepperRow(
-                c = c,
-                row = PaletteController.SCREEN_MULTI_COUNT_ROW,
-                label = hs.rowMultiScreen,
-                valueLabel = c.formatMultiScreenCount(),
-                suffix = if (c.hostMultiScreenApplying) applyText else null,
-                suffixIsReason = false,
-                prevEnabled = count > 1,
-                nextEnabled = count < maxTotal,
-                changing = c.hostMultiScreenApplying,
-            )
-            drawChipsRow(
-                c = c,
-                row = PaletteController.SCREEN_MULTI_FPS_ROW,
-                label = hs.rowExtraScreenFps,
-                options = arrayOf(hs.multiScreenFps30, hs.multiScreenFps60),
-                selected = if (c.hostExtraScreenFps >= DreamaHostPaletteStore.EXTRA_SCREEN_FPS_HIGH) 1 else 0,
-                enabled = true,
-            )
-            val infoText = when {
-                c.hostMultiScreenApplying -> applyText
-                c.hostMultiScreenShowSoftHint -> hs.multiScreenSoftHint
-                else -> c.formatMultiScreenLimitHint()
-            }
-            val highlight = c.hostMultiScreenApplying || c.hostMultiScreenShowSoftHint
-            drawInfoRow(PaletteController.SCREEN_MULTI_INFO_ROW, infoText, primary = highlight)
+            drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+            return
         }
-        drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+        val count = c.hostMultiScreenDisplayCount
+        val maxTotal = c.hostMultiScreenMaxTotal
+        val applyText = if (c.hostMultiScreenAdding) hs.multiScreenApplying else hs.multiScreenUpdating
+        drawStepperRow(
+            c = c,
+            row = PaletteController.SCREEN_MULTI_COUNT_ROW,
+            label = hs.rowMultiScreen,
+            valueLabel = c.formatMultiScreenCount(),
+            suffix = if (c.hostMultiScreenApplying) applyText else null,
+            suffixIsReason = false,
+            prevEnabled = count > 1,
+            nextEnabled = count < maxTotal,
+            changing = c.hostMultiScreenApplying,
+        )
+        drawChipsRow(
+            c = c,
+            row = PaletteController.SCREEN_MULTI_FPS_ROW,
+            label = hs.rowExtraScreenFps,
+            options = arrayOf(hs.multiScreenFps30, hs.multiScreenFps60),
+            selected = if (c.hostExtraScreenFps >= DreamaHostPaletteStore.EXTRA_SCREEN_FPS_HIGH) 1 else 0,
+            enabled = true,
+        )
+        drawMultiScreenRearrangeRow(c, PaletteController.SCREEN_MULTI_REARRANGE_ROW)
+        val infoText = when {
+            c.hostMultiScreenApplying -> applyText
+            c.hostMultiScreenShowSoftHint -> hs.multiScreenSoftHint
+            else -> c.formatMultiScreenLimitHint()
+        }
+        val highlight = c.hostMultiScreenApplying || c.hostMultiScreenShowSoftHint
+        drawNavRowWithStatusFooter(
+            c = c,
+            row = 3,
+            text = s.danmakuBack,
+            forward = false,
+            enabled = true,
+            statusText = infoText,
+            statusHighlight = highlight,
+        )
+    }
+
+    /** Row 2 on 多屏 page: 「重新排列」 button, expanding into 「确认重新排列」 | 「取消」 inline. */
+    private fun drawMultiScreenRearrangeRow(c: PaletteController, row: Int) {
+        val hs = c.hostStrings
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val pillH = 88f
+        val pillY = ry + (rh - pillH) * 0.5f
+        val leftX = rx + 12f
+        val rightX = rx + rw - 12f
+        val enabled = c.hostMultiScreenCanRearrange
+        val hover = rowHover(c, row)
+
+        if (c.hostMultiScreenConfirmRearrange && enabled) {
+            val gap = 16f
+            val midX = (leftX + rightX) * 0.5f
+            val leftHot = hover != null && hover.splitSide <= 0
+            val rightHot = hover != null && hover.splitSide > 0
+
+            // Left pill: 「确认重新排列」 (warm amber highlight)
+            paint.style = Paint.Style.FILL
+            paint.color = if (leftHot) COLOR_AMBER else COLOR_AMBER_TINT
+            rect.set(leftX, pillY, midX - gap * 0.5f, pillY + pillH)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+            if (!leftHot) {
+                strokePaint.style = Paint.Style.STROKE
+                strokePaint.strokeWidth = 2f
+                strokePaint.color = COLOR_AMBER
+                canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, strokePaint)
+            }
+            textPaint.typeface = boldTypeface
+            textPaint.textSize = 30f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (leftHot) COLOR_ON_AMBER else COLOR_AMBER
+            canvas.drawText(
+                hs.multiScreenRearrangeConfirm,
+                (leftX + midX - gap * 0.5f) * 0.5f,
+                pillY + pillH * 0.5f + 10f,
+                textPaint,
+            )
+
+            // Right pill: 「取消」
+            paint.style = Paint.Style.FILL
+            paint.color = if (rightHot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+            rect.set(midX + gap * 0.5f, pillY, rightX, pillY + pillH)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 30f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (rightHot) COLOR_TEXT else COLOR_TEXT2
+            canvas.drawText(
+                hs.multiScreenRearrangeCancel,
+                (midX + gap * 0.5f + rightX) * 0.5f,
+                pillY + pillH * 0.5f + 10f,
+                textPaint,
+            )
+            return
+        }
+
+        val hot = enabled && hover != null
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            !enabled -> COLOR_CHIP_DISABLED_BG
+            hot -> COLOR_CHIP_HOVER_BG
+            else -> COLOR_CHIP_BG
+        }
+        rect.set(leftX, pillY, rightX, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        textPaint.typeface = if (hot) boldTypeface else regularTypeface
+        textPaint.textSize = 30f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = when {
+            !enabled -> COLOR_DISABLED
+            hot -> COLOR_TEXT
+            else -> COLOR_TEXT2
+        }
+        canvas.drawText(
+            hs.multiScreenRearrange,
+            (leftX + rightX) * 0.5f,
+            pillY + pillH * 0.5f + 10f,
+            textPaint,
+        )
     }
 
     /** The 「多屏 ›」 pill on the Dreama Host 屏幕 tab's first page footer. */
@@ -1925,6 +2020,7 @@ class PaletteRenderer {
         forward: Boolean,
         enabled: Boolean,
         statusText: String,
+        statusHighlight: Boolean = false,
     ) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
@@ -1953,10 +2049,10 @@ class PaletteRenderer {
         paint.color = COLOR_DIVIDER
         canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
 
-        textPaint.typeface = regularTypeface
+        textPaint.typeface = if (statusHighlight) boldTypeface else regularTypeface
         textPaint.textSize = 26f
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.color = COLOR_TEXT3
+        textPaint.color = if (statusHighlight) COLOR_AMBER else COLOR_TEXT3
         canvas.drawText(ellipsize(statusText, width - 72f), width * 0.5f, 748f, textPaint)
     }
 

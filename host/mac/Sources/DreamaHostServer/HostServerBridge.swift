@@ -172,6 +172,13 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         service.dropSecondaryScreen(status.screenIndex, reason: reason, generation: generation, notifyClient: false)
     }
 
+    public func server(_ s: DreamaServer, screenArrangeChanged arrange: ScreenArrange, generation: UInt64) {
+        let directions = arrange.entries.map {
+            ScreenDirection(screenIndex: $0.screenIndex, azCentiDeg: $0.azCentiDeg, elCentiDeg: $0.elCentiDeg)
+        }
+        service.updateScreenArrangement(directions, generation: generation)
+    }
+
     // MARK: Mapping
 
     private func streamingDeviceName() -> String {

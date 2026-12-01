@@ -81,6 +81,19 @@
 // How far under the frame's bottom edge the middle of the bar's row is
 #define BAR_DROP_FRAC (BAR_GAP_FRAC + BAR_HEIGHT_FRAC * 0.5f)
 
+// Dreama Host per-screen move bar & thin hover outline atlas (packed side-by-side
+// into ctx->outlineSwapchain at full height so offset.y == 0 on every OpenXR runtime,
+// costing zero extra swapchains so all 15 extra screens still fit under PICO's 32 cap).
+// HOST_OUTLINE_TEX_W/H and HOST_BAR_TEX_W/H are defined in xr_shared.h.
+#define HOST_ATLAS_W       (HOST_OUTLINE_TEX_W + HOST_BAR_TEX_W)
+#define HOST_ATLAS_H       HOST_OUTLINE_TEX_H
+// Visible Dreama Host move-bar capsule proportions (as fractions of screen width)
+#define HOST_BAR_WIDTH_FRAC  0.30f
+#define HOST_BAR_VIS_H_FRAC  (HOST_BAR_WIDTH_FRAC * (float)HOST_BAR_TEX_H / (float)HOST_BAR_TEX_W)
+#define HOST_BAR_QUAD_H_FRAC (HOST_BAR_WIDTH_FRAC * (float)HOST_ATLAS_H / (float)HOST_BAR_TEX_W)
+#define HOST_BAR_DROP_FRAC   0.054f
+#define HOST_BAR_HOVER_X     1.25f
+
 // The buttons in the bar's row, numbered for the placement below
 #define BAR_SLOT_ENV    0
 #define BAR_SLOT_COG    1
@@ -160,6 +173,12 @@ int buttonCellPut(unsigned char* atlas, int cell, const unsigned char* face);
 // what is behind them. Corners are numbered 0 top left, 1 top right, 2 bottom
 // left, 3 bottom right.
 int hoverTest(float u, float v, float width, float height, float cornerSide, int* corner);
+
+// Dreama Host variant of hoverTest for any screen (primary or extra virtual display):
+// tests corners (when cornerSide > 0), picture interior, the Dreama Host move bar
+// capsule under the bottom edge (when allowBar != 0), and surrounding halo.
+int hostScreenHoverTest(float u, float v, float width, float height, float cornerSide,
+                        int allowBar, int* corner);
 
 // Where the stand in screen hangs, square to the seat
 XrPosef standInPose(void);

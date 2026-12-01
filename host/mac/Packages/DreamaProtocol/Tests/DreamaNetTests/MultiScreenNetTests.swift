@@ -316,4 +316,67 @@ final class MultiScreenNetTests: XCTestCase {
             XCTAssertEqual(delegate.startRequests.last?.extraScreens, 0)
         }
     }
+
+    func testScreenArrangeCapabilityGatingAndDelivery() async throws {
+        let extras = [
+            ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+            ExtraScreenInfo(screenIndex: 2, created: true, videoCodec: 1, fps: 30,
+                            width: 1920, height: 1080, displayWidth: 1920, displayHeight: 1080),
+        ]
+        let sample = ScreenArrange(entries: [
+            ScreenArrangeEntry(screenIndex: 1, azCentiDeg: 3500, elCentiDeg: 0),
+            ScreenArrangeEntry(screenIndex: 2, azCentiDeg: -2850, elCentiDeg: 1525),
+        ])
+
+        // 1. Both sides advertise multiScreen + screenArrange -> delivered intact
+        do {
+            let (server, delegate, client, log, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.multiScreen | HostCaps.screenArrange,
+                clientCaps: ClientCaps.hevc | ClientCaps.multiScreen | ClientCaps.screenArrange,
+                extraSetup: extras
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 2, extraScreenFps: 30))
+            client.sendScreenArrange(sample)
+            client.sendScreenArrange(ScreenArrange(entries: []))
+            assertTrue(await eventually(2) { delegate.screenArranges.count >= 2 })
+            XCTAssertEqual(delegate.screenArranges[0].0, sample)
+            XCTAssertEqual(delegate.screenArranges[1].0, ScreenArrange(entries: []))
+            XCTAssertTrue(log.byes.isEmpty)
+        }
+
+        // 2. Client lacks screenArrange (v1.1 client) -> server ignores SCREEN_ARRANGE, stream continues
+        do {
+            let (server, delegate, client, log, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.input | HostCaps.multiScreen | HostCaps.screenArrange,
+                clientCaps: ClientCaps.hevc | ClientCaps.sendsInput | ClientCaps.multiScreen,
+                extraSetup: extras
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 2, extraScreenFps: 30))
+            client.sendScreenArrange(sample)
+            // Send a subsequent input message as a fence to prove SCREEN_ARRANGE was processed and ignored
+            client.send(input: .pointerMoveScreen(screen: 1, x: 1000, y: 2000))
+            assertTrue(await eventually(2) { delegate.inputs.contains(.pointerMoveScreen(screen: 1, x: 1000, y: 2000)) })
+            XCTAssertTrue(delegate.screenArranges.isEmpty, "v1.1 client must not trigger screenArrangeChanged")
+            XCTAssertTrue(log.byes.isEmpty)
+        }
+
+        // 3. Server lacks screenArrange (v1.1 host) -> server ignores SCREEN_ARRANGE, stream continues
+        do {
+            let (server, delegate, client, log, dir) = try await pairAndConnect(
+                hostCaps: HostCaps.hevc | HostCaps.input | HostCaps.multiScreen,
+                clientCaps: ClientCaps.hevc | ClientCaps.sendsInput | ClientCaps.multiScreen | ClientCaps.screenArrange,
+                extraSetup: extras
+            )
+            defer { client.disconnect(); server.stop(); try? FileManager.default.removeItem(at: dir) }
+            _ = try await client.startStream(StartStreamRequest(extraScreens: 2, extraScreenFps: 30))
+            client.sendScreenArrange(sample)
+            client.send(input: .pointerMoveScreen(screen: 2, x: 3000, y: 4000))
+            assertTrue(await eventually(2) { delegate.inputs.contains(.pointerMoveScreen(screen: 2, x: 3000, y: 4000)) })
+            XCTAssertTrue(delegate.screenArranges.isEmpty, "v1.1 host must not trigger screenArrangeChanged")
+            XCTAssertTrue(log.byes.isEmpty)
+        }
+    }
 }

@@ -182,6 +182,7 @@ typedef struct {
     XrCompositionLayerColorScaleBiasKHR fades[FADE_SLOTS][2];
     const XrCompositionLayerBaseHeader* order[FRAME_MAX_LAYERS];
     int slotKind[FRAME_MAX_LAYERS];
+    int slotPriority[FRAME_MAX_LAYERS];
     uint32_t count;
 } FrameLayers;
 
@@ -230,6 +231,10 @@ typedef struct {
     int barArea;
     // Where the bar's row hangs, under the picture as drawn
     BarFrame bar;
+    // Dreama Host per-frame computed extra screen placements (auto + world-locked placed)
+    XrMultiScreenPlacement extraPlacements[XR_MAX_EXTRA_SCREENS];
+    int extraSlot[XR_MAX_EXTRA_SCREENS];
+    int extraCount;
 } FrameView;
 
 // Maps a pushed FrameLayers pointer to its production drop-ladder slot kind.
@@ -278,16 +283,18 @@ static void keepLayers(FrameLayers* layers, const int* keep) {
         if (keep[i]) {
             layers->order[dst] = layers->order[i];
             layers->slotKind[dst] = layers->slotKind[i];
+            layers->slotPriority[dst] = layers->slotPriority[i];
             dst++;
         }
     }
     layers->count = dst;
 }
 
-// Adds a layer to the frame. One past the array would be a smashed stack, so a
-// frame that gets there drops the layer and says so once: the layer that went
-// missing points at whatever grew.
-static void pushLayer(XrCtx* ctx, FrameLayers* layers, const void* layer) {
+// Adds a layer to the frame with an optional drop-ladder priority (lower = kept longer;
+// -1 for non-prioritized layers). One past the array would be a smashed stack, so a
+// frame that gets there drops the layer and says so once.
+static void pushLayerWithPriority(XrCtx* ctx, FrameLayers* layers, const void* layer,
+                                  int priority) {
     if (layers->count >= FRAME_MAX_LAYERS) {
         if (!ctx->layerDropWarned) {
             ctx->layerDropWarned = 1;
@@ -299,6 +306,11 @@ static void pushLayer(XrCtx* ctx, FrameLayers* layers, const void* layer) {
     uint32_t idx = layers->count++;
     layers->order[idx] = (const XrCompositionLayerBaseHeader*)layer;
     layers->slotKind[idx] = classifyLayerSlot(layers, layer);
+    layers->slotPriority[idx] = priority;
+}
+
+static void pushLayer(XrCtx* ctx, FrameLayers* layers, const void* layer) {
+    pushLayerWithPriority(ctx, layers, layer, -1);
 }
 
 // A quad in the given space showing a texW x texH rect of one swapchain
@@ -671,11 +683,28 @@ static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
         }
     }
     float floorY = screenComputeGroundFloorY(hasStageFloor, stageFloorY, viewerWorld.y);
+    XrPosef groundPose = view->screenPose;
+    float groundW = view->screenWidth;
+    float groundH = view->screenHeight;
+    float groundR = ctx->screenRadius;
+    int groundCurved = view->screenCurved;
+    if (ctx->sessionKind == SESSION_KIND_DREAMA_HOST && ctx->activeScreenId > 0) {
+        for (int i = 0; i < view->extraCount; i++) {
+            if (view->extraPlacements[i].screenIndex == ctx->activeScreenId) {
+                groundPose = view->extraPlacements[i].pose;
+                groundW = view->extraPlacements[i].width;
+                groundH = view->extraPlacements[i].height;
+                groundR = view->extraPlacements[i].radius;
+                groundCurved = view->extraPlacements[i].curved;
+                break;
+            }
+        }
+    }
     ScreenGroundQuads gq;
     screenComputeGroundQuads(&ctx->groundCache,
-                             view->screenPose, view->headLocked, headWorld,
-                             view->screenWidth, view->screenHeight,
-                             ctx->screenRadius, view->screenCurved,
+                             groundPose, view->headLocked, headWorld,
+                             groundW, groundH,
+                             groundR, groundCurved,
                              viewerWorld, floorY, &gq);
 
     float alpha = ctx->groundRefOut.alpha;
@@ -908,23 +937,29 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     }
 }
 
-// Dreama Host multi-screen virtual secondary displays: flat 2D mono quad/cylinder
-// layers arranged on the same arc around the primary screen, following primary
-// movement/resizing/curvature, plus a subtle hover highlight outline reusing
-// ctx->outlineSwapchain when the pointer ray hovers a secondary screen.
-static void addExtraVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+// Computes the frame's Dreama Host extra virtual screen placements (canonical
+// auto arc + world-locked placed overrides) once per frame so ground-ref,
+// video layers, and handle layers all share the exact same geometry.
+static void computeFrameExtraPlacements(XrCtx* ctx, FrameView* view) {
+    view->extraCount = 0;
     if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST) {
         return;
     }
     XrMultiScreenDesc descs[XR_MAX_EXTRA_SCREENS];
-    int slotForScreen[XR_MAX_EXTRA_SCREENS];
+    int slotByScreen[256];
+    for (int i = 0; i < 256; i++) {
+        slotByScreen[i] = -1;
+    }
     int n = 0;
     for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
         if (ctx->extraScreens[i].active && ctx->extraScreens[i].screenIndex > 0
+                && ctx->extraScreens[i].screenIndex < 256
                 && ctx->extraScreens[i].width > 0 && ctx->extraScreens[i].height > 0) {
-            descs[n].screenIndex = ctx->extraScreens[i].screenIndex;
-            descs[n].aspect = (float)ctx->extraScreens[i].width / (float)ctx->extraScreens[i].height;
-            slotForScreen[n] = i;
+            int sIdx = ctx->extraScreens[i].screenIndex;
+            descs[n].screenIndex = sIdx;
+            descs[n].aspect = (float)ctx->extraScreens[i].width
+                    / (float)ctx->extraScreens[i].height;
+            slotByScreen[sIdx] = i;
             n++;
         }
     }
@@ -938,17 +973,35 @@ static void addExtraVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* 
         arcR = 3.0f;
     }
     int curved = (view->curve > SCREEN_CURVE_EPS && ctx->cylinderSupported) ? 1 : 0;
-    XrMultiScreenPlacement placements[XR_MAX_EXTRA_SCREENS];
-    int placed = xrMultiScreenComputeLayout(
+    Vec3 viewerPos = view->headLocked
+            ? (Vec3){ 0.0f, 0.0f, 0.0f }
+            : (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    int placed = xrMultiScreenComputeLayoutWithOverrides(
             view->screenPose, view->screenWidth, view->screenHeight,
-            arcR, ctx->screenRadius, curved,
-            descs, n, placements, XR_MAX_EXTRA_SCREENS);
+            arcR, ctx->screenRadius, curved, view->curve, ctx->cylinderSupported,
+            viewerPos, descs, n, &ctx->extraPlacements,
+            view->extraPlacements, XR_MAX_EXTRA_SCREENS);
     if (placed <= 0) {
         return;
     }
+    view->extraCount = placed;
+    for (int i = 0; i < placed; i++) {
+        int sIdx = view->extraPlacements[i].screenIndex;
+        view->extraSlot[i] = (sIdx > 0 && sIdx < 256) ? slotByScreen[sIdx] : -1;
+    }
+}
 
-    // Order by gaze proximity (hovered screen first, then smallest angle from head forward)
-    // so overlayApplyLayerBudget only trims screens farthest outside FOV if >16 layers.
+// Submits primary + all Dreama Host extra virtual screens in strict back-to-front
+// order by distance from the viewer so nearer screens always draw over farther
+// ones (including primary relative to placed extras), while tagging each extra
+// screen with its gaze-priority rank so overlayApplyLayerBudgetWithPriority trims
+// screens farthest outside FOV first without breaking draw order.
+static void addDreamaHostVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || view->extraCount <= 0) {
+        addVideoLayers(ctx, view, layers);
+        return;
+    }
+
     Vec3 headPos = view->headLocked
             ? (Vec3){ 0.0f, 0.0f, 0.0f }
             : (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
@@ -957,28 +1010,43 @@ static void addExtraVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* 
             : (ctx->headWorldOriValid
                ? quatRotate(ctx->headWorldOri, (Vec3){ 0.0f, 0.0f, -1.0f })
                : quatRotate(view->screenPose.orientation, (Vec3){ 0.0f, 0.0f, -1.0f }));
-    int order[XR_MAX_EXTRA_SCREENS];
-    xrMultiScreenSortPriority(headPos, headFwd, ctx->hoverScreenIndex, placements, placed, order);
 
-    const XrMultiScreenPlacement* hoveredPlacement = NULL;
-    for (int k = 0; k < placed; k++) {
-        const XrMultiScreenPlacement* p = &placements[order[k]];
-        int slot = -1;
-        for (int j = 0; j < n; j++) {
-            if (descs[j].screenIndex == p->screenIndex) {
-                slot = slotForScreen[j];
-                break;
-            }
+    XrMultiScreenDrawItem drawList[1 + XR_MAX_EXTRA_SCREENS];
+    int drawCount = xrMultiScreenOrderBackToFront(
+            headPos, headFwd, ctx->hoverScreenIndex, ctx->activeScreenId,
+            view->screenPose, view->extraPlacements, view->extraCount,
+            drawList, 1 + XR_MAX_EXTRA_SCREENS);
+
+    int hoveredExtra = ctx->hoverScreenIndex > 0
+            ? ctx->hoverScreenIndex
+            : (ctx->barScreenShown > 0 ? ctx->barScreenShown : -1);
+    int outlineScreen = (hoveredExtra > 0 && !view->roomOn
+            && !ctx->screenAdjustActive)
+            ? hoveredExtra : -1;
+    int extraUsed = 0;
+
+    for (int d = 0; d < drawCount; d++) {
+        const XrMultiScreenDrawItem* item = &drawList[d];
+        if (item->isPrimary) {
+            addVideoLayers(ctx, view, layers);
+            continue;
         }
+        int pi = item->placementIndex;
+        if (pi < 0 || pi >= view->extraCount || extraUsed >= XR_MAX_EXTRA_SCREENS) {
+            continue;
+        }
+        const XrMultiScreenPlacement* p = &view->extraPlacements[pi];
+        int slot = view->extraSlot[pi];
         if (slot < 0 || !ctx->extraScreens[slot].hasFrame
                 || ctx->extraScreens[slot].swapchain == XR_NULL_HANDLE) {
             continue;
         }
         int sw = ctx->extraScreens[slot].width;
         int sh = ctx->extraScreens[slot].height;
+        int layerIdx = extraUsed++;
 
         if (p->curved && p->radius > 0.05f) {
-            XrCompositionLayerCylinderKHR* cyl = &layers->extraCylinder[k];
+            XrCompositionLayerCylinderKHR* cyl = &layers->extraCylinder[layerIdx];
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
             cyl->next = layers->videoSettingsChain;
@@ -995,56 +1063,56 @@ static void addExtraVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* 
             cyl->radius = p->radius;
             cyl->centralAngle = cylinderAngle(p->width, p->radius);
             cyl->aspectRatio = p->width / p->height;
-            pushLayer(ctx, layers, cyl);
+            pushLayerWithPriority(ctx, layers, cyl, item->gazePriority);
         }
         else {
-            XrCompositionLayerQuad* quad = &layers->extraVideo[k];
+            XrCompositionLayerQuad* quad = &layers->extraVideo[layerIdx];
             quadLayer(quad, layers->videoSettingsChain, 0,
                       ctx->extraScreens[slot].swapchain, sw, sh,
                       view->space, p->pose, p->width, p->height);
             quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            pushLayer(ctx, layers, quad);
+            pushLayerWithPriority(ctx, layers, quad, item->gazePriority);
         }
 
-        if (p->screenIndex == ctx->hoverScreenIndex) {
-            hoveredPlacement = p;
-        }
-    }
-
-    // Subtle hover highlight on the currently hovered secondary screen (0 extra swapchains).
-    if (hoveredPlacement != NULL && ctx->outlineReady
-            && ctx->outlineSwapchain != XR_NULL_HANDLE) {
-        float ow = hoveredPlacement->width * 1.015f;
-        float oh = hoveredPlacement->height * 1.015f;
-        if (hoveredPlacement->curved && hoveredPlacement->radius > 0.05f) {
-            XrCompositionLayerCylinderKHR* oc = &layers->extraOutlineCyl;
-            memset(oc, 0, sizeof(*oc));
-            oc->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
-            oc->next = NULL;
-            oc->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            oc->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            oc->subImage.swapchain = ctx->outlineSwapchain;
-            oc->subImage.imageRect.offset.x = 0;
-            oc->subImage.imageRect.offset.y = 0;
-            oc->subImage.imageRect.extent.width = OUTLINE_TEX;
-            oc->subImage.imageRect.extent.height = OUTLINE_TEX;
-            oc->subImage.imageArrayIndex = 0;
-            oc->space = view->space;
-            Vec3 axisLocal = { 0.0f, 0.0f, hoveredPlacement->radius };
-            oc->pose = poseOffset(hoveredPlacement->pose, axisLocal);
-            oc->radius = hoveredPlacement->radius > 0.01f ? hoveredPlacement->radius - 0.004f : hoveredPlacement->radius;
-            oc->centralAngle = cylinderAngle(ow, oc->radius);
-            oc->aspectRatio = ow / oh;
-            pushLayer(ctx, layers, oc);
-        }
-        else {
-            Vec3 proudLocal = { 0.0f, 0.0f, 0.004f };
-            quadLayer(&layers->extraOutlineQuad, NULL,
-                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->outlineSwapchain, OUTLINE_TEX, OUTLINE_TEX,
-                      view->space, poseOffset(hoveredPlacement->pose, proudLocal), ow, oh);
-            layers->extraOutlineQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            pushLayer(ctx, layers, &layers->extraOutlineQuad);
+        // Thin, subtle hover hairline right over the hovered secondary screen (Tile 0
+        // of ctx->outlineSwapchain; drawn immediately after its screen so closer
+        // overlapping screens still properly occlude it).
+        if (p->screenIndex == outlineScreen && ctx->outlineReady
+                && ctx->outlineSwapchain != XR_NULL_HANDLE) {
+            float pad = p->height * 0.010f;
+            float ow = p->width + 2.0f * pad;
+            float oh = p->height + 2.0f * pad;
+            if (p->curved && p->radius > 0.05f) {
+                XrCompositionLayerCylinderKHR* oc = &layers->extraOutlineCyl;
+                memset(oc, 0, sizeof(*oc));
+                oc->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+                oc->next = NULL;
+                oc->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                oc->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                oc->subImage.swapchain = ctx->outlineSwapchain;
+                oc->subImage.imageRect.offset.x = 0;
+                oc->subImage.imageRect.offset.y = 0;
+                oc->subImage.imageRect.extent.width = HOST_OUTLINE_TEX_W;
+                oc->subImage.imageRect.extent.height = HOST_OUTLINE_TEX_H;
+                oc->subImage.imageArrayIndex = 0;
+                oc->space = view->space;
+                Vec3 axisLocal = { 0.0f, 0.0f, p->radius };
+                oc->pose = poseOffset(p->pose, axisLocal);
+                oc->radius = p->radius > 0.01f ? p->radius - 0.004f : p->radius;
+                oc->centralAngle = cylinderAngle(ow, oc->radius);
+                oc->aspectRatio = ow / oh;
+                pushLayer(ctx, layers, oc);
+            }
+            else {
+                Vec3 proudLocal = { 0.0f, 0.0f, 0.004f };
+                quadLayerRect(&layers->extraOutlineQuad, NULL,
+                              XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                              ctx->outlineSwapchain, 0, 0,
+                              HOST_OUTLINE_TEX_W, HOST_OUTLINE_TEX_H,
+                              view->space, poseOffset(p->pose, proudLocal), ow, oh);
+                layers->extraOutlineQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                pushLayer(ctx, layers, &layers->extraOutlineQuad);
+            }
         }
     }
 }
@@ -1637,8 +1705,110 @@ static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
     pushLayer(ctx, layers, &layers->transport);
 }
 
+// Resolves pose and geometry of screenId (0 = primary, >= 1 = extra virtual screen)
+// within the current frame view. Returns 1 if found.
+static int resolveFrameScreenGeom(XrCtx* ctx, const FrameView* view, int screenId,
+                                  XrPosef* outPose, float* outW, float* outH,
+                                  float* outRadius, int* outCurved) {
+    if (screenId <= 0) {
+        *outPose = view->screenPose;
+        *outW = view->screenWidth;
+        *outH = view->screenHeight;
+        *outRadius = ctx->screenRadius;
+        *outCurved = view->screenCurved;
+        return 1;
+    }
+    for (int i = 0; i < view->extraCount; i++) {
+        if (view->extraPlacements[i].screenIndex == screenId) {
+            *outPose = view->extraPlacements[i].pose;
+            *outW = view->extraPlacements[i].width;
+            *outH = view->extraPlacements[i].height;
+            *outRadius = view->extraPlacements[i].radius;
+            *outCurved = view->extraPlacements[i].curved;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The move bar or the resize corner, whichever the ray is over
 static void addHandleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    // Dreama Host: every screen (primary and each extra virtual display) gets its own
+    // move bar (with screen name label, drawn from Tile 1 of ctx->outlineSwapchain) and
+    // 4 corner resize brackets, using the exact same screen-frame geometry as primary.
+    if (ctx->sessionKind == SESSION_KIND_DREAMA_HOST) {
+        int modalOrFading = ctx->pickerOpen || ctx->cogOpen || ctx->kbOpen
+                || ctx->exitConfirmOpen || ctx->reportOpen || ctx->hintOpen
+                || ctx->panelFadingOut;
+        int cornerScreen = ctx->grabMode == GRAB_RESIZE
+                ? ctx->activeScreenId : ctx->hoverHandleScreen;
+        XrPosef tPose;
+        float tW = 0.0f, tH = 0.0f, tR = 0.0f;
+        int tCurved = 0;
+        int hasCornerTarget = resolveFrameScreenGeom(ctx, view, cornerScreen,
+                                                     &tPose, &tW, &tH, &tR, &tCurved);
+        float cSide = 0.0f;
+        if (hasCornerTarget) {
+            cSide = (cornerScreen == 0) ? cornerSide(ctx)
+                    : (view->roomOn ? 0.0f : tW * CORNER_FRAC);
+        }
+        int isCorner = overlayShowHandleCorner(ctx->sessionKind, 0, ctx->screenAdjustActive,
+                                               ctx->hoverKind == HOVER_CORNER, cSide > 0.0f);
+        if (isCorner && hasCornerTarget && ctx->handleArtReady
+                && ctx->cornerSwapchain != XR_NULL_HANDLE) {
+            Vec3 local;
+            float roll = 0.0f;
+            int right = ctx->hoverCorner == 1 || ctx->hoverCorner == 3;
+            int bottom = ctx->hoverCorner >= 2;
+            local.x = (right ? 0.5f : -0.5f) * (tW + cSide);
+            local.y = (bottom ? -0.5f : 0.5f) * (tH + cSide);
+            local.z = 0.005f;
+            if (ctx->hoverCorner == 1) roll = -1.5707963f;
+            else if (ctx->hoverCorner == 2) roll = 1.5707963f;
+            else if (ctx->hoverCorner == 3) roll = 3.1415927f;
+
+            float yaw = 0.0f;
+            curveLocal(&local, tR, tCurved, &yaw);
+            XrQuaternionf rollQ = { 0.0f, 0.0f, sinf(roll * 0.5f), cosf(roll * 0.5f) };
+            Vec3 yawAxis = { 0.0f, 1.0f, 0.0f };
+            XrQuaternionf turnQ = quatMul(axisAngleQuat(yawAxis, yaw), rollQ);
+            quadLayer(&layers->handle, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->cornerSwapchain, CORNER_TEX_W, CORNER_TEX_H,
+                      view->space, poseOffset(tPose, local), cSide, cSide);
+            layers->handle.pose.orientation = quatNorm(quatMul(tPose.orientation, turnQ));
+            pushLayer(ctx, layers, &layers->handle);
+            return;
+        }
+
+        int wantHostBar = (ctx->barScreenShown >= 0 && !modalOrFading
+                && !ctx->screenAdjustActive && ctx->grabMode != GRAB_RESIZE
+                && ctx->grabMode != GRAB_SPHERE);
+        if (overlayShowHandleBar(ctx->sessionKind, wantHostBar, view->roomOn)
+                && ctx->hostBarReady && ctx->outlineSwapchain != XR_NULL_HANDLE
+                && resolveFrameScreenGeom(ctx, view, ctx->barScreenShown,
+                                          &tPose, &tW, &tH, &tR, &tCurved)) {
+            float quadW = tW * HOST_BAR_WIDTH_FRAC;
+            float quadH = tW * HOST_BAR_QUAD_H_FRAC;
+            Vec3 local = {
+                0.0f,
+                -(tH * 0.5f + tW * HOST_BAR_DROP_FRAC),
+                0.005f
+            };
+            float yaw = 0.0f;
+            curveLocal(&local, tR, tCurved, &yaw);
+            Vec3 yawAxis = { 0.0f, 1.0f, 0.0f };
+            XrQuaternionf turnQ = axisAngleQuat(yawAxis, yaw);
+            quadLayerRect(&layers->handle, NULL,
+                          XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->outlineSwapchain,
+                          HOST_OUTLINE_TEX_W, 0, HOST_BAR_TEX_W, HOST_ATLAS_H,
+                          view->space, poseOffset(tPose, local), quadW, quadH);
+            layers->handle.pose.orientation = quatNorm(quatMul(tPose.orientation, turnQ));
+            pushLayer(ctx, layers, &layers->handle);
+        }
+        return;
+    }
+
     // Move bar and resize corner, shown only while the ray is over them.
     // Both live in the screen's own frame, so they travel with it. The bar
     // never goes up in a room, where the wall holds the picture, though the
@@ -1896,10 +2066,12 @@ static void addHandHintLayers(XrCtx* ctx, const FrameView* view, FrameLayers* la
     local.y = (0.5f - (HINT_BTN_T + HINT_BTN_B) * 0.5f) * ctx->hintH;
     local.z = 0.004f;
     XrCompositionLayerQuad* mark = &layers->cogMark[COG_OPTION_COUNT];
-    quadLayer(mark, fadeNext(ctx, layers, FADE_HINT, 0, level),
-              XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->outlineSwapchain,
-              OUTLINE_TEX, OUTLINE_TEX, view->space, poseOffset(ctx->hintPose, local),
-              (r - l) * ctx->hintW * 1.04f, (HINT_BTN_B - HINT_BTN_T) * ctx->hintH * 1.12f);
+    int hintOutlineW = ctx->sessionKind == SESSION_KIND_DREAMA_HOST ? HOST_OUTLINE_TEX_W : OUTLINE_TEX;
+    int hintOutlineH = ctx->sessionKind == SESSION_KIND_DREAMA_HOST ? HOST_OUTLINE_TEX_H : OUTLINE_TEX;
+    quadLayerRect(mark, fadeNext(ctx, layers, FADE_HINT, 0, level),
+                  XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->outlineSwapchain,
+                  0, 0, hintOutlineW, hintOutlineH, view->space, poseOffset(ctx->hintPose, local),
+                  (r - l) * ctx->hintW * 1.04f, (HINT_BTN_B - HINT_BTN_T) * ctx->hintH * 1.12f);
     pushLayer(ctx, layers, mark);
 }
 
@@ -3523,6 +3695,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     // Behind the splash while it is fully up there is nothing to see, so
     // nothing else goes up with it
+    computeFrameExtraPlacements(ctx, &view);
     if (!splashUp && !imm) {
         updatePassthroughWindowLayersIfNeeded(ctx);
         addRoomLayer(ctx, &view, &layers, &roomCutAdded);
@@ -3554,11 +3727,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             }
         }
         else {
-            // Submit secondaries right before primary (both AFTER room / ptBackdrop:
-            // ptBackdrop clears to opaque black alpha=1 in Void outside the desk cutout,
-            // so video layers must stay over the backdrop just as addVideoLayers does).
-            addExtraVideoLayers(ctx, &view, &layers);
-            addVideoLayers(ctx, &view, &layers);
+            // Dreama Host submits primary and extra screens back-to-front by distance
+            // with per-layer gaze priorities; Moonlight & local playback submit primary only.
+            addDreamaHostVideoLayers(ctx, &view, &layers);
             addDanmakuLayers(ctx, &view, &layers);
         }
         addSubtitleLayer(ctx, &view, &layers, frameNs);
@@ -3619,8 +3790,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
         effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
     }
-    int keptCount = overlayApplyLayerBudget(layers.slotKind, (int)layers.count,
-                                            effectiveLimit, keep);
+    int keptCount = overlayApplyLayerBudgetWithPriority(
+            layers.slotKind, layers.slotPriority, (int)layers.count,
+            effectiveLimit, keep);
     if (keptCount < (int)layers.count) {
         keepLayers(&layers, keep);
     }

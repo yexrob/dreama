@@ -877,4 +877,95 @@ class DreamaHostPaletteTest {
         )
         assertEquals(0, local.activePage)
     }
+
+    @Test
+    fun hostTab1_multiScreen_rearrangeRequiresConfirmAndCanCancel() {
+        val c = newHostController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        c.syncHostMultiScreenCaps(macSupported = true, macMaxExtra = 5, headsetMaxExtra = 15)
+
+        // Open 多屏 page
+        val multiX = (c.screenMultiBtnX0() + c.screenMultiBtnX1()) * 0.5f
+        val footerY = (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = multiX, hoverY = footerY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(c.onMultiScreenPage)
+
+        // With 1 screen and 0 placed overrides, rearrange is disabled (no-op)
+        assertFalse(c.hostMultiScreenCanRearrange)
+        val disabledTap = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(disabledTap.multiScreenRearrangeRequested)
+        assertFalse(c.hostMultiScreenConfirmRearrange)
+
+        // Increase to 3 screens and mark 2 as user-placed
+        c.setHostMultiScreenCount(3)
+        c.syncHostMultiScreenPlacedCount(2)
+        assertTrue(c.hostMultiScreenCanRearrange)
+
+        val hBefore = LongArray(2)
+        val hAfter = LongArray(2)
+        c.computeRenderHash(hBefore)
+
+        // First tap on Row 2 arms inline confirmation without rearranging yet
+        val firstTap = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(firstTap.changed)
+        assertFalse(firstTap.multiScreenRearrangeRequested)
+        assertTrue(c.hostMultiScreenConfirmRearrange)
+        c.computeRenderHash(hAfter)
+        assertFalse(hBefore.contentEquals(hAfter))
+
+        // Tapping right half (「取消」) cancels cleanly
+        val cancelTap = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 760f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(cancelTap.changed)
+        assertFalse(cancelTap.multiScreenRearrangeRequested)
+        assertFalse(c.hostMultiScreenConfirmRearrange)
+        assertEquals(2, c.hostMultiScreenPlacedCount)
+
+        // Closing palette also clears pending confirm
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(c.hostMultiScreenConfirmRearrange)
+        c.processFrameInput(
+            open = false, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = -1f, hoverY = -1f, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(c.hostMultiScreenConfirmRearrange)
+
+        // Re-arm and confirm on left half (「确认重新排列」)
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(c.hostMultiScreenConfirmRearrange)
+        val confirmTap = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 280f, hoverY = rowCy(PaletteController.SCREEN_MULTI_REARRANGE_ROW), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(confirmTap.changed)
+        assertTrue(confirmTap.multiScreenRearrangeRequested)
+        assertEquals("已重新排列所有副屏", confirmTap.toastMessage)
+        assertFalse(c.hostMultiScreenConfirmRearrange)
+        assertEquals(0, c.hostMultiScreenPlacedCount)
+    }
 }

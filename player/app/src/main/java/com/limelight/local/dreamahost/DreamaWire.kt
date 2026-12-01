@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets
 object DreamaProtocol {
     const val MAGIC: Long = 0x44524D48L // "DRMH"
     const val VERSION: Int = 1
-    const val MINOR_VERSION: Int = 1
+    const val MINOR_VERSION: Int = 2
     /** Wire limit for u8 extraScreens / screenIndex; actual runtime limit comes from Mac + xr_swapchain_budget. */
     const val MAX_EXTRA_SCREENS_WIRE: Int = 255
     const val SERVICE_TYPE: String = "_dreama-host._tcp"

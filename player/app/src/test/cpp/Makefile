@@ -227,12 +227,18 @@ $(OUT)/test_passthrough_window: test_passthrough_window.c check.h \
 		$(SRC)/xr_passthrough_window.c $(SRC)/xr_controller.c \
 		$(SRC)/xr_roommesh.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
-# Dreama Host multi-screen arc/row layout (1..16 screens), ray hit picking, and gaze priority
+# Dreama Host multi-screen arc/row layout (1..16 screens), per-screen placement overrides,
+# recentre, ray hit picking with overlap/handles, back-to-front ordering, and 16-layer budget
 $(OUT)/test_multiscreen: test_multiscreen.c check.h $(SRC)/xr_multiscreen.c $(SRC)/xr_multiscreen.h \
+                         $(SRC)/xr_layout.c $(SRC)/xr_layout.h \
+                         $(SRC)/xr_overlay.c $(SRC)/xr_overlay.h \
+                         $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
+                         $(SRC)/xr_pointer_geom.c $(SRC)/xr_pointer_geom.h \
                          $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
                          $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_swapchain_budget.h $(SRC)/xr_shared.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_multiscreen.c $(SRC)/xr_multiscreen.c \
+		$(SRC)/xr_layout.c $(SRC)/xr_overlay.c $(SRC)/xr_palette.c $(SRC)/xr_pointer_geom.c \
 		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # The audio module ships at -O2 and this test prints what its kernels cost, so

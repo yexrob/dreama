@@ -768,4 +768,64 @@ class DreamaHostEndToEndTest {
         }
         assertFalse(h.received.contains(notExpected3))
     }
+
+    @Test
+    fun screenArrangeIsGatedByCapabilityAndDeliversEntries() {
+        val v12ClientCaps = DecoderSupport.ALL.clientCaps()
+        val v11ClientCaps = DecoderSupport.ALL.clientCaps(screenArrange = false)
+
+        // 1. v1.2 client + v1.1 host (no HOST_SCREEN_ARRANGE): strict no-op
+        val h11 = host(lossRate = 0.0)
+        h11.hostCaps = 0x0FL or (1L shl DreamaCaps.HOST_MULTI_SCREEN)
+        val s11 = DreamaHostSession(headsetIdentity, InMemoryTrustStore(), "PICO 4", v12ClientCaps, Recorder())
+            .also { sessions.add(it) }
+        runBlocking {
+            s11.connect(DreamaHostEndpoint("127.0.0.1", h11.port), pinFor(h11))
+            s11.startStream(StartStreamRequest(wantDepth = false, extraScreens = 1, extraScreenFps = 30))
+        }
+        assertFalse(s11.sendScreenArrange(listOf(ScreenArrangeEntry(1, 3500, 0))))
+        assertFalse(h11.received.any { it is ControlMessage.ScreenArrange })
+
+        // 2. v1.1 client (no CLIENT_SCREEN_ARRANGE) + v1.2 host: strict no-op
+        val h12a = host(lossRate = 0.0)
+        h12a.hostCaps = 0x0FL or (1L shl DreamaCaps.HOST_MULTI_SCREEN) or (1L shl DreamaCaps.HOST_SCREEN_ARRANGE)
+        val s11Client = DreamaHostSession(headsetIdentity, InMemoryTrustStore(), "PICO 4", v11ClientCaps, Recorder())
+            .also { sessions.add(it) }
+        runBlocking {
+            s11Client.connect(DreamaHostEndpoint("127.0.0.1", h12a.port), pinFor(h12a))
+            s11Client.startStream(StartStreamRequest(wantDepth = false, extraScreens = 1, extraScreenFps = 30))
+        }
+        assertFalse(s11Client.sendScreenArrange(listOf(ScreenArrangeEntry(1, 3500, 0))))
+        assertFalse(h12a.received.any { it is ControlMessage.ScreenArrange })
+
+        // 3. v1.2 client + v1.2 host: delivers entries (filtering primary 0) and empty reset
+        val h12 = host(lossRate = 0.0)
+        h12.hostCaps = 0x0FL or (1L shl DreamaCaps.HOST_MULTI_SCREEN) or (1L shl DreamaCaps.HOST_SCREEN_ARRANGE)
+        val s12 = DreamaHostSession(headsetIdentity, InMemoryTrustStore(), "PICO 4", v12ClientCaps, Recorder())
+            .also { sessions.add(it) }
+        runBlocking {
+            s12.connect(DreamaHostEndpoint("127.0.0.1", h12.port), pinFor(h12))
+            s12.startStream(StartStreamRequest(wantDepth = false, extraScreens = 2, extraScreenFps = 30))
+        }
+        assertTrue(
+            s12.sendScreenArrange(
+                listOf(
+                    ScreenArrangeEntry(0, 0, 0), // primary filtered out
+                    ScreenArrangeEntry(1, 3500, 0),
+                    ScreenArrangeEntry(2, -2850, 1525),
+                ),
+            ),
+        )
+        assertTrue(s12.sendScreenArrange(emptyList()))
+        val expectedArr = ControlMessage.ScreenArrange(
+            listOf(
+                ScreenArrangeEntry(1, 3500, 0),
+                ScreenArrangeEntry(2, -2850, 1525),
+            ),
+        )
+        val expectedReset = ControlMessage.ScreenArrange(emptyList())
+        waitFor("client SCREEN_ARRANGE") {
+            h12.received.contains(expectedArr) && h12.received.contains(expectedReset)
+        }
+    }
 }

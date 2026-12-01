@@ -242,4 +242,80 @@ class DreamaHostPalettePreviewTest {
         canvas.drawBitmap(bmpStream, pad.toFloat(), (pad + HostSessionStrip.TEX_H).toFloat(), null)
         savePng(comp, "palette-with-strip")
     }
+
+    @Test
+    fun renderMultiScreenMoveBarHoverOutlineAndRearrangePalette() {
+        // 1. Multi-screen palette sub-page: default 「重新排列」 and inline 「确认重新排列」 | 「取消」
+        val ms = newHostController(
+            ui = DreamaHostUiState(
+                environment = PaletteEnvironment.DIM,
+                multiScreenCount = 4,
+                extraScreenFps = 30,
+            ),
+        )
+        ms.syncHostMultiScreenCaps(macSupported = true, macMaxExtra = 15, headsetMaxExtra = 15)
+        ms.syncHostMultiScreenPlacedCount(2)
+        ms.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        val multiX = (ms.screenMultiBtnX0() + ms.screenMultiBtnX1()) * 0.5f
+        val footerY = (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f
+        ms.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = multiX, hoverY = footerY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        val bmpMsDefault = renderPalette(ms, "palette-multiscreen-rearrange")
+        assertTrue("Multi-screen rearrange page renders content", brightPixels(bmpMsDefault, 40, 170, 980, 740, 90) > 4000)
+
+        // Tap Row 2 -> inline confirm state (hovering left 「确认重新排列」)
+        val rearrangeY = XrShared.PALETTE_ROW_Y0 + PaletteController.SCREEN_MULTI_REARRANGE_ROW * XrShared.PALETTE_ROW_H +
+            XrShared.PALETTE_ROW_H * 0.5f
+        ms.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rearrangeY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        ms.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 280f, hoverY = rearrangeY, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        val bmpMsConfirm = renderPalette(ms, "palette-multiscreen-rearrange-confirm")
+        assertTrue(
+            "Confirm state renders amber confirm pill",
+            colorPixels(bmpMsConfirm, 0xF0A957, 16, 40, 420, 520, 560) > 4000,
+        )
+
+        // 2. HostMoveBarRenderer: render all 3 visual states (REST / HOVER / DRAG)
+        val bar = HostMoveBarRenderer()
+        fun grabBar(label: String, state: Int, pngName: String): Bitmap {
+            val buf = bar.drawNow(label, state)
+            assertNotNull("HostMoveBarRenderer produced null for $pngName", buf)
+            val bmp = Bitmap.createBitmap(HostMoveBarRenderer.TEX_W, HostMoveBarRenderer.TEX_H, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(buf!!)
+            savePng(bmp, pngName)
+            return bmp
+        }
+        val barRest = grabBar("主屏", XrShared.HOST_BAR_STATE_REST, "move-bar-rest")
+        val barHover = grabBar("屏幕 2", XrShared.HOST_BAR_STATE_HOVER, "move-bar-hover")
+        val barDrag = grabBar("屏幕 10", XrShared.HOST_BAR_STATE_DRAG, "move-bar-drag")
+        bar.release()
+
+        assertTrue("Rest bar renders readable label", brightPixels(barRest, 80, 10, 432, 86, 120) > 300)
+        assertTrue("Hover bar renders bright label", brightPixels(barHover, 80, 10, 432, 86, 160) > 400)
+        assertTrue(
+            "Drag bar renders warm amber grip and border",
+            colorPixels(barDrag, 0xF0A957, 36, 40, 4, 472, 92) > 250,
+        )
+
+        // Composite sheet of all 3 move-bar states over VR dark backdrop
+        val sheetW = 600
+        val sheetH = 380
+        val sheet = Bitmap.createBitmap(sheetW, sheetH, Bitmap.Config.ARGB_8888)
+        val sc = Canvas(sheet)
+        sc.drawColor(Color.rgb(18, 21, 28))
+        sc.drawBitmap(barRest, 44f, 24f, null)
+        sc.drawBitmap(barHover, 44f, 142f, null)
+        sc.drawBitmap(barDrag, 44f, 260f, null)
+        savePng(sheet, "move-bar-all-states")
+    }
 }

@@ -46,6 +46,11 @@ final class CodecTests: XCTestCase {
             .requestKeyframe(KeyframeRequest(lastGoodFrameId: 99, requestId: 4)),
             .screenStatus(ScreenStatus(screenIndex: 2, state: .unavailable, reason: .displayRemoved)),
             .requestKeyframeScreen(KeyframeRequest(lastGoodFrameId: 42, requestId: 7, screenIndex: 1)),
+            .screenArrange(ScreenArrange(entries: [
+                ScreenArrangeEntry(screenIndex: 1, azCentiDeg: 3500, elCentiDeg: 0),
+                ScreenArrangeEntry(screenIndex: 2, azCentiDeg: -2850, elCentiDeg: 1525),
+            ])),
+            .screenArrange(ScreenArrange(entries: [])),
             .ping(PingMessage(id: 1, t0: 2)),
             .pong(PongMessage(id: 1, t0: 2, t1: 3, t2: 4)),
             .status(HostStatusSnapshot(flags: 0b10101, bitrateKbps: 18000, fps10: 600, depthFps10: 300, encodeMs10: 42, depthMs10: 221)),

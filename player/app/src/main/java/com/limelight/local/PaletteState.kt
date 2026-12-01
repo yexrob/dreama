@@ -374,6 +374,10 @@ data class DreamaHostPaletteStrings(
     val multiScreenDisabledOnMac: String = "Mac 端未开启允许创建虚拟屏幕",
     val multiScreenVirtualUnavailable: String = "当前 Mac 无法创建虚拟屏幕",
     val multiScreenHeadsetLimit: String = "当前头显画面资源不足，暂不可添加更多屏幕",
+    val multiScreenRearrange: String = "重新排列",
+    val multiScreenRearrangeConfirm: String = "确认重新排列",
+    val multiScreenRearrangeCancel: String = "取消",
+    val multiScreenRearrangedToast: String = "已重新排列所有副屏",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -589,6 +593,8 @@ data class PaletteActionResult(
     val multiScreenChanged: Boolean = false,
     /** Dreama Host 「副屏帧率」 (30 / 60) changed (triggers graceful stream restart when multi-screen is active). */
     val extraScreenFpsChanged: Boolean = false,
+    /** Dreama Host 「重新排列」 confirmed on the 多屏 page: return all extra screens to the auto arc. */
+    val multiScreenRearrangeRequested: Boolean = false,
 )
 
 /**
@@ -677,6 +683,12 @@ class PaletteController @JvmOverloads constructor(
         private set
     var hostMultiScreenDisabledReasonOverride: String? = null
         private set
+    /** Number of extra screens that currently have user-placed overrides stored. */
+    var hostMultiScreenPlacedCount: Int = 0
+        private set
+    /** True while the 「重新排列」 button on the 多屏 page is awaiting inline confirmation. */
+    var hostMultiScreenConfirmRearrange: Boolean = false
+        private set
 
     /** Effective runtime upper bound on total screens = min(Mac max, headset swapchain budget max). */
     val hostMultiScreenMaxTotal: Int
@@ -718,6 +730,18 @@ class PaletteController @JvmOverloads constructor(
         hostMultiScreenDisabledReasonOverride = disabledReason
     }
 
+    /** True when 「重新排列」 can reset at least one active or stored extra screen placement. */
+    val hostMultiScreenCanRearrange: Boolean
+        get() = canShowMultiScreen && hostMultiScreenDisabledMessage == null &&
+            (hostMultiScreenDisplayCount > 1 || hostMultiScreenPlacedCount > 0)
+
+    fun syncHostMultiScreenPlacedCount(count: Int) {
+        hostMultiScreenPlacedCount = count.coerceAtLeast(0)
+        if (!hostMultiScreenCanRearrange) {
+            hostMultiScreenConfirmRearrange = false
+        }
+    }
+
     fun setHostMultiScreenApplying(applying: Boolean, adding: Boolean = true) {
         hostMultiScreenApplying = applying
         hostMultiScreenAdding = adding
@@ -742,6 +766,7 @@ class PaletteController @JvmOverloads constructor(
         }
         hostMultiScreenAdding = target > cur
         hostMultiScreenCount = target
+        hostMultiScreenConfirmRearrange = false
         return PaletteActionResult(
             changed = true,
             multiScreenChanged = true,
@@ -774,11 +799,51 @@ class PaletteController @JvmOverloads constructor(
             return PaletteActionResult()
         }
         hostExtraScreenFps = target
+        hostMultiScreenConfirmRearrange = false
         return PaletteActionResult(
             changed = true,
             extraScreenFpsChanged = true,
             saveGlobalSettings = true,
             hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
+    }
+
+    /**
+     * Handles clicking Row 2 (「重新排列」) on the Dreama Host 多屏 page:
+     * first tap arms inline confirmation (「确认重新排列」 | 「取消」);
+     * tapping the left half confirms and resets all extra screens back to the auto arc,
+     * tapping the right half cancels without changing anything.
+     */
+    fun triggerHostMultiScreenRearrange(splitSide: Int = 0): PaletteActionResult {
+        if (!hostMultiScreenCanRearrange) {
+            hostMultiScreenConfirmRearrange = false
+            return PaletteActionResult()
+        }
+        if (!hostMultiScreenConfirmRearrange) {
+            hostMultiScreenConfirmRearrange = true
+            return PaletteActionResult(
+                changed = true,
+                hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                clickSound = true,
+            )
+        }
+        hostMultiScreenConfirmRearrange = false
+        if (splitSide > 0) {
+            // Right half = 「取消」
+            return PaletteActionResult(
+                changed = true,
+                hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                clickSound = true,
+            )
+        }
+        // Left half (or direct call with splitSide <= 0) = 「确认重新排列」
+        hostMultiScreenPlacedCount = 0
+        return PaletteActionResult(
+            changed = true,
+            multiScreenRearrangeRequested = true,
+            toastMessage = hostStrings.multiScreenRearrangedToast,
+            hapticKind = XrShared.PALETTE_HAPTIC_CLICK,
             clickSound = true,
         )
     }
@@ -1581,6 +1646,9 @@ class PaletteController @JvmOverloads constructor(
         dimFallback: Boolean,
     ) {
         isOpen = open
+        if (!open) {
+            hostMultiScreenConfirmRearrange = false
+        }
         isPinned = pinned
         isHandTrackingMode = handTrackingMode
         isDimFallback = dimFallback
@@ -1622,6 +1690,8 @@ class PaletteController @JvmOverloads constructor(
         hostStatsOverlay = statsOverlay
         hostMultiScreenCount = ui.multiScreenCount.coerceIn(1, DreamaHostPaletteStore.MAX_STORED_SCREENS)
         hostExtraScreenFps = DreamaHostPaletteStore.sanitizeExtraScreenFps(ui.extraScreenFps)
+        hostMultiScreenPlacedCount = ui.extraScreenPlacements.size
+        hostMultiScreenConfirmRearrange = false
     }
 
     /** Updates live read-only depth-source and connection telemetry shown in Dreama Host tabs 0 & 3. */
@@ -2178,6 +2248,7 @@ class PaletteController @JvmOverloads constructor(
         if (activeTab == XrShared.PALETTE_TAB_SCREEN && clamped != XrShared.PALETTE_TAB_SCREEN) {
             comfortPage = 0
             screenPage = 0
+            hostMultiScreenConfirmRearrange = false
         }
         quality.resetCursor()
         activeTab = clamped
@@ -2269,6 +2340,7 @@ class PaletteController @JvmOverloads constructor(
     /** Turns the 屏幕 tab to [page], or round the viewer the 舒适 tab. */
     private fun setScreenPage(page: Int): PaletteActionResult {
         if (immersiveActive) comfortPage = page else screenPage = page
+        hostMultiScreenConfirmRearrange = false
         return PaletteActionResult(
             changed = true,
             hapticKind = XrShared.PALETTE_HAPTIC_TICK,
@@ -2485,6 +2557,14 @@ class PaletteController @JvmOverloads constructor(
         if (isScreenBackRow(row)) {
             return PaletteHover.Row(index = row)
         }
+        if (onMultiScreenPage && row == SCREEN_MULTI_REARRANGE_ROW && hostMultiScreenCanRearrange) {
+            val side = if (hostMultiScreenConfirmRearrange) {
+                if (localX < rw * 0.5f) -1 else 1
+            } else {
+                0
+            }
+            return PaletteHover.Row(index = row, splitSide = side)
+        }
         if (!isDreamaHost && activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
             when (subSlot(subtitlePage, row)) {
                 SubtitleTabLayout.LEGACY_BACK, SubtitleTabLayout.NAV_BACK, SubtitleTabLayout.NAV_MORE ->
@@ -2692,6 +2772,8 @@ class PaletteController @JvmOverloads constructor(
                 setScreenPage(0)
             } else if (onPtWindowPage && row == SCREEN_PT_WIN_ACTION_ROW) {
                 triggerPassthroughWindowEditAction()
+            } else if (onMultiScreenPage && row == SCREEN_MULTI_REARRANGE_ROW) {
+                triggerHostMultiScreenRearrange(target.splitSide)
             } else if (!isDreamaHost && subtitleNavTarget(row, target.splitSide) >= 0) {
                 setSubtitlePageResettingCursor(subtitleNavTarget(row, target.splitSide))
                 PaletteActionResult(
@@ -4428,6 +4510,8 @@ class PaletteController @JvmOverloads constructor(
                     mixInt(hostHeadsetMaxExtraScreens)
                     mixBool(hostMultiScreenApplying)
                     mixBool(hostMultiScreenAdding)
+                    mixInt(hostMultiScreenPlacedCount)
+                    mixBool(hostMultiScreenConfirmRearrange)
                     mixInt(hostMultiScreenDisabledReasonOverride?.hashCode() ?: 0)
                 }
                 XrShared.PALETTE_TAB_DANMAKU -> { // 舒适
@@ -4812,6 +4896,7 @@ class PaletteController @JvmOverloads constructor(
         const val SCREEN_PAGE_MULTI_SCREEN = 3
         const val SCREEN_MULTI_COUNT_ROW = 0
         const val SCREEN_MULTI_FPS_ROW = 1
+        const val SCREEN_MULTI_REARRANGE_ROW = 2
         const val SCREEN_MULTI_INFO_ROW = 2
         /** Dreama Host 屏幕 page 1 row 2: 「影院房间」 (家庭影院 / 巨幕影厅 / 霓虹空间). */
         const val HOST_SCREEN_ROOM_ROW = 2
@@ -4914,6 +4999,7 @@ class PaletteController @JvmOverloads constructor(
                 },
                 multiScreenChanged = a.multiScreenChanged || b.multiScreenChanged,
                 extraScreenFpsChanged = a.extraScreenFpsChanged || b.extraScreenFpsChanged,
+                multiScreenRearrangeRequested = a.multiScreenRearrangeRequested || b.multiScreenRearrangeRequested,
             )
     }
 }
