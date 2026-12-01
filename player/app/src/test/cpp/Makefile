@@ -27,12 +27,35 @@ ifneq ($(SWR_FLAGS),)
 TESTS += $(OUT)/test_swr_matrix
 endif
 
-.PHONY: test clean hand-preview palette-hold-preview replay
+.PHONY: test clean hand-preview palette-hold-preview replay shaders
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
 ifeq ($(SWR_FLAGS),)
 	@echo "swr_matrix: skipped, no libswresample (pkg-config)"
+endif
+	@$(MAKE) --no-print-directory shaders
+
+# Compiles every shader in xr_shaders.c with glslangValidator (brew install
+# glslang), which refuses what the Adreno driver refuses, such as a reserved
+# word used as a name
+GLSLANG := $(shell command -v glslangValidator 2>/dev/null)
+shaders: $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h shader_dump.c
+ifeq ($(GLSLANG),)
+	@echo "shaders: skipped, no glslangValidator (brew install glslang)"
+else
+	@mkdir -p $(OUT)/shaders
+	@grep -o 'extern const char\* const [A-Z0-9_]*' $(SRC)/xr_shaders.h \
+		| awk '{n=$$NF; e=(n ~ /VERT/) ? "vert" : "frag"; \
+		        printf "    bad |= dump(argv[1], \"%s.%s\", %s);\n", n, e, n}' \
+		> $(OUT)/shader_list.inc
+	@$(CC) $(CFLAGS) $(INCLUDES) -o $(OUT)/shader_dump shader_dump.c $(SRC)/xr_shaders.c
+	@rm -f $(OUT)/shaders/*
+	@./$(OUT)/shader_dump $(OUT)/shaders
+	@n=0; for f in $(OUT)/shaders/*; do \
+		$(GLSLANG) "$$f" > $(OUT)/shaders/.log 2>&1 || { echo "shader $$f:"; cat $(OUT)/shaders/.log; exit 1; }; \
+		n=$$((n+1)); \
+	done; echo "shaders: $$n compiled"
 endif
 
 $(OUT)/test_math: test_math.c check.h $(SRC)/xr_math.c $(SRC)/xr_math.h
