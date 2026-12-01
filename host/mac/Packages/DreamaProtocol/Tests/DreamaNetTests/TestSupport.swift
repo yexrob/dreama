@@ -15,7 +15,9 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     private var _paused: [Bool] = []
     private var _params: [StreamParams] = []
     private var _keyframeRequests = 0
+    private var _keyframeRequestsByScreen: [UInt8: Int] = [:]
     private var _pendingKeyframe = false
+    private var _pendingKeyframeByScreen: [UInt8: Bool] = [:]
     private var _bitrates: [UInt32] = []
     private var _inputs: [InputEvent] = []
     private var _windows: [PairingWindowState] = []
@@ -37,11 +39,15 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     var paused: [Bool] { locked { _paused } }
     var params: [StreamParams] { locked { _params } }
     var keyframeRequests: Int { locked { _keyframeRequests } }
+    var keyframeRequestsByScreen: [UInt8: Int] { locked { _keyframeRequestsByScreen } }
     var bitrates: [UInt32] { locked { _bitrates } }
     var inputs: [InputEvent] { locked { _inputs } }
     var windows: [PairingWindowState] { locked { _windows } }
     /// Returns true once per keyframe request (the producer encodes the next frame as IDR).
     func takeKeyframeRequest() -> Bool { locked { defer { _pendingKeyframe = false }; return _pendingKeyframe } }
+    func takeKeyframeRequest(screen: UInt8) -> Bool {
+        locked { defer { _pendingKeyframeByScreen[screen] = false }; return _pendingKeyframeByScreen[screen] ?? false }
+    }
 
     func server(_ s: DreamaServer, pairingRequested r: PairingRequest) {
         dispatchPrecondition(condition: .onQueue(s.delegateQueue))
@@ -75,7 +81,16 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     }
     func server(_ s: DreamaServer, streamPaused paused: Bool) { locked { _paused.append(paused) } }
     func server(_ s: DreamaServer, paramsChanged p: StreamParams) { locked { _params.append(p) } }
-    func serverKeyframeRequested(_ s: DreamaServer) { locked { _keyframeRequests += 1; _pendingKeyframe = true } }
+    func serverKeyframeRequested(_ s: DreamaServer) {
+        locked { _keyframeRequests += 1; _pendingKeyframe = true; _keyframeRequestsByScreen[0, default: 0] += 1; _pendingKeyframeByScreen[0] = true }
+    }
+    func server(_ s: DreamaServer, keyframeRequestedForScreen screenIndex: UInt8) {
+        locked {
+            if screenIndex == 0 { _keyframeRequests += 1; _pendingKeyframe = true }
+            _keyframeRequestsByScreen[screenIndex, default: 0] += 1
+            _pendingKeyframeByScreen[screenIndex] = true
+        }
+    }
     func server(_ s: DreamaServer, targetBitrateKbps kbps: UInt32) { locked { _bitrates.append(kbps) } }
     func server(_ s: DreamaServer, input e: InputEvent) { locked { _inputs.append(e) } }
     func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) { locked { _windows.append(state) } }
@@ -91,6 +106,7 @@ final class EventLog: @unchecked Sendable {
     var depth: [ReceivedDepthFrame] { events.compactMap { if case let .depth(v) = $0 { return v }; return nil } }
     var audio: [ReceivedAudioPacket] { events.compactMap { if case let .audio(v) = $0 { return v }; return nil } }
     var statuses: [HostStatusSnapshot] { events.compactMap { if case let .status(v) = $0 { return v }; return nil } }
+    var screenStatuses: [ScreenStatus] { events.compactMap { if case let .screenStatus(v) = $0 { return v }; return nil } }
     var byes: [Bye] { events.compactMap { if case let .bye(v) = $0 { return v }; return nil } }
     var disconnected: Bool { events.contains { if case .disconnected = $0 { return true }; return false } }
     var stalls: [Bool] { events.compactMap { if case let .mediaStalled(v) = $0 { return v }; return nil } }

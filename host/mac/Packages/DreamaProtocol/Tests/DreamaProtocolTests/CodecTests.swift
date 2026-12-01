@@ -20,13 +20,29 @@ final class CodecTests: XCTestCase {
             .pairRevealH(PairReveal(round: 3, nonce: Data(repeating: 2, count: 16))),
             .pairDone(1),
             .pairResult(PairResult(result: .busy, retryAfterSec: 321)),
-            .startStream(StartStreamRequest(flags: StartStreamRequest.Flag.depth | StartStreamRequest.Flag.alignedDepth, depthFps: 30)),
+            .startStream(StartStreamRequest(flags: StartStreamRequest.Flag.depth | StartStreamRequest.Flag.alignedDepth,
+                                            depthFps: 30, extraScreens: 2, extraScreenFps: 30, extraScreenFlags: 0)),
             .streamStarted(StreamStarted(sessionId: 0xdead_beef, udpPort: 50123, mediaKey: Data((0..<32).map { UInt8($0) }),
                                          setup: sampleSetup)),
+            .streamStarted(StreamStarted(sessionId: 0x1234_5678, udpPort: 50124, mediaKey: Data((0..<32).map { UInt8($0) }),
+                                         setup: StreamSetup(
+                                             videoCodec: 1, audioCodec: 1, width: 1920, height: 1080, fps: 60,
+                                             initialBitrateKbps: 20000, displayWidth: 3840, displayHeight: 2160,
+                                             depthWidth: 512, depthHeight: 288, depthFps: 30, depthKind: 0, depthCodec: 1,
+                                             audioConfig: Data([1, 2, 3]),
+                                             extraScreens: [
+                                                 ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                                                                 width: 2560, height: 1440, displayWidth: 2560, displayHeight: 1440),
+                                                 ExtraScreenInfo(screenIndex: 2, created: false, videoCodec: 0, fps: 0,
+                                                                 width: 0, height: 0, displayWidth: 0, displayHeight: 0),
+                                             ]
+                                         ))),
             .stopStream(.replaced),
             .setStreamParams(StreamParams(maxBitrateKbps: 30000, fps: 72, depthFps: 15, flags: StreamParams.Flag.pauseDepth,
                                           convergence: 0.5, strength: 1.25)),
             .requestKeyframe(KeyframeRequest(lastGoodFrameId: 99, requestId: 4)),
+            .screenStatus(ScreenStatus(screenIndex: 2, state: .unavailable, reason: .displayRemoved)),
+            .requestKeyframeScreen(KeyframeRequest(lastGoodFrameId: 42, requestId: 7, screenIndex: 1)),
             .ping(PingMessage(id: 1, t0: 2)),
             .pong(PongMessage(id: 1, t0: 2, t1: 3, t2: 4)),
             .status(HostStatusSnapshot(flags: 0b10101, bitrateKbps: 18000, fps10: 600, depthFps10: 300, encodeMs10: 42, depthMs10: 221)),
@@ -37,6 +53,7 @@ final class CodecTests: XCTestCase {
             .input(.key(vk: 0x31, down: false, modifiers: 0b101)),
             .input(.text("你好 VR")),
             .input(.modifiers(3)),
+            .input(.pointerMoveScreen(screen: 1, x: 32768, y: 16384)),
             .bye(Bye(reason: .notPaired, message: "device removed")),
         ]
     }
@@ -59,10 +76,76 @@ final class CodecTests: XCTestCase {
 
     func testMinimumSizesMatchSpec() {
         let expected: [UInt8: Int] = [0x01: 14, 0x02: 18, 0x08: 2, 0x09: 3, 0x0A: 33, 0x0B: 33, 0x0C: 17, 0x0D: 17, 0x0E: 1,
-                                      0x0F: 3, 0x10: 30, 0x11: 76, 0x12: 1, 0x14: 20, 0x15: 8, 0x20: 12, 0x21: 28, 0x30: 16,
-                                      0x40: 4, 0x41: 4, 0x42: 2, 0x43: 4, 0x44: 4, 0x45: 2, 0x46: 1, 0x7F: 3]
+                                      0x0F: 3, 0x10: 30, 0x11: 76, 0x12: 1, 0x14: 20, 0x15: 8, 0x16: 3, 0x17: 9,
+                                      0x20: 12, 0x21: 28, 0x30: 16,
+                                      0x40: 4, 0x41: 4, 0x42: 2, 0x43: 4, 0x44: 4, 0x45: 2, 0x46: 1, 0x47: 5, 0x7F: 3]
         for (t, n) in expected { XCTAssertEqual(ControlMessage.minPayloadSize(t), n, String(format: "type 0x%02x", t)) }
         XCTAssertNil(ControlMessage.minPayloadSize(0x55))
+    }
+
+    func testStreamStartedExtraScreensBlockLengthChecks() throws {
+        var setup = Self.sampleSetup
+        setup.extraScreens = [
+            ExtraScreenInfo(screenIndex: 1, created: true, videoCodec: 1, fps: 30,
+                            width: 2560, height: 1440, displayWidth: 2560, displayHeight: 1440),
+        ]
+        let payload = ControlMessage.streamStarted(StreamStarted(sessionId: 1, udpPort: 50000,
+                                                                 mediaKey: Data(repeating: 1, count: 32),
+                                                                 setup: setup)).payload()
+        // Truncating anywhere inside the extra-screens block must throw.
+        let v1Len = ControlMessage.streamStarted(StreamStarted(sessionId: 1, udpPort: 50000,
+                                                               mediaKey: Data(repeating: 1, count: 32),
+                                                               setup: Self.sampleSetup)).payload().count
+        XCTAssertEqual(payload.count, v1Len + 2 + 1 + 16)
+        for cut in v1Len..<payload.count {
+            XCTAssertThrowsError(try ControlMessage.decode(type: ControlType.streamStarted, payload: payload.prefix(cut)),
+                                 "cut at \(cut)")
+        }
+        // Corrupting blockLen to be smaller than 1 + count * 16 must throw.
+        var bad = [UInt8](payload)
+        bad[v1Len] = 0
+        bad[v1Len + 1] = 10 // claims 10 bytes, but count=1 requires 17
+        XCTAssertThrowsError(try ControlMessage.decode(type: ControlType.streamStarted, payload: Data(bad)))
+    }
+
+    func testMultiScreenMediaAndRetransmitIsolation() throws {
+        let fh = FragmentHeader(streamSeq: 7, frameId: 3, fragIndex: 0, fragCount: 1,
+                                frameFlags: FrameFlags.keyframe, screenIndex: 2,
+                                captureTimeNs: 999, hostDelayUs: 12, frameSize: 4)
+        let enc = FragmentPacket(header: fh, data: Data([1, 2, 3, 4])).encoded()
+        XCTAssertEqual(enc[FragmentHeader.screenIndexOffset], 2)
+        XCTAssertEqual(try FragmentPacket.decode(enc).header.screenIndex, 2)
+
+        let nack = NackPacket(stream: 1, screenIndex: 2, ranges: [.init(firstSeq: 5, count: 2)])
+        XCTAssertEqual(try NackPacket.decodeWithScreen(nack.encodedWithScreen()), nack)
+        XCTAssertThrowsError(try NackPacket.decodeWithScreen(Data([1, 2, 0])))
+        XCTAssertThrowsError(try NackPacket.decodeWithScreen(Data([1, 2, 1, 0, 0])))
+
+        let kf = KeyframeRequest(lastGoodFrameId: 12, requestId: 4, screenIndex: 2)
+        XCTAssertEqual(try KeyframeRequest.decodeWithScreen(kf.encodedWithScreen()), kf)
+        XCTAssertThrowsError(try KeyframeRequest.decodeWithScreen(Data(count: 8)))
+
+        // Same streamSeq on screens 0, 1, 2 must never cross-talk in RetransmitBuffer.
+        let buf = RetransmitBuffer()
+        for screen: UInt8 in 0...2 {
+            let h = FragmentHeader(streamSeq: 1, frameId: 1, fragIndex: 0, fragCount: 1,
+                                   frameFlags: FrameFlags.keyframe, screenIndex: screen,
+                                   captureTimeNs: 100, hostDelayUs: 0, frameSize: 1)
+            let p = FragmentPacket(header: h, data: Data([screen + 0xA0])).encoded()
+            buf.store(stream: 1, screenIndex: screen, seq: 1, frameId: 1, payload: p, nowNs: 1_000_000)
+        }
+        XCTAssertEqual(buf.count(stream: 1, screenIndex: 0), 1)
+        XCTAssertEqual(buf.count(stream: 1, screenIndex: 1), 1)
+        XCTAssertEqual(buf.count(stream: 1, screenIndex: 2), 1)
+        for screen: UInt8 in 0...2 {
+            let res = buf.retransmits(for: NackPacket(stream: 1, screenIndex: screen, ranges: [.init(firstSeq: 1, count: 1)]),
+                                      rttNs: 0, nowNs: 2_000_000)
+            XCTAssertEqual(res.count, 1)
+            let decoded = try FragmentPacket.decode(res[0])
+            XCTAssertEqual(decoded.header.screenIndex, screen)
+            XCTAssertTrue(decoded.header.isRetransmit)
+            XCTAssertEqual(decoded.data, Data([screen + 0xA0]))
+        }
     }
 
     func testTruncatedPayloadsThrowAndTrailingBytesAreIgnored() throws {

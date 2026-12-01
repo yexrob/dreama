@@ -24,6 +24,7 @@ public enum DreamaClientError: Error, Equatable, LocalizedError {
 
 /// A completely received video frame.
 public struct ReceivedVideoFrame: Sendable {
+    public var screenIndex: UInt8
     public var frameId: UInt32
     public var captureTimeNs: UInt64
     public var frameFlags: UInt8
@@ -34,6 +35,15 @@ public struct ReceivedVideoFrame: Sendable {
     public var receivedCompleteAtLocalNs: UInt64
     public var fragmentCount: Int
     public var retransmittedFragments: Int
+
+    public init(screenIndex: UInt8 = 0, frameId: UInt32, captureTimeNs: UInt64, frameFlags: UInt8, hostDelayUs: UInt32,
+                data: Data, receivedCompleteAtNs: UInt64?, receivedCompleteAtLocalNs: UInt64,
+                fragmentCount: Int, retransmittedFragments: Int) {
+        self.screenIndex = screenIndex; self.frameId = frameId; self.captureTimeNs = captureTimeNs
+        self.frameFlags = frameFlags; self.hostDelayUs = hostDelayUs; self.data = data
+        self.receivedCompleteAtNs = receivedCompleteAtNs; self.receivedCompleteAtLocalNs = receivedCompleteAtLocalNs
+        self.fragmentCount = fragmentCount; self.retransmittedFragments = retransmittedFragments
+    }
 
     public var isKeyframe: Bool { frameFlags & FrameFlags.keyframe != 0 }
     public var hasDepth: Bool { frameFlags & FrameFlags.hasDepth != 0 }
@@ -63,6 +73,8 @@ public enum DreamaClientEvent: Sendable {
     case depth(ReceivedDepthFrame)
     case audio(ReceivedAudioPacket)
     case status(HostStatusSnapshot)
+    /// Protocol v1.1: mid-session secondary screen availability change.
+    case screenStatus(ScreenStatus)
     /// The host ended the stream (STOP_STREAM).
     case streamStopped(StopReason)
     /// No media datagram for 1 s (true) / media flowing again (false).
@@ -81,6 +93,7 @@ public struct DreamaClientStats: Equatable, Sendable {
     public var videoLostFragments: UInt64 = 0
     public var videoMalformed: UInt64 = 0
     public var videoFramesDelivered: UInt64 = 0
+    public var videoFramesDeliveredPerScreen: [UInt8: UInt64] = [:]
     public var videoFramesAbandoned: UInt64 = 0
     public var videoFramesSkipped: UInt64 = 0
     public var retransmittedFragments: UInt64 = 0
@@ -175,16 +188,17 @@ public final class DreamaClient: @unchecked Sendable {
         let cipher: MediaCipher
         let socket: UDPSocket
         let target: SocketAddress
+        let tuning: ReceiverTuning
         var counter: UInt64 = 0
         var replay = ReplayWindow()
-        let video: VideoReceiver
+        var videos: [UInt8: VideoReceiver]
         let depth: DepthReceiver
         var gotMedia = false
         var lastHelloNs: UInt64 = 0
         var lastFeedbackNs: UInt64
         var lastMediaNs: UInt64
         var stalled = false
-        var lastControlKeyframeNs: UInt64 = 0
+        var lastControlKeyframeNs: [UInt8: UInt64] = [:]
         var udpPingsSent = 0
         var lastUdpPingNs: UInt64 = 0
         var bytesSinceFeedback = 0
@@ -192,12 +206,26 @@ public final class DreamaClient: @unchecked Sendable {
         var delaySamples: [(at: UInt64, delay: Int64)] = []
         var timer: DispatchSourceTimer?
 
+        var primaryVideo: VideoReceiver { videos[0]! }
+
         init(started: StreamStarted, cipher: MediaCipher, socket: UDPSocket, target: SocketAddress, tuning: ReceiverTuning, now: UInt64) {
-            self.started = started; self.cipher = cipher; self.socket = socket; self.target = target
-            video = VideoReceiver(tuning: tuning)
+            self.started = started; self.cipher = cipher; self.socket = socket; self.target = target; self.tuning = tuning
+            var v: [UInt8: VideoReceiver] = [0: VideoReceiver(screenIndex: 0, tuning: tuning)]
+            for s in started.setup.extraScreens where s.created && Int(s.screenIndex) < DreamaConstants.maxTotalScreens {
+                v[s.screenIndex] = VideoReceiver(screenIndex: s.screenIndex, tuning: tuning)
+            }
+            videos = v
             depth = DepthReceiver(tuning: tuning)
             lastFeedbackNs = now
             lastMediaNs = now
+        }
+
+        func videoReceiver(for screenIndex: UInt8) -> VideoReceiver? {
+            guard Int(screenIndex) < DreamaConstants.maxTotalScreens else { return nil }
+            if let existing = videos[screenIndex] { return existing }
+            let created = VideoReceiver(screenIndex: screenIndex, tuning: tuning)
+            videos[screenIndex] = created
+            return created
         }
     }
 
@@ -224,15 +252,30 @@ public final class DreamaClient: @unchecked Sendable {
         onQueue {
             var s = stats
             if let m = media {
-                let a = m.video.assembler
-                s.videoFragments = a.uniqueReceived
-                s.videoDuplicates = a.duplicates
-                s.videoLostFragments = a.lostFragments
-                s.videoMalformed = a.malformed
-                s.videoFramesDelivered = m.video.framesDelivered
-                s.videoFramesAbandoned = m.video.framesAbandoned
-                s.videoFramesSkipped = m.video.framesSkipped
-                s.keyframeRequestsSent = m.video.keyframeRequestsSent
+                var frags: UInt64 = 0, dups: UInt64 = 0, lost: UInt64 = 0, malformed: UInt64 = 0
+                var deliv: UInt64 = 0, aband: UInt64 = 0, skipped: UInt64 = 0, kfReq: UInt64 = 0
+                var perScreen: [UInt8: UInt64] = [:]
+                for (idx, v) in m.videos {
+                    let a = v.assembler
+                    frags &+= a.uniqueReceived
+                    dups &+= a.duplicates
+                    lost &+= a.lostFragments
+                    malformed &+= a.malformed
+                    deliv &+= v.framesDelivered
+                    aband &+= v.framesAbandoned
+                    skipped &+= v.framesSkipped
+                    kfReq &+= v.keyframeRequestsSent
+                    perScreen[idx] = v.framesDelivered
+                }
+                s.videoFragments = frags
+                s.videoDuplicates = dups
+                s.videoLostFragments = lost
+                s.videoMalformed = malformed
+                s.videoFramesDelivered = deliv
+                s.videoFramesDeliveredPerScreen = perScreen
+                s.videoFramesAbandoned = aband
+                s.videoFramesSkipped = skipped
+                s.keyframeRequestsSent = kfReq
             }
             s.clockRttNs = clockSync.rttNs
             s.clockOffsetNs = clockSync.offsetNs
@@ -359,6 +402,11 @@ public final class DreamaClient: @unchecked Sendable {
             else { emit(.streamStopped(reason)) }
         case let .status(s):
             emit(.status(s))
+        case let .screenStatus(st):
+            if st.state == .unavailable, st.screenIndex > 0 {
+                media?.videos.removeValue(forKey: st.screenIndex)
+            }
+            emit(.screenStatus(st))
         case let .ping(p):
             let t1 = clock.nowNs()
             conn?.send(.pong(PongMessage(id: p.id, t0: p.t0, t1: t1, t2: clock.nowNs())))
@@ -506,11 +554,16 @@ public final class DreamaClient: @unchecked Sendable {
         queue.async { [self] in conn?.send(.setStreamParams(p)) }
     }
 
-    /// Sends REQUEST_KEYFRAME on the control channel.
-    public func requestKeyframe() {
+    /// Sends REQUEST_KEYFRAME (screen 0) or REQUEST_KEYFRAME_SCREEN (screen > 0) on the control channel.
+    public func requestKeyframe(screenIndex: UInt8 = 0) {
         queue.async { [self] in
-            let last = media?.video.lastDeliveredFrameId ?? 0
-            conn?.send(.requestKeyframe(KeyframeRequest(lastGoodFrameId: last, requestId: 0)))
+            let last = media?.videos[screenIndex]?.lastDeliveredFrameId ?? 0
+            let req = KeyframeRequest(lastGoodFrameId: last, requestId: 0, screenIndex: screenIndex)
+            if screenIndex == 0 {
+                conn?.send(.requestKeyframe(req))
+            } else {
+                conn?.send(.requestKeyframeScreen(req))
+            }
         }
     }
 
@@ -543,8 +596,9 @@ public final class DreamaClient: @unchecked Sendable {
         media = nil
         m.timer?.cancel()
         m.socket.close()
-        stats.videoFragments = m.video.assembler.uniqueReceived
-        stats.videoFramesDelivered = m.video.framesDelivered
+        stats.videoFragments = m.videos.values.reduce(0) { $0 &+ $1.assembler.uniqueReceived }
+        stats.videoFramesDelivered = m.videos.values.reduce(0) { $0 &+ $1.framesDelivered }
+        stats.videoFramesDeliveredPerScreen = m.videos.mapValues(\.framesDelivered)
     }
 
     // MARK: Media send
@@ -573,17 +627,36 @@ public final class DreamaClient: @unchecked Sendable {
         if !m.gotMedia && now.since(m.lastHelloNs) >= 100_000_000 { sendUdpHello(m) }
 
         let rtt = clockSync.rttNs ?? 0
-        let vr = m.video.poll(nowNs: now, rttNs: rtt)
-        for n in vr.nacks { sendMedia(m, type: MediaType.nack, payload: n.encoded()); stats.nackPacketsSent &+= 1 }
-        if let k = vr.keyframeRequest {
-            sendMedia(m, type: MediaType.keyframeRequest, payload: k.encoded())
-            // Fallback over TCP when the media path looks dead.
-            if now.since(m.lastMediaNs) >= 300_000_000, now.since(m.lastControlKeyframeNs) >= 300_000_000 {
-                m.lastControlKeyframeNs = now
-                conn?.send(.requestKeyframe(k))
+        for screenIdx in m.videos.keys.sorted() {
+            guard let v = m.videos[screenIdx] else { continue }
+            let vr = v.poll(nowNs: now, rttNs: rtt)
+            for n in vr.nacks {
+                if screenIdx == 0 {
+                    sendMedia(m, type: MediaType.nack, payload: n.encoded())
+                } else {
+                    sendMedia(m, type: MediaType.nackScreen, payload: n.encodedWithScreen())
+                }
+                stats.nackPacketsSent &+= 1
             }
+            if let k = vr.keyframeRequest {
+                if screenIdx == 0 {
+                    sendMedia(m, type: MediaType.keyframeRequest, payload: k.encoded())
+                } else {
+                    sendMedia(m, type: MediaType.keyframeRequestScreen, payload: k.encodedWithScreen())
+                }
+                // Fallback over TCP when the media path looks dead.
+                let lastCtrl = m.lastControlKeyframeNs[screenIdx] ?? 0
+                if now.since(m.lastMediaNs) >= 300_000_000, now.since(lastCtrl) >= 300_000_000 {
+                    m.lastControlKeyframeNs[screenIdx] = now
+                    if screenIdx == 0 {
+                        conn?.send(.requestKeyframe(k))
+                    } else {
+                        conn?.send(.requestKeyframeScreen(k))
+                    }
+                }
+            }
+            deliver(vr.delivered, m)
         }
-        deliver(vr.delivered, m)
         for n in m.depth.poll(nowNs: now, rttNs: rtt) { sendMedia(m, type: MediaType.nack, payload: n.encoded()); stats.nackPacketsSent &+= 1 }
 
         if now.since(m.lastFeedbackNs) >= 100_000_000 { sendFeedback(m, now: now) }
@@ -617,11 +690,15 @@ public final class DreamaClient: @unchecked Sendable {
                 qd = Int32(clamping: max(0, mean - minDelay) / 1000)
             }
         }
-        let a = m.video.assembler
-        let fb = FeedbackPacket(highestVideoSeq: a.highestSequence, videoReceived: UInt32(truncatingIfNeeded: a.uniqueReceived),
-                                videoLost: UInt32(truncatingIfNeeded: a.lostFragments),
-                                lastDecodedFrameId: m.video.lastDeliveredFrameId,
-                                framesDropped: UInt32(truncatingIfNeeded: m.video.framesDropped),
+        let primary = m.primaryVideo
+        let totalReceived = m.videos.values.reduce(UInt64(0)) { $0 &+ $1.assembler.uniqueReceived }
+        let totalLost = m.videos.values.reduce(UInt64(0)) { $0 &+ $1.assembler.lostFragments }
+        let totalDropped = m.videos.values.reduce(UInt64(0)) { $0 &+ $1.framesDropped }
+        let fb = FeedbackPacket(highestVideoSeq: primary.assembler.highestSequence,
+                                videoReceived: UInt32(truncatingIfNeeded: totalReceived),
+                                videoLost: UInt32(truncatingIfNeeded: totalLost),
+                                lastDecodedFrameId: primary.lastDeliveredFrameId,
+                                framesDropped: UInt32(truncatingIfNeeded: totalDropped),
                                 queueDelayUs: qd, receiveKbps: kbps)
         stats.feedbackSent &+= 1
         stats.lastFeedback = fb
@@ -648,14 +725,15 @@ public final class DreamaClient: @unchecked Sendable {
         switch header.type {
         case MediaType.video:
             guard let p = try? FragmentPacket.decode(payload) else { return }
-            if p.header.fragIndex == 0, !p.header.isRetransmit, let off = clockSync.offsetNs {
+            guard let receiver = m.videoReceiver(for: p.header.screenIndex) else { return }
+            if p.header.screenIndex == 0, p.header.fragIndex == 0, !p.header.isRetransmit, let off = clockSync.offsetNs {
                 // One-way delay: arrival (host clock) − first fragment send time (capture + hostDelay).
                 let arrivalHost = Int64(bitPattern: now) &+ off
                 let sent = Int64(bitPattern: p.header.captureTimeNs) &+ Int64(p.header.hostDelayUs) * 1000
                 m.delaySamples.append((now, arrivalHost &- sent))
                 if m.delaySamples.count > 4096 { m.delaySamples.removeFirst(m.delaySamples.count - 4096) }
             }
-            deliver(m.video.ingest(p, nowNs: now), m)
+            deliver(receiver.ingest(p, nowNs: now), m)
         case MediaType.depth:
             guard let p = try? FragmentPacket.decode(payload), let f = m.depth.ingest(p, nowNs: now) else { return }
             stats.depthFramesDelivered &+= 1
@@ -677,8 +755,8 @@ public final class DreamaClient: @unchecked Sendable {
     private func deliver(_ frames: [AssembledFrame], _ m: MediaState) {
         for f in frames {
             stats.retransmittedFragments &+= UInt64(f.retransmittedFragments)
-            emit(.video(ReceivedVideoFrame(frameId: f.frameId, captureTimeNs: f.captureTimeNs, frameFlags: f.frameFlags,
-                                           hostDelayUs: f.hostDelayUs, data: f.data,
+            emit(.video(ReceivedVideoFrame(screenIndex: f.screenIndex, frameId: f.frameId, captureTimeNs: f.captureTimeNs,
+                                           frameFlags: f.frameFlags, hostDelayUs: f.hostDelayUs, data: f.data,
                                            receivedCompleteAtNs: clockSync.toHost(localNs: f.completedAtNs),
                                            receivedCompleteAtLocalNs: f.completedAtNs, fragmentCount: f.fragmentCount,
                                            retransmittedFragments: f.retransmittedFragments)))

@@ -194,6 +194,7 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         case let .key(vk, down, modifiers): return .key(vk: vk, down: down, modifiers: InputModifiers(rawValue: modifiers))
         case let .text(text): return .text(text)
         case let .modifiers(m): return .modifiers(InputModifiers(rawValue: m))
+        case let .pointerMoveScreen(_, x, y): return .pointerMove(x: x, y: y)
         }
     }
 }

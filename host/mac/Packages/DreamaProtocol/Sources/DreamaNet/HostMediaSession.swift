@@ -11,19 +11,21 @@ final class HostMediaSession: @unchecked Sendable {
         var addressLearned: () -> Void = {}
         var paused: (Bool) -> Void = { _ in }
         var timedOut: () -> Void = {}
-        var keyframeRequested: () -> Void = {}
+        var keyframeRequested: (UInt8) -> Void = { _ in }
         var bitrateChanged: (UInt32) -> Void = { _ in }
     }
 
     /// Per-frame context shared by its queued fragments.
     private final class FrameContext {
         let stream: UInt8
+        let screenIndex: UInt8
         let frameId: UInt32
         let captureTimeNs: UInt64
         var hostDelayUs: UInt32?
         var started = false
-        init(stream: UInt8, frameId: UInt32, captureTimeNs: UInt64, hostDelayUs: UInt32?) {
-            self.stream = stream; self.frameId = frameId; self.captureTimeNs = captureTimeNs; self.hostDelayUs = hostDelayUs
+        init(stream: UInt8, screenIndex: UInt8 = 0, frameId: UInt32, captureTimeNs: UInt64, hostDelayUs: UInt32?) {
+            self.stream = stream; self.screenIndex = screenIndex; self.frameId = frameId
+            self.captureTimeNs = captureTimeNs; self.hostDelayUs = hostDelayUs
         }
     }
 
@@ -45,11 +47,12 @@ final class HostMediaSession: @unchecked Sendable {
     private var replay = ReplayWindow()
     private var peer: SocketAddress?
     private var pacer: Pacer<Item>
-    private var videoFragmenter = Fragmenter()
+    private var videoFragmenters: [UInt8: Fragmenter] = [0: Fragmenter()]
     private var depthFragmenter = Fragmenter()
     private let retransmit = RetransmitBuffer()
     private let bitrate: BitrateController
-    private var keyframeFilter = KeyframeRequestFilter()
+    private var keyframeFilters: [UInt8: KeyframeRequestFilter] = [0: KeyframeRequestFilter()]
+    private var activeScreens: Set<UInt8> = [0]
     private var audioSeq: UInt32 = 0
     private var latestDepthFrameId: UInt32 = 0
     private var pendingDepth: FrameContext?
@@ -67,7 +70,7 @@ final class HostMediaSession: @unchecked Sendable {
     var udpPort: UInt16 { socket.localPort }
 
     init(sessionId: UInt32, key: Data, port: UInt16, initialBitrateKbps: UInt32, maxBitrateKbps: UInt32,
-         clock: MonotonicClock, logger: DreamaLogger, conditioner: LinkConditioner?) throws {
+         activeScreens: [UInt8] = [0], clock: MonotonicClock, logger: DreamaLogger, conditioner: LinkConditioner?) throws {
         self.sessionId = sessionId
         queue = DispatchQueue(label: "dreama.server.media", qos: .userInteractive)
         cipher = try MediaCipher(key: key, sessionId: sessionId)
@@ -80,6 +83,11 @@ final class HostMediaSession: @unchecked Sendable {
         pacer = Pacer(targetBitrateKbps: bitrate.targetKbps)
         lastAuthNs = now
         stats.targetBitrateKbps = bitrate.targetKbps
+        self.activeScreens = Set(activeScreens).union([0])
+        for s in self.activeScreens {
+            videoFragmenters[s] = Fragmenter()
+            keyframeFilters[s] = KeyframeRequestFilter()
+        }
     }
 
     func start() {
@@ -126,8 +134,14 @@ final class HostMediaSession: @unchecked Sendable {
     func submitVideo(_ f: VideoFrameOut) {
         queue.async { [self] in
             guard !stopped else { return }
+            let screen = f.screenIndex
+            guard Int(screen) < DreamaConstants.maxTotalScreens else { return }
             let now = clock.nowNs()
-            if f.isKeyframe { keyframeFilter.noteKeyframeSubmitted(frameId: f.frameId, nowNs: now) }
+            if f.isKeyframe {
+                var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
+                kf.noteKeyframeSubmitted(frameId: f.frameId, nowNs: now)
+                keyframeFilters[screen] = kf
+            }
             guard peer != nil else {
                 updateStats { $0.videoFramesDropped += 1; $0.datagramsNoAddress += 1 }
                 return
@@ -135,7 +149,7 @@ final class HostMediaSession: @unchecked Sendable {
             var flags: UInt8 = 0
             if f.isKeyframe { flags |= FrameFlags.keyframe }
             if f.hasParameterSets { flags |= FrameFlags.parameterSets }
-            if f.hasDepth { flags |= FrameFlags.hasDepth }
+            if screen == 0 && f.hasDepth { flags |= FrameFlags.hasDepth }
             guard let layout = Fragmenter.layout(frameSize: f.data.count) else {
                 updateStats { $0.videoFramesDropped += 1 }
                 return
@@ -144,12 +158,19 @@ final class HostMediaSession: @unchecked Sendable {
             if pacer.queuedBytes + bytes > pacer.maxQueuedBytes {
                 // Never queue without bound: drop the frame and ask the encoder for an IDR.
                 updateStats { $0.videoFramesDropped += 1 }
-                logger.log(.warning, "media", "pacer full, dropping video frame \(f.frameId)")
-                if keyframeFilter.forceRequest(nowNs: now) { callbacks.keyframeRequested() }
+                logger.log(.warning, "media", "pacer full, dropping video frame \(f.frameId) screen \(screen)")
+                var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
+                let send = kf.forceRequest(nowNs: now)
+                keyframeFilters[screen] = kf
+                if send { callbacks.keyframeRequested(screen) }
                 return
             }
-            let ctx = FrameContext(stream: 1, frameId: f.frameId, captureTimeNs: f.captureTimeNs, hostDelayUs: nil)
-            for frag in videoFragmenter.fragment(frameId: f.frameId, frameFlags: flags, captureTimeNs: f.captureTimeNs, data: f.data) {
+            let ctx = FrameContext(stream: 1, screenIndex: screen, frameId: f.frameId, captureTimeNs: f.captureTimeNs, hostDelayUs: nil)
+            var fragmenter = videoFragmenters[screen] ?? Fragmenter()
+            let frags = fragmenter.fragment(frameId: f.frameId, frameFlags: flags, screenIndex: screen,
+                                            captureTimeNs: f.captureTimeNs, data: f.data)
+            videoFragmenters[screen] = fragmenter
+            for frag in frags {
                 pacer.enqueue(.fragment(ctx, frag), size: frag.data.count + 64, priority: .normal)
             }
             updateStats { $0.videoFramesSent += 1 }
@@ -205,11 +226,28 @@ final class HostMediaSession: @unchecked Sendable {
         }
     }
 
-    /// REQUEST_KEYFRAME from the control channel.
+    /// REQUEST_KEYFRAME / REQUEST_KEYFRAME_SCREEN from the control channel.
     func handleKeyframeRequest(_ r: KeyframeRequest) {
         queue.async { [self] in
-            if keyframeFilter.shouldForward(r, nowNs: clock.nowNs()) { callbacks.keyframeRequested() }
+            forwardKeyframeRequest(r, nowNs: clock.nowNs())
         }
+    }
+
+    /// Marks a secondary screen inactive (no longer sends keyframe requests on reconnect/address change).
+    func markScreenInactive(_ screenIndex: UInt8) {
+        guard screenIndex > 0 else { return }
+        queue.async { [self] in
+            activeScreens.remove(screenIndex)
+        }
+    }
+
+    private func forwardKeyframeRequest(_ r: KeyframeRequest, nowNs: UInt64) {
+        let screen = r.screenIndex
+        guard Int(screen) < DreamaConstants.maxTotalScreens else { return }
+        var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
+        let should = kf.shouldForward(r, nowNs: nowNs)
+        keyframeFilters[screen] = kf
+        if should { callbacks.keyframeRequested(screen) }
     }
 
     private func applyBitrate(_ kbps: UInt32) {
@@ -252,7 +290,8 @@ final class HostMediaSession: @unchecked Sendable {
                 ctx.started = true
                 f.header.hostDelayUs = ctx.hostDelayUs ?? 0
                 let payload = f.encoded()
-                retransmit.store(stream: ctx.stream, seq: f.header.streamSeq, frameId: ctx.frameId, payload: payload, nowNs: now)
+                retransmit.store(stream: ctx.stream, screenIndex: ctx.screenIndex, seq: f.header.streamSeq,
+                                 frameId: ctx.frameId, payload: payload, nowNs: now)
                 sendSealed(type: ctx.stream == 1 ? MediaType.video : MediaType.depth, payload: payload, to: p)
             case let .plain(type, payload):
                 sendSealed(type: type, payload: payload, to: p)
@@ -303,7 +342,12 @@ final class HostMediaSession: @unchecked Sendable {
                 needsKeyframeOnAddress = false
                 callbacks.addressLearned()
                 // Anything encoded before this point went nowhere.
-                if keyframeFilter.forceRequest(nowNs: rxNs) { callbacks.keyframeRequested() }
+                for screen in activeScreens.sorted() {
+                    var kf = keyframeFilters[screen] ?? KeyframeRequestFilter()
+                    let should = kf.forceRequest(nowNs: rxNs)
+                    keyframeFilters[screen] = kf
+                    if should { callbacks.keyframeRequested(screen) }
+                }
             }
         }
 
@@ -312,21 +356,20 @@ final class HostMediaSession: @unchecked Sendable {
             break
         case MediaType.nack:
             guard let nack = try? NackPacket.decode(payload) else { return }
-            updateStats { $0.nacksReceived += 1 }
-            guard nack.stream == 1 || nack.stream == 2 else { return }
-            let resend = retransmit.retransmits(for: nack, rttNs: 0, nowNs: rxNs,
-                                                minFrameId: nack.stream == 2 ? latestDepthFrameId : nil)
-            let type = nack.stream == 1 ? MediaType.video : MediaType.depth
-            for p in resend { pacer.enqueue(.plain(type: type, payload: p), size: p.count + 32, priority: .high) }
-            updateStats { $0.retransmits += UInt64(resend.count) }
-            pump()
+            handleNack(nack, rxNs: rxNs)
+        case MediaType.nackScreen:
+            guard let nack = try? NackPacket.decodeWithScreen(payload) else { return }
+            handleNack(nack, rxNs: rxNs)
         case MediaType.feedback:
             guard let fb = try? FeedbackPacket.decode(payload) else { return }
             updateStats { $0.feedbackReceived += 1; $0.lastFeedback = fb }
             if let new = bitrate.onFeedback(fb, nowNs: rxNs) { applyBitrate(new) }
         case MediaType.keyframeRequest:
             guard let r = try? KeyframeRequest.decode(payload) else { return }
-            if keyframeFilter.shouldForward(r, nowNs: rxNs) { callbacks.keyframeRequested() }
+            forwardKeyframeRequest(r, nowNs: rxNs)
+        case MediaType.keyframeRequestScreen:
+            guard let r = try? KeyframeRequest.decodeWithScreen(payload) else { return }
+            forwardKeyframeRequest(r, nowNs: rxNs)
         case MediaType.udpPing:
             guard let ping = try? PingMessage.decode(payload) else { return }
             // Bypass the pacer so t2 is the real send time.
@@ -335,5 +378,17 @@ final class HostMediaSession: @unchecked Sendable {
         default:
             break // unknown types are skipped
         }
+    }
+
+    private func handleNack(_ nack: NackPacket, rxNs: UInt64) {
+        updateStats { $0.nacksReceived += 1 }
+        guard nack.stream == 1 || (nack.stream == 2 && nack.screenIndex == 0) else { return }
+        guard Int(nack.screenIndex) < DreamaConstants.maxTotalScreens else { return }
+        let resend = retransmit.retransmits(for: nack, rttNs: 0, nowNs: rxNs,
+                                            minFrameId: nack.stream == 2 ? latestDepthFrameId : nil)
+        let type = nack.stream == 1 ? MediaType.video : MediaType.depth
+        for p in resend { pacer.enqueue(.plain(type: type, payload: p), size: p.count + 32, priority: .high) }
+        updateStats { $0.retransmits += UInt64(resend.count) }
+        pump()
     }
 }

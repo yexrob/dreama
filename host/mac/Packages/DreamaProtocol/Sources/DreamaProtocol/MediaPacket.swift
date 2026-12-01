@@ -13,6 +13,8 @@ public enum MediaType {
     public static let feedback: UInt8 = 0x12
     public static let keyframeRequest: UInt8 = 0x13
     public static let udpPing: UInt8 = 0x14
+    public static let nackScreen: UInt8 = 0x15
+    public static let keyframeRequestScreen: UInt8 = 0x16
 }
 
 /// The 16-byte clear-text header of every media datagram (also the GCM AAD).

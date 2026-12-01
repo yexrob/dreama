@@ -7,6 +7,8 @@ public struct ServerConfiguration {
     public var hostName: String
     public var hostVersion: String
     public var hostCaps: UInt32
+    /// Optional dynamic capability provider (evaluated on every HELLO so runtime toggles take effect).
+    public var hostCapsProvider: (@Sendable () -> UInt32)?
     public var stateDirectory: URL
     public var advertise: Bool = true
 
@@ -110,6 +112,8 @@ public enum StreamStartError: Error, Equatable, Sendable {
 
 /// One encoded video access unit.
 public struct VideoFrameOut: Sendable {
+    /// 0 = primary display, 1 = virtual screen 2 (right), 2 = virtual screen 3 (left).
+    public var screenIndex: UInt8
     public var frameId: UInt32
     /// CLOCK_UPTIME_RAW nanoseconds of capture.
     public var captureTimeNs: UInt64
@@ -119,9 +123,10 @@ public struct VideoFrameOut: Sendable {
     /// Annex B bytes.
     public var data: Data
 
-    public init(frameId: UInt32, captureTimeNs: UInt64, isKeyframe: Bool, hasDepth: Bool, hasParameterSets: Bool, data: Data) {
-        self.frameId = frameId; self.captureTimeNs = captureTimeNs; self.isKeyframe = isKeyframe
-        self.hasDepth = hasDepth; self.hasParameterSets = hasParameterSets; self.data = data
+    public init(screenIndex: UInt8 = 0, frameId: UInt32, captureTimeNs: UInt64, isKeyframe: Bool, hasDepth: Bool,
+                hasParameterSets: Bool, data: Data) {
+        self.screenIndex = screenIndex; self.frameId = frameId; self.captureTimeNs = captureTimeNs
+        self.isKeyframe = isKeyframe; self.hasDepth = hasDepth; self.hasParameterSets = hasParameterSets; self.data = data
     }
 }
 
@@ -188,6 +193,7 @@ public protocol DreamaServerDelegate: AnyObject {
     func server(_ s: DreamaServer, streamPaused paused: Bool)
     func server(_ s: DreamaServer, paramsChanged p: StreamParams)
     func serverKeyframeRequested(_ s: DreamaServer)
+    func server(_ s: DreamaServer, keyframeRequestedForScreen screenIndex: UInt8)
     func server(_ s: DreamaServer, targetBitrateKbps kbps: UInt32)
     func server(_ s: DreamaServer, input e: InputEvent)
     /// The pairing window opened or closed (user action, expiry, or a successful pairing).
@@ -196,4 +202,7 @@ public protocol DreamaServerDelegate: AnyObject {
 
 public extension DreamaServerDelegate {
     func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) {}
+    func server(_ s: DreamaServer, keyframeRequestedForScreen screenIndex: UInt8) {
+        if screenIndex == 0 { serverKeyframeRequested(s) }
+    }
 }

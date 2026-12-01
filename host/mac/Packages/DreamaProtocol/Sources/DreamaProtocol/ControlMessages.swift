@@ -17,6 +17,8 @@ public enum ControlType {
     public static let stopStream: UInt8 = 0x12
     public static let setStreamParams: UInt8 = 0x14
     public static let requestKeyframe: UInt8 = 0x15
+    public static let screenStatus: UInt8 = 0x16
+    public static let requestKeyframeScreen: UInt8 = 0x17
     public static let ping: UInt8 = 0x20
     public static let pong: UInt8 = 0x21
     public static let status: UInt8 = 0x30
@@ -27,6 +29,7 @@ public enum ControlType {
     public static let key: UInt8 = 0x44
     public static let text: UInt8 = 0x45
     public static let modifiers: UInt8 = 0x46
+    public static let pointerMoveScreen: UInt8 = 0x47
     public static let bye: UInt8 = 0x7F
 }
 
@@ -109,6 +112,8 @@ public enum ClientCaps {
     public static let depthKind1: UInt32 = 1 << 6
     public static let sendsInput: UInt32 = 1 << 7
     public static let sbs: UInt32 = 1 << 8
+    /// Protocol v1.1: supports up to 2 extra virtual screens alongside the primary display.
+    public static let multiScreen: UInt32 = 1 << 9
 }
 
 /// Mac capability bits (`HELLO_ACK.hostCaps`).
@@ -124,6 +129,8 @@ public enum HostCaps {
     public static let depthKind1: UInt32 = 1 << 8
     public static let convergenceStrength: UInt32 = 1 << 9
     public static let sceneCutFlag: UInt32 = 1 << 10
+    /// Protocol v1.1: can create virtual displays for extra screens and the user allows it.
+    public static let multiScreen: UInt32 = 1 << 11
     public static let frameInterpolation: UInt32 = 1 << 16
     public static let sbs: UInt32 = 1 << 17
 }
@@ -134,25 +141,27 @@ public struct HelloAck: Equatable, Sendable {
     public var version: UInt16
     public var hostCaps: UInt32
     public var paired: Bool
+    /// Minor protocol version (byte 11, was reserved 0 in v1.0; v1.1 sends 1).
+    public var minorVersion: UInt8
     public var hostId: String
     public var hostName: String
     public var hostVersion: String
 
     public init(magic: UInt32 = DreamaConstants.magic, version: UInt16, hostCaps: UInt32, paired: Bool,
-                hostId: String, hostName: String, hostVersion: String) {
+                minorVersion: UInt8 = 0, hostId: String, hostName: String, hostVersion: String) {
         self.magic = magic; self.version = version; self.hostCaps = hostCaps; self.paired = paired
-        self.hostId = hostId; self.hostName = hostName; self.hostVersion = hostVersion
+        self.minorVersion = minorVersion; self.hostId = hostId; self.hostName = hostName; self.hostVersion = hostVersion
     }
 
     func encode(_ w: inout ByteWriter) {
-        w.u32(magic); w.u16(version); w.u32(hostCaps); w.u8(paired ? 1 : 0); w.u8(0)
+        w.u32(magic); w.u16(version); w.u32(hostCaps); w.u8(paired ? 1 : 0); w.u8(minorVersion)
         w.string(hostId); w.string(hostName); w.string(hostVersion)
     }
 
     static func decode(_ r: inout ByteReader) throws -> HelloAck {
         let magic = try r.u32(), version = try r.u16(), caps = try r.u32(), paired = try r.u8()
-        _ = try r.u8()
-        return HelloAck(magic: magic, version: version, hostCaps: caps, paired: paired == 1,
+        let minor = try r.u8()
+        return HelloAck(magic: magic, version: version, hostCaps: caps, paired: paired == 1, minorVersion: minor,
                         hostId: try r.string(), hostName: try r.string(), hostVersion: try r.string())
     }
 }
@@ -198,6 +207,12 @@ public struct StartStreamRequest: Equatable, Sendable {
         public static let sbs: UInt8 = 1 << 5
     }
 
+    /// `extraScreenFlags` bits (byte 28 of `START_STREAM`, inside former `reserved2`).
+    public enum ExtraScreenFlag {
+        /// Request 1920×1080 @ 1x ("普通") instead of default 2560×1440 HiDPI-capable.
+        public static let normalResolution: UInt8 = 1 << 0
+    }
+
     public var videoCodecs: UInt8
     public var audioCodecs: UInt8
     public var flags: UInt8
@@ -211,26 +226,36 @@ public struct StartStreamRequest: Equatable, Sendable {
     public var depthFps: UInt16
     public var depthKind: UInt8
     public var depthCodec: UInt8
+    /// Protocol v1.1: requested extra virtual displays (0..2; byte 26).
+    public var extraScreens: UInt8
+    /// Protocol v1.1: requested secondary screen fps (0 = default 30, or 30/60; byte 27).
+    public var extraScreenFps: UInt8
+    /// Protocol v1.1: extra virtual display option bits (`ExtraScreenFlag`; byte 28).
+    public var extraScreenFlags: UInt8
 
     public init(videoCodecs: UInt8 = 0b01, audioCodecs: UInt8 = 0b001, flags: UInt8 = Flag.depth | Flag.input,
                 maxWidth: UInt16 = 1920, maxHeight: UInt16 = 1080, fps: UInt16 = 60, maxBitrateKbps: UInt32 = 40000,
                 displayId: UInt32 = 0, depthWidth: UInt16 = 512, depthHeight: UInt16 = 288, depthFps: UInt16 = 0,
-                depthKind: UInt8 = 0, depthCodec: UInt8 = 1) {
+                depthKind: UInt8 = 0, depthCodec: UInt8 = 1, extraScreens: UInt8 = 0, extraScreenFps: UInt8 = 0,
+                extraScreenFlags: UInt8 = 0) {
         self.videoCodecs = videoCodecs; self.audioCodecs = audioCodecs; self.flags = flags
         self.maxWidth = maxWidth; self.maxHeight = maxHeight; self.fps = fps; self.maxBitrateKbps = maxBitrateKbps
         self.displayId = displayId; self.depthWidth = depthWidth; self.depthHeight = depthHeight
         self.depthFps = depthFps; self.depthKind = depthKind; self.depthCodec = depthCodec
+        self.extraScreens = extraScreens; self.extraScreenFps = extraScreenFps; self.extraScreenFlags = extraScreenFlags
     }
 
     public var wantsDepth: Bool { flags & Flag.depth != 0 }
     public var wantsInput: Bool { flags & Flag.input != 0 }
     public var muteHost: Bool { flags & Flag.muteHost != 0 }
     public var alignedDepth: Bool { flags & Flag.alignedDepth != 0 }
+    public var wantsNormalExtraResolution: Bool { extraScreenFlags & ExtraScreenFlag.normalResolution != 0 }
 
     func encode(_ w: inout ByteWriter) {
         w.u8(videoCodecs); w.u8(audioCodecs); w.u8(flags); w.u8(0)
         w.u16(maxWidth); w.u16(maxHeight); w.u16(fps); w.u32(maxBitrateKbps); w.u32(displayId)
-        w.u16(depthWidth); w.u16(depthHeight); w.u16(depthFps); w.u8(depthKind); w.u8(depthCodec); w.u32(0)
+        w.u16(depthWidth); w.u16(depthHeight); w.u16(depthFps); w.u8(depthKind); w.u8(depthCodec)
+        w.u8(extraScreens); w.u8(extraScreenFps); w.u8(extraScreenFlags); w.u8(0)
     }
 
     static func decode(_ r: inout ByteReader) throws -> StartStreamRequest {
@@ -238,10 +263,58 @@ public struct StartStreamRequest: Equatable, Sendable {
         _ = try r.u8()
         let mw = try r.u16(), mh = try r.u16(), fps = try r.u16(), br = try r.u32(), disp = try r.u32()
         let dw = try r.u16(), dh = try r.u16(), dfps = try r.u16(), dk = try r.u8(), dc = try r.u8()
-        _ = try r.u32()
+        let extraScreens = try r.u8(), extraFps = try r.u8(), extraFlags = try r.u8()
+        _ = try r.u8()
         return StartStreamRequest(videoCodecs: vc, audioCodecs: ac, flags: flags, maxWidth: mw, maxHeight: mh,
                                   fps: fps, maxBitrateKbps: br, displayId: disp, depthWidth: dw, depthHeight: dh,
-                                  depthFps: dfps, depthKind: dk, depthCodec: dc)
+                                  depthFps: dfps, depthKind: dk, depthCodec: dc, extraScreens: extraScreens,
+                                  extraScreenFps: extraFps, extraScreenFlags: extraFlags)
+    }
+}
+
+/// Per-screen description appended to `STREAM_STARTED` when multi-screen is active (16 bytes on wire).
+public struct ExtraScreenInfo: Equatable, Sendable {
+    public static let encodedSize = 16
+
+    public enum Flag {
+        public static let created: UInt8 = 1 << 0
+    }
+
+    /// 1 = screen 2 (right of primary), 2 = screen 3 (left of primary).
+    public var screenIndex: UInt8
+    /// True when the virtual display, capture and encoder all started successfully.
+    public var created: Bool
+    /// 1 HEVC, 2 H.264, 0 none (when not created).
+    public var videoCodec: UInt8
+    /// Actual frame rate (e.g. 30 or 60; 0 if not created).
+    public var fps: UInt8
+    public var width: UInt16
+    public var height: UInt16
+    public var displayWidth: UInt32
+    public var displayHeight: UInt32
+
+    public init(screenIndex: UInt8, created: Bool, videoCodec: UInt8 = 1, fps: UInt8 = 30,
+                width: UInt16 = 0, height: UInt16 = 0, displayWidth: UInt32 = 0, displayHeight: UInt32 = 0) {
+        self.screenIndex = screenIndex; self.created = created; self.videoCodec = videoCodec; self.fps = fps
+        self.width = width; self.height = height; self.displayWidth = displayWidth; self.displayHeight = displayHeight
+    }
+
+    func encode(_ w: inout ByteWriter) {
+        w.u8(screenIndex)
+        w.u8(created ? Flag.created : 0)
+        w.u8(videoCodec)
+        w.u8(fps)
+        w.u16(width)
+        w.u16(height)
+        w.u32(displayWidth)
+        w.u32(displayHeight)
+    }
+
+    static func decode(_ r: inout ByteReader) throws -> ExtraScreenInfo {
+        let idx = try r.u8(), flags = try r.u8(), codec = try r.u8(), fps = try r.u8()
+        let w = try r.u16(), h = try r.u16(), dw = try r.u32(), dh = try r.u32()
+        return ExtraScreenInfo(screenIndex: idx, created: flags & Flag.created != 0, videoCodec: codec, fps: fps,
+                               width: w, height: h, displayWidth: dw, displayHeight: dh)
     }
 }
 
@@ -265,24 +338,33 @@ public struct StreamSetup: Equatable, Sendable {
     public var depthKind: UInt8
     public var depthCodec: UInt8
     public var audioConfig: Data
+    /// Protocol v1.1: per-screen status for requested extra virtual screens (empty for v1 single-screen).
+    public var extraScreens: [ExtraScreenInfo]
 
     public init(videoCodec: UInt8 = 1, audioCodec: UInt8 = 1, width: UInt16, height: UInt16, fps: UInt16,
                 initialBitrateKbps: UInt32, displayWidth: UInt32, displayHeight: UInt32,
                 audioSampleRate: UInt32 = 48000, audioChannels: UInt8 = 2, audioFrameSamples: UInt16 = 480,
                 depthWidth: UInt16 = 0, depthHeight: UInt16 = 0, depthFps: UInt16 = 0, depthKind: UInt8 = 0,
-                depthCodec: UInt8 = 0, audioConfig: Data = Data()) {
+                depthCodec: UInt8 = 0, audioConfig: Data = Data(), extraScreens: [ExtraScreenInfo] = []) {
         self.videoCodec = videoCodec; self.audioCodec = audioCodec; self.width = width; self.height = height
         self.fps = fps; self.initialBitrateKbps = initialBitrateKbps; self.displayWidth = displayWidth
         self.displayHeight = displayHeight; self.audioSampleRate = audioSampleRate
         self.audioChannels = audioChannels; self.audioFrameSamples = audioFrameSamples
         self.depthWidth = depthWidth; self.depthHeight = depthHeight; self.depthFps = depthFps
         self.depthKind = depthKind; self.depthCodec = depthCodec; self.audioConfig = audioConfig
+        self.extraScreens = extraScreens
     }
 }
 
 /// `STREAM_STARTED` (0x11).
 public struct StreamStarted: Equatable, Sendable {
     public static let minSize = 76
+
+    public enum Flag {
+        /// Byte 63 bit 0: a length-checked trailing extra-screens block follows `audioConfig`.
+        public static let hasExtraScreens: UInt8 = 1 << 0
+    }
+
     public var sessionId: UInt32
     public var udpPort: UInt16
     public var mediaKey: Data // 32 bytes
@@ -294,15 +376,23 @@ public struct StreamStarted: Equatable, Sendable {
 
     func encode(_ w: inout ByteWriter) {
         let s = setup
+        let flags: UInt8 = s.extraScreens.isEmpty ? 0 : Flag.hasExtraScreens
         w.u32(sessionId); w.u16(udpPort)
         var key = mediaKey.prefix(32)
         if key.count < 32 { key.append(Data(count: 32 - key.count)) }
         w.raw(key)
         w.u8(s.videoCodec); w.u8(s.audioCodec); w.u16(s.width); w.u16(s.height); w.u16(s.fps)
         w.u32(s.initialBitrateKbps); w.u32(s.displayWidth); w.u32(s.displayHeight); w.u32(s.audioSampleRate)
-        w.u8(s.audioChannels); w.u8(0); w.u16(s.audioFrameSamples)
+        w.u8(s.audioChannels); w.u8(flags); w.u16(s.audioFrameSamples)
         w.u16(s.depthWidth); w.u16(s.depthHeight); w.u16(s.depthFps); w.u8(s.depthKind); w.u8(s.depthCodec)
         w.bytes(s.audioConfig)
+        if !s.extraScreens.isEmpty {
+            let count = min(s.extraScreens.count, Int(UInt8.max))
+            let blockLen = UInt16(1 + count * ExtraScreenInfo.encodedSize)
+            w.u16(blockLen)
+            w.u8(UInt8(count))
+            for item in s.extraScreens.prefix(count) { item.encode(&w) }
+        }
     }
 
     static func decode(_ r: inout ByteReader) throws -> StreamStarted {
@@ -310,14 +400,26 @@ public struct StreamStarted: Equatable, Sendable {
         let vc = try r.u8(), ac = try r.u8(), w = try r.u16(), h = try r.u16(), fps = try r.u16()
         let br = try r.u32(), dw = try r.u32(), dh = try r.u32(), asr = try r.u32()
         let ach = try r.u8()
-        _ = try r.u8()
+        let flags = try r.u8()
         let afs = try r.u16()
         let depw = try r.u16(), deph = try r.u16(), dfps = try r.u16(), dk = try r.u8(), dc = try r.u8()
         let cfg = try r.bytesField()
+        var extras: [ExtraScreenInfo] = []
+        if flags & Flag.hasExtraScreens != 0 {
+            let blockLen = Int(try r.u16())
+            let blockData = try r.raw(blockLen)
+            guard blockLen >= 1 else { throw WireError.invalidField("extraScreens blockLen \(blockLen)") }
+            var sub = ByteReader(blockData)
+            let count = Int(try sub.u8())
+            let needed = 1 + count * ExtraScreenInfo.encodedSize
+            guard blockLen >= needed else { throw WireError.truncated(needed: needed, available: blockLen) }
+            extras.reserveCapacity(count)
+            for _ in 0..<count { extras.append(try ExtraScreenInfo.decode(&sub)) }
+        }
         let setup = StreamSetup(videoCodec: vc, audioCodec: ac, width: w, height: h, fps: fps, initialBitrateKbps: br,
                                 displayWidth: dw, displayHeight: dh, audioSampleRate: asr, audioChannels: ach,
                                 audioFrameSamples: afs, depthWidth: depw, depthHeight: deph, depthFps: dfps,
-                                depthKind: dk, depthCodec: dc, audioConfig: cfg)
+                                depthKind: dk, depthCodec: dc, audioConfig: cfg, extraScreens: extras)
         return StreamStarted(sessionId: sid, udpPort: port, mediaKey: key, setup: setup)
     }
 }
@@ -368,18 +470,73 @@ public struct StreamParams: Equatable, Sendable {
     }
 }
 
-/// `REQUEST_KEYFRAME` (control 0x15) and `KEYFRAME_REQUEST` (media 0x13) share this layout.
+/// `REQUEST_KEYFRAME` (control 0x15) and `KEYFRAME_REQUEST` (media 0x13) use the 8-byte v1 layout;
+/// `REQUEST_KEYFRAME_SCREEN` (control 0x17) and `KEYFRAME_REQUEST_SCREEN` (media 0x16) append `screenIndex`.
 public struct KeyframeRequest: Equatable, Sendable {
     public static let size = 8
+    public static let screenSize = 9
     public var lastGoodFrameId: UInt32
     public var requestId: UInt32
-    public init(lastGoodFrameId: UInt32, requestId: UInt32) { self.lastGoodFrameId = lastGoodFrameId; self.requestId = requestId }
+    public var screenIndex: UInt8
+    public init(lastGoodFrameId: UInt32, requestId: UInt32, screenIndex: UInt8 = 0) {
+        self.lastGoodFrameId = lastGoodFrameId; self.requestId = requestId; self.screenIndex = screenIndex
+    }
 
     public func encoded() -> Data { var w = ByteWriter(); w.u32(lastGoodFrameId); w.u32(requestId); return w.data }
 
+    public func encodedWithScreen() -> Data {
+        var w = ByteWriter(capacity: Self.screenSize)
+        w.u32(lastGoodFrameId); w.u32(requestId); w.u8(screenIndex)
+        return w.data
+    }
+
     public static func decode(_ data: Data) throws -> KeyframeRequest {
         var r = ByteReader(data)
-        return KeyframeRequest(lastGoodFrameId: try r.u32(), requestId: try r.u32())
+        return KeyframeRequest(lastGoodFrameId: try r.u32(), requestId: try r.u32(), screenIndex: 0)
+    }
+
+    public static func decodeWithScreen(_ data: Data) throws -> KeyframeRequest {
+        var r = ByteReader(data)
+        return KeyframeRequest(lastGoodFrameId: try r.u32(), requestId: try r.u32(), screenIndex: try r.u8())
+    }
+}
+
+/// `SCREEN_STATUS` (0x16, Mac → headset): reports mid-session secondary screen availability changes.
+public struct ScreenState: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
+    public var rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let unavailable = ScreenState(rawValue: 0)
+    public static let active = ScreenState(rawValue: 1)
+    public var description: String { "screenState(\(rawValue))" }
+}
+
+public struct ScreenStatusReason: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
+    public var rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    public static let displayRemoved = ScreenStatusReason(rawValue: 0)
+    public static let captureFailed = ScreenStatusReason(rawValue: 1)
+    public static let encodeFailed = ScreenStatusReason(rawValue: 2)
+    public var description: String { "screenReason(\(rawValue))" }
+}
+
+public struct ScreenStatus: Equatable, Sendable {
+    public static let minSize = 3
+    public var screenIndex: UInt8
+    public var state: ScreenState
+    public var reason: ScreenStatusReason
+
+    public init(screenIndex: UInt8, state: ScreenState, reason: ScreenStatusReason) {
+        self.screenIndex = screenIndex; self.state = state; self.reason = reason
+    }
+
+    func encode(_ w: inout ByteWriter) {
+        w.u8(screenIndex); w.u8(state.rawValue); w.u8(reason.rawValue)
+    }
+
+    static func decode(_ r: inout ByteReader) throws -> ScreenStatus {
+        ScreenStatus(screenIndex: try r.u8(),
+                     state: ScreenState(rawValue: try r.u8()),
+                     reason: ScreenStatusReason(rawValue: try r.u8()))
     }
 }
 
@@ -452,9 +609,9 @@ public struct HostStatusSnapshot: Equatable, Sendable {
     }
 }
 
-/// Input messages 0x40–0x46.
+/// Input messages 0x40–0x47.
 public enum InputEvent: Equatable, Sendable {
-    /// Absolute position, 0...65535 across the streamed display.
+    /// Absolute position, 0...65535 across the streamed primary display.
     case pointerMove(x: UInt16, y: UInt16)
     /// Relative motion in display pixels, right / down positive.
     case pointerMoveRelative(dx: Int16, dy: Int16)
@@ -467,6 +624,8 @@ public enum InputEvent: Equatable, Sendable {
     case text(String)
     /// bit0 Ctrl, bit1 Shift, bit2 Alt, bit3 Win.
     case modifiers(UInt8)
+    /// Protocol v1.1: absolute position 0...65535 across `screen` (0 = primary, 1 = screen 2, 2 = screen 3).
+    case pointerMoveScreen(screen: UInt8, x: UInt16, y: UInt16)
 
     public var type: UInt8 {
         switch self {
@@ -477,6 +636,7 @@ public enum InputEvent: Equatable, Sendable {
         case .key: return ControlType.key
         case .text: return ControlType.text
         case .modifiers: return ControlType.modifiers
+        case .pointerMoveScreen: return ControlType.pointerMoveScreen
         }
     }
 
@@ -485,6 +645,7 @@ public enum InputEvent: Equatable, Sendable {
         case ControlType.pointerMove, ControlType.pointerMoveRel, ControlType.scroll, ControlType.key: return 4
         case ControlType.pointerButton, ControlType.text: return 2
         case ControlType.modifiers: return 1
+        case ControlType.pointerMoveScreen: return 5
         default: return nil
         }
     }
@@ -498,6 +659,7 @@ public enum InputEvent: Equatable, Sendable {
         case let .key(vk, down, mods): w.u16(vk); w.u8(down ? 1 : 0); w.u8(mods)
         case let .text(s): w.string(s, maxBytes: WireLimits.maxTextString)
         case let .modifiers(m): w.u8(m)
+        case let .pointerMoveScreen(screen, x, y): w.u8(screen); w.u16(x); w.u16(y)
         }
     }
 
@@ -510,6 +672,7 @@ public enum InputEvent: Equatable, Sendable {
         case ControlType.key: return .key(vk: try r.u16(), down: try r.u8() == 1, modifiers: try r.u8())
         case ControlType.text: return .text(try r.string(maxBytes: WireLimits.maxTextString))
         case ControlType.modifiers: return .modifiers(try r.u8())
+        case ControlType.pointerMoveScreen: return .pointerMoveScreen(screen: try r.u8(), x: try r.u16(), y: try r.u16())
         default: throw WireError.invalidField("input type")
         }
     }
@@ -540,6 +703,8 @@ public enum ControlMessage: Equatable, Sendable {
     case stopStream(StopReason)
     case setStreamParams(StreamParams)
     case requestKeyframe(KeyframeRequest)
+    case screenStatus(ScreenStatus)
+    case requestKeyframeScreen(KeyframeRequest)
     case ping(PingMessage)
     case pong(PongMessage)
     case status(HostStatusSnapshot)
@@ -565,6 +730,8 @@ public enum ControlMessage: Equatable, Sendable {
         case .stopStream: return ControlType.stopStream
         case .setStreamParams: return ControlType.setStreamParams
         case .requestKeyframe: return ControlType.requestKeyframe
+        case .screenStatus: return ControlType.screenStatus
+        case .requestKeyframeScreen: return ControlType.requestKeyframeScreen
         case .ping: return ControlType.ping
         case .pong: return ControlType.pong
         case .status: return ControlType.status
@@ -592,6 +759,8 @@ public enum ControlMessage: Equatable, Sendable {
         case .stopStream: return "STOP_STREAM"
         case .setStreamParams: return "SET_STREAM_PARAMS"
         case .requestKeyframe: return "REQUEST_KEYFRAME"
+        case .screenStatus: return "SCREEN_STATUS"
+        case .requestKeyframeScreen: return "REQUEST_KEYFRAME_SCREEN"
         case .ping: return "PING"
         case .pong: return "PONG"
         case .status: return "STATUS"
@@ -619,6 +788,8 @@ public enum ControlMessage: Equatable, Sendable {
         case let .stopStream(r): w.u8(r.rawValue)
         case let .setStreamParams(m): m.encode(&w)
         case let .requestKeyframe(m): w.raw(m.encoded())
+        case let .screenStatus(m): m.encode(&w)
+        case let .requestKeyframeScreen(m): w.raw(m.encodedWithScreen())
         case let .ping(m): w.raw(m.encoded())
         case let .pong(m): w.raw(m.encoded())
         case let .status(m): m.encode(&w)
@@ -655,6 +826,8 @@ public enum ControlMessage: Equatable, Sendable {
         case ControlType.stopStream: return 1
         case ControlType.setStreamParams: return StreamParams.minSize
         case ControlType.requestKeyframe: return KeyframeRequest.size
+        case ControlType.screenStatus: return ScreenStatus.minSize
+        case ControlType.requestKeyframeScreen: return KeyframeRequest.screenSize
         case ControlType.ping: return PingMessage.size
         case ControlType.pong: return PongMessage.size
         case ControlType.status: return HostStatusSnapshot.minSize
@@ -690,6 +863,8 @@ public enum ControlMessage: Equatable, Sendable {
         case ControlType.stopStream: return .stopStream(StopReason(rawValue: try r.u8()))
         case ControlType.setStreamParams: return .setStreamParams(try StreamParams.decode(&r))
         case ControlType.requestKeyframe: return .requestKeyframe(try KeyframeRequest.decode(payload))
+        case ControlType.screenStatus: return .screenStatus(try ScreenStatus.decode(&r))
+        case ControlType.requestKeyframeScreen: return .requestKeyframeScreen(try KeyframeRequest.decodeWithScreen(payload))
         case ControlType.ping: return .ping(try PingMessage.decode(payload))
         case ControlType.pong: return .pong(try PongMessage.decode(payload))
         case ControlType.status: return .status(try HostStatusSnapshot.decode(&r))

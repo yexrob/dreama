@@ -29,6 +29,7 @@ public struct ReceiverTuning: Sendable {
 
 /// A completely reassembled VIDEO or DEPTH frame.
 public struct AssembledFrame: Equatable, Sendable {
+    public var screenIndex: UInt8 = 0
     public var frameId: UInt32
     public var frameFlags: UInt8
     public var captureTimeNs: UInt64
@@ -151,7 +152,8 @@ public final class FragmentAssembler {
         }
         if p.received == Int(h.fragCount) {
             partials.removeValue(forKey: h.frameId)
-            return AssembledFrame(frameId: h.frameId, frameFlags: p.header.frameFlags & ~FrameFlags.retransmit,
+            return AssembledFrame(screenIndex: p.header.screenIndex, frameId: h.frameId,
+                                  frameFlags: p.header.frameFlags & ~FrameFlags.retransmit,
                                   captureTimeNs: p.header.captureTimeNs, hostDelayUs: p.hostDelayUs, data: p.data,
                                   fragmentCount: Int(h.fragCount), retransmittedFragments: p.retransmitted,
                                   firstFragmentAtNs: p.firstArrivalNs, completedAtNs: nowNs)
@@ -279,6 +281,7 @@ public final class VideoReceiver {
         public var delivered: [AssembledFrame] = []
     }
 
+    public let screenIndex: UInt8
     public let assembler: FragmentAssembler
     public let tuning: ReceiverTuning
 
@@ -300,7 +303,8 @@ public final class VideoReceiver {
     /// FEEDBACK.framesDropped: abandoned plus complete frames discarded while waiting for a keyframe.
     public var framesDropped: UInt64 { framesAbandoned + framesSkipped }
 
-    public init(tuning: ReceiverTuning = ReceiverTuning()) {
+    public init(screenIndex: UInt8 = 0, tuning: ReceiverTuning = ReceiverTuning()) {
+        self.screenIndex = screenIndex
         self.tuning = tuning
         assembler = FragmentAssembler(stream: 1, tuning: tuning)
     }
@@ -351,7 +355,7 @@ public final class VideoReceiver {
     public func poll(nowNs: UInt64, rttNs: UInt64) -> PollResult {
         var result = PollResult()
         let (nackSeqs, abandoned) = assembler.poll(nowNs: nowNs, rttNs: rttNs)
-        result.nacks = NackPacket.make(stream: 1, seqs: nackSeqs)
+        result.nacks = NackPacket.make(stream: 1, screenIndex: screenIndex, seqs: nackSeqs)
         for f in abandoned { markAbandoned(f) }
         let timeout = tuning.abandonNs(rttNs: rttNs)
         for (f, at) in placeholders where nowNs.since(at) >= timeout {
@@ -364,7 +368,9 @@ public final class VideoReceiver {
                 lastKeyframeRequestNs = nowNs
                 requestId &+= 1
                 keyframeRequestsSent &+= 1
-                result.keyframeRequest = KeyframeRequest(lastGoodFrameId: lastDeliveredFrameId, requestId: requestId)
+                result.keyframeRequest = KeyframeRequest(lastGoodFrameId: lastDeliveredFrameId,
+                                                         requestId: requestId,
+                                                         screenIndex: screenIndex)
             }
         }
         return result

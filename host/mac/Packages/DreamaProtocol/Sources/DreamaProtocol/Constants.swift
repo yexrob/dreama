@@ -7,6 +7,9 @@ public enum DreamaConstants {
     public static let alpn = "dreama-host/1"
     public static let magic: UInt32 = 0x4452_4D48 // "DRMH"
     public static let protocolVersion: UInt16 = 1
+    public static let protocolMinorVersion: UInt8 = 1
+    public static let maxTotalScreens = 3
+    public static let maxExtraScreens = 2
 
     public static let mediaVersion: UInt8 = 1
     public static let directionHostToClient: UInt32 = 1

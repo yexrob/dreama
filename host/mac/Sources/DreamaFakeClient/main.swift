@@ -163,6 +163,8 @@ final class Collector: @unchecked Sendable {
             }
         case .status(let s):
             lastStatus = s
+        case .screenStatus:
+            break
         case .streamStopped(let r):
             stopped = r
         case .mediaStalled(let stalled):
