@@ -2334,8 +2334,14 @@ static void releaseInput(XrCtx* ctx, float* out) {
             if (ctx->screenCtrl.preAdjustNominalW > 0.0f) {
                 *t.nominalW = ctx->screenCtrl.preAdjustNominalW;
             }
-            if (t.screenId > 0 && !ctx->adjustSnapWasPlaced) {
-                xrMultiScreenStoreClear(&ctx->extraPlacements, t.screenId);
+            if (t.screenId > 0) {
+                if (!ctx->adjustSnapWasPlaced) {
+                    xrMultiScreenStoreClear(&ctx->extraPlacements, t.screenId);
+                }
+                ctx->extraPosesDirty = 1;
+                if (hasActiveExtraScreens(ctx)) {
+                    ctx->arrangeDirty = 1;
+                }
             }
         }
         ctx->screenAdjustActive = 0;
@@ -2370,6 +2376,9 @@ static void releaseInput(XrCtx* ctx, float* out) {
         // was being held with going unwatched. Ending it here still
         // writes the value, since out is flushed on the way out.
         cogDragEnded(ctx, out);
+    }
+    if (ctx->placementValid) {
+        writeInputPose(ctx, out);
     }
 }
 
@@ -5364,8 +5373,14 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             f->radius = ctx->screenRadius;
             f->bar = barFrame(ctx);
         }
-        else if (!ctx->adjustSnapWasPlaced) {
-            xrMultiScreenStoreClear(&ctx->extraPlacements, activeT.screenId);
+        else {
+            if (!ctx->adjustSnapWasPlaced) {
+                xrMultiScreenStoreClear(&ctx->extraPlacements, activeT.screenId);
+            }
+            ctx->extraPosesDirty = 1;
+            if (hasActiveExtraScreens(ctx)) {
+                ctx->arrangeDirty = 1;
+            }
         }
         LOGEV("depth3d: screen adjust undone by B (screen %d)", activeT.screenId);
     }

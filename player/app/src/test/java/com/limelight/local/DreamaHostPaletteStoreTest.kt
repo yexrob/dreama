@@ -218,6 +218,7 @@ class DreamaHostPaletteStoreTest {
         DreamaHostPaletteStore.saveExtraScreenPlacements(
             store,
             mapOf(1 to pl1, 2 to pl2, 3 to pl3),
+            currentScreenCount = 4,
         )
 
         val reloaded = DreamaHostPaletteStore.read(store)
@@ -240,11 +241,12 @@ class DreamaHostPaletteStoreTest {
         assertEquals(2, shrunk.multiScreenCount)
         assertEquals(setOf(1, 2, 3), shrunk.extraScreenPlacements.keys)
 
-        // Update screen 1 while count is 2 -> screens 2 and 3 still preserved!
+        // Update screen 1 while count is 2 -> screens 2 and 3 (>= 2) still preserved!
         val movedPose1 = pose1.copyOf().also { it[0] = 2.1f; it[2] = -2.0f }
         DreamaHostPaletteStore.saveExtraScreenPlacements(
             store,
             mapOf(1 to pl1.copy(pose = movedPose1)),
+            currentScreenCount = 2,
         )
         // Grow count back to 4 -> screen 1 has new pose, screens 2 and 3 restore previous poses!
         DreamaHostPaletteStore.save(store, shrunk.copy(multiScreenCount = 4))
@@ -262,6 +264,60 @@ class DreamaHostPaletteStoreTest {
         assertTrue(afterClear.extraScreenPlacements.isEmpty())
         assertFalse(store.contains(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING))
         assertFalse(store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING))
+    }
+
+    @Test
+    fun undoExtraScreenPlacementRemovesStoredEntryWhilePreservingShrunkHiddenScreens() {
+        val store = MapPrefsStore()
+        val pose1 = floatArrayOf(1.6f, 0.2f, -2.5f, 0f, 0f, 0f, 1f, 2.2f, 0f, 0f)
+        val pose2 = floatArrayOf(-1.8f, 0.4f, -2.7f, 0f, 0f, 0f, 1f, 2.5f, 0f, 0f)
+        val pose3 = floatArrayOf(0.0f, 1.3f, -2.9f, 0f, 0f, 0f, 1f, 2.8f, 0f, 0f)
+        val pl1 = ExtraScreenPlacement(1, pose1, false, null, 2.2f)
+        val pl2 = ExtraScreenPlacement(2, pose2, true, floatArrayOf(0f, 0.1f, 0f), 2.5f)
+        val pl3 = ExtraScreenPlacement(3, pose3, false, null, 2.8f)
+
+        // Place screen 1 in a 2-screen session, then undo it (empty native placed set, count=2)
+        DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 2))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(store, mapOf(1 to pl1), currentScreenCount = 2)
+        assertEquals(setOf(1), DreamaHostPaletteStore.read(store).extraScreenPlacements.keys)
+
+        DreamaHostPaletteStore.saveExtraScreenPlacements(store, emptyMap(), currentScreenCount = 2)
+        val afterUndo = DreamaHostPaletteStore.read(store)
+        assertTrue("undone screen must return to auto on reload", afterUndo.extraScreenPlacements.isEmpty())
+
+        // Place screens 1, 2, 3 (count=4), shrink to count=2, then undo screen 1:
+        // screen 1 (< 2) MUST be removed, while hidden screens 2 and 3 (>= 2) MUST stay preserved.
+        DreamaHostPaletteStore.save(store, afterUndo.copy(multiScreenCount = 4))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(1 to pl1, 2 to pl2, 3 to pl3),
+            currentScreenCount = 4,
+        )
+        DreamaHostPaletteStore.save(store, DreamaHostPaletteStore.read(store).copy(multiScreenCount = 2))
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            emptyMap(),
+            currentScreenCount = 2,
+        )
+        val shrunkAfterUndo = DreamaHostPaletteStore.read(store)
+        assertFalse("active screen 1 must be unplaced after undo", shrunkAfterUndo.extraScreenPlacements.containsKey(1))
+        assertEquals("hidden screens >= 2 must be preserved across shrink", setOf(2, 3), shrunkAfterUndo.extraScreenPlacements.keys)
+
+        // Grow back to 4 -> screens 2 and 3 restore; screen 1 stays auto.
+        DreamaHostPaletteStore.save(store, shrunkAfterUndo.copy(multiScreenCount = 4))
+        val regrown = DreamaHostPaletteStore.read(store)
+        assertEquals(setOf(2, 3), regrown.extraScreenPlacements.keys)
+        assertEquals(-1.8f, regrown.extraScreenPlacements[2]!!.pose[0], 1e-4f)
+        assertEquals(1.3f, regrown.extraScreenPlacements[3]!!.pose[1], 1e-4f)
+
+        // Undo screen 2 while count=4 -> only screen 3 remains.
+        DreamaHostPaletteStore.saveExtraScreenPlacements(
+            store,
+            mapOf(3 to pl3),
+            currentScreenCount = 4,
+        )
+        val afterSingleUndo = DreamaHostPaletteStore.read(store)
+        assertEquals(setOf(3), afterSingleUndo.extraScreenPlacements.keys)
     }
 
     @Test

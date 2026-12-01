@@ -422,15 +422,25 @@ object DreamaHostPaletteStore {
     }
 
     /**
-     * Persists per-screen placements by merging [placements] into the stored set. Stored entries
-     * for screen indices not present in [placements] (e.g. screens temporarily gone after shrinking
-     * the screen count) are preserved intact until [clearExtraScreenPlacements] is called.
+     * Synchronizes persisted per-screen placements with the authoritative native [placements]
+     * snapshot for the active screens (`1 until currentScreenCount`).
+     *
+     * - Every valid entry in [placements] is written/updated.
+     * - Any previously stored entry whose `screenIndex` is `< currentScreenCount` and is no longer
+     *   in [placements] (e.g. undone via B or focus loss) is explicitly removed.
+     * - Any previously stored entry whose `screenIndex >= currentScreenCount` (screens temporarily
+     *   gone after shrinking the screen count) is preserved intact so growing the count back
+     *   restores it, until [clearExtraScreenPlacements] is called.
      */
     @JvmStatic
-    fun saveExtraScreenPlacements(store: PrefsStore, placements: Map<Int, ExtraScreenPlacement>) {
-        if (placements.isEmpty()) return
+    fun saveExtraScreenPlacements(
+        store: PrefsStore,
+        placements: Map<Int, ExtraScreenPlacement>,
+        currentScreenCount: Int,
+    ) {
+        val activeLimit = currentScreenCount.coerceAtLeast(1)
         store.batch { b ->
-            writeExtraScreenPlacementsLocked(store, b, placements)
+            writeExtraScreenPlacementsLocked(store, b, placements, activeLimit)
         }
     }
 
@@ -491,14 +501,30 @@ object DreamaHostPaletteStore {
         reader: PrefsStore,
         writer: PrefsStore,
         placements: Map<Int, ExtraScreenPlacement>,
+        currentScreenCount: Int,
     ) {
-        val indices = parseIndexSet(reader.getString(KEY_EXTRA_SCREEN_POSE_INDICES, null)).toMutableSet()
+        val existing = parseIndexSet(reader.getString(KEY_EXTRA_SCREEN_POSE_INDICES, null))
+        val validIncoming = LinkedHashMap<Int, ExtraScreenPlacement>(placements.size)
         for ((keyIdx, entry) in placements) {
             val idx = entry.screenIndex.takeIf { it in 1..255 } ?: keyIdx
             if (idx !in 1..255) continue
             if (entry.pose.size < XrShared.POSE_VALUES || !entry.pose.all { it.isFinite() } || entry.pose[7] <= 0f) {
                 continue
             }
+            validIncoming[idx] = entry
+        }
+
+        val indices = LinkedHashSet<Int>()
+        for (idx in existing) {
+            if (idx < currentScreenCount && !validIncoming.containsKey(idx)) {
+                writer.remove(KEY_EXTRA_SCREEN_POSE_PREFIX + idx)
+                writer.remove(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx)
+            } else {
+                indices.add(idx)
+            }
+        }
+
+        for ((idx, entry) in validIncoming) {
             val fr = entry.faceRef?.takeIf { it.size >= XrShared.FACE_REF_VALUES && it.all(Float::isFinite) }
             val serialized = ScreenReadout.formatSavedPose(
                 entry.pose, 0, entry.hasExplicitPitch, fr, 0,
@@ -512,8 +538,13 @@ object DreamaHostPaletteStore {
             writer.putInt(KEY_EXTRA_SCREEN_NOMINAL_PREFIX + idx, nominalMm)
             indices.add(idx)
         }
+
         val sorted = indices.filter { it in 1..255 }.sorted()
-        writer.putString(KEY_EXTRA_SCREEN_POSE_INDICES, sorted.joinToString(","))
+        if (sorted.isEmpty()) {
+            writer.remove(KEY_EXTRA_SCREEN_POSE_INDICES)
+        } else {
+            writer.putString(KEY_EXTRA_SCREEN_POSE_INDICES, sorted.joinToString(","))
+        }
     }
 
     private fun parseIndexSet(raw: String?): Set<Int> {

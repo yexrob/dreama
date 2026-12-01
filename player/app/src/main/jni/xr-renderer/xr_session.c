@@ -1513,7 +1513,28 @@ Java_com_limelight_binding_video_XrRenderer_nativeResetExtraScreenPlacements(
         screenInputStopGlideSaveNext(&ctx->screenCtrl);
     }
     xrMultiScreenStoreClearAll(&ctx->extraPlacements);
+    ctx->extraPosesDirty = 0;
     ctx->arrangeDirty = 1;
+}
+
+// Render-thread only: returns 1 + highest active extra screenIndex (minimum 1 = primary only),
+// so Kotlin knows which screen indices are currently live when reconciling unplaced screens.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetActiveScreenCount(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || ctx->sessionKind != SESSION_KIND_DREAMA_HOST) {
+        return 1;
+    }
+    int maxIdx = 0;
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        if (ctx->extraScreens[i].active && ctx->extraScreens[i].screenIndex > maxIdx) {
+            maxIdx = ctx->extraScreens[i].screenIndex;
+        }
+    }
+    return (jint)(1 + maxIdx);
 }
 
 // Render-thread only: copies all placed extra screen overrides into outArr

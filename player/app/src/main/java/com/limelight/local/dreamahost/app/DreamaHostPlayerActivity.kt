@@ -176,8 +176,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var moveBarRenderer: HostMoveBarRenderer? = null
     @Volatile private var pendingBarScreen = 0
     @Volatile private var pendingBarState = XrShared.HOST_BAR_STATE_REST
-    @Volatile private var hasPlacedExtraScreens = false
-    @Volatile private var lastSentScreenArrange: List<ScreenArrangeEntry>? = null
+    private val extraPlacementSync = com.limelight.local.dreamahost.ExtraScreenPlacementSync()
     private var lastPaletteRowMask = -1
     private var stripHotDisconnectRender = false
     private var stripDimFallbackRender = false
@@ -485,8 +484,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         r.setStreamHostName(hostName)
         r.setInputListener(this)
         r.setSessionListener(this)
-        hasPlacedExtraScreens = ui.extraScreenPlacements.isNotEmpty()
-        lastSentScreenArrange = null
+        extraPlacementSync.loadInitial(ui.extraScreenPlacements, ui.multiScreenCount)
         for ((idx, pl) in ui.extraScreenPlacements) {
             r.setExtraScreenPlacement(idx, pl.pose, pl.hasExplicitPitch, pl.faceRef, pl.nominalWidthM)
         }
@@ -1430,11 +1428,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             }
         }
         if (res.multiScreenRearrangeRequested) {
-            hasPlacedExtraScreens = false
-            lastSentScreenArrange = null
-            r.resetAllExtraScreenPlacements()
-            DreamaHostPaletteStore.clearExtraScreenPlacements(prefsStore)
-            session?.sendScreenArrange(emptyList())
+            extraPlacementSync.onRearrange(
+                store = prefsStore,
+                resetNative = { r.resetAllExtraScreenPlacements() },
+                sendArrange = { entries -> session?.sendScreenArrange(entries) == true },
+            )
         }
         if (res.disconnectRequested) {
             disconnectFromPalette()
@@ -1852,17 +1850,25 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
     }
 
-    override fun onVrExtraScreenPlacementsDirty(rawEntries: FloatArray, count: Int) {
+    override fun onVrExtraScreenPlacementsDirty(
+        rawEntries: FloatArray,
+        count: Int,
+        activeScreenCount: Int,
+    ) {
         val parsed = DreamaHostPaletteStore.parseNativeExtraScreenPlacements(rawEntries, count)
-        if (parsed.isNotEmpty()) {
-            hasPlacedExtraScreens = true
+        val plan = extraPlacementSync.onNativePlacementsDirty(
+            parsed = parsed,
+            activeScreenCount = activeScreenCount,
+            fallbackScreenCount = desiredMultiScreenCount,
+        )
+        if (plan.shouldResetMacArrange) {
+            extraPlacementSync.sendAutoResetIfNeeded { entries ->
+                session?.sendScreenArrange(entries) == true
+            }
         }
         postToPaletteWorker {
-            if (parsed.isNotEmpty()) {
-                DreamaHostPaletteStore.saveExtraScreenPlacements(prefsStore, parsed)
-            }
-            val totalStored = DreamaHostPaletteStore.readExtraScreenPlacements(prefsStore).size
-            hasPlacedExtraScreens = totalStored > 0
+            val totalStored = extraPlacementSync.persistDirtySnapshot(prefsStore, parsed, plan)
+                ?: return@postToPaletteWorker
             val p = palette ?: return@postToPaletteWorker
             p.syncHostMultiScreenPlacedCount(totalStored)
             val r = renderer
@@ -1873,7 +1879,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     }
 
     override fun onVrScreenDirectionsDirty(rawDirections: FloatArray, count: Int) {
-        if (!hasPlacedExtraScreens) {
+        if (!extraPlacementSync.hasPlacedExtraScreens) {
             return
         }
         val stride = XrShared.SCREEN_DIR_FLOATS
@@ -1888,9 +1894,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             val el = rawDirections[base + 2].roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             entries.add(ScreenArrangeEntry(idx, az, el))
         }
-        if (entries.isEmpty() || entries == lastSentScreenArrange) return
-        if (session?.sendScreenArrange(entries) == true) {
-            lastSentScreenArrange = entries
+        extraPlacementSync.onScreenDirectionsDirty(entries) { list ->
+            session?.sendScreenArrange(list) == true
         }
     }
 

@@ -652,11 +652,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                   float yawRad, int frameKind, boolean dirty,
                                                   boolean commitToast) { }
         /**
-         * Dreama Host per-screen placement overrides changed (screen moved, resized, or recentred).
-         * {@code rawEntries} holds {@code count * EXTRA_POSE_FLOATS} floats in the exact same
-         * reference frame as primary's saved pose. Render thread.
+         * Dreama Host per-screen placement overrides changed (screen moved, resized, recentred,
+         * or undone). {@code rawEntries} holds the full placed set ({@code count * EXTRA_POSE_FLOATS}
+         * floats in primary's reference frame); {@code activeScreenCount} is the total live screen
+         * count ({@code 1 + maxActiveExtraScreenIndex}) so the store removes unplaced indices
+         * {@code < activeScreenCount} while preserving hidden indices {@code >= activeScreenCount}.
+         * Render thread.
          */
-        default void onVrExtraScreenPlacementsDirty(float[] rawEntries, int count) { }
+        default void onVrExtraScreenPlacementsDirty(float[] rawEntries, int count,
+                                                    int activeScreenCount) { }
         /**
          * Dreama Host relative screen directions changed (for protocol v1.2 {@code SCREEN_ARRANGE}).
          * {@code rawDirections} holds {@code count * SCREEN_DIR_FLOATS} floats:
@@ -977,6 +981,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                                       boolean hasExplicitPitch, float[] faceRef,
                                                       float nominalWidthM);
     private native void nativeResetExtraScreenPlacements(long ctx);
+    private native int nativeGetActiveScreenCount(long ctx);
     private native int nativeGetExtraScreenPlacements(long ctx, float[] out);
     private native int nativeGetScreenDirections(long ctx, float[] out);
     private native void nativeSetPassthroughWindow(long ctx, boolean enabled, boolean hasRegion,
@@ -4471,8 +4476,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     extraPlacementReadBuf = new float[XR_MAX_STORED_EXTRA_PLACEMENTS * EXTRA_POSE_FLOATS];
                 }
                 int count = nativeGetExtraScreenPlacements(nativeCtx, extraPlacementReadBuf);
+                int activeScreenCount = nativeGetActiveScreenCount(nativeCtx);
                 inputListener.onVrExtraScreenPlacementsDirty(
-                        Arrays.copyOf(extraPlacementReadBuf, count * EXTRA_POSE_FLOATS), count);
+                        Arrays.copyOf(extraPlacementReadBuf, count * EXTRA_POSE_FLOATS),
+                        count, activeScreenCount);
             }
             if (inputState[IN_ARRANGE_DIRTY] != 0.0f && nativeCtx != 0) {
                 if (screenDirReadBuf == null) {
