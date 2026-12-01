@@ -16,11 +16,17 @@ public struct StreamStartRequest: Equatable, Sendable {
     public var depthFps: Int
     public var depthKind: UInt8
     public var depthCodec: UInt8
+    /// Protocol v1.1: requested extra virtual displays (0..2).
+    public var extraScreens: Int
+    /// Protocol v1.1: requested secondary screen fps (0 = default 30, or 30/60).
+    public var extraScreenFps: Int
+    /// Protocol v1.1: bit0 = normal 1920×1080 @ 1x instead of default 2560×1440 HiDPI.
+    public var extraScreenFlags: UInt8
 
     public init(videoCodecs: UInt8 = 0b11, audioCodecs: UInt8 = 0b111, flags: UInt8 = 0b0011, maxWidth: Int = 1920,
                 maxHeight: Int = 1080, fps: Int = 60, maxBitrateKbps: UInt32 = 40_000, displayId: UInt32 = 0,
                 depthWidth: Int = 512, depthHeight: Int = 288, depthFps: Int = 0, depthKind: UInt8 = 0,
-                depthCodec: UInt8 = 1) {
+                depthCodec: UInt8 = 1, extraScreens: Int = 0, extraScreenFps: Int = 0, extraScreenFlags: UInt8 = 0) {
         self.videoCodecs = videoCodecs
         self.audioCodecs = audioCodecs
         self.flags = flags
@@ -34,12 +40,51 @@ public struct StreamStartRequest: Equatable, Sendable {
         self.depthFps = depthFps
         self.depthKind = depthKind
         self.depthCodec = depthCodec
+        self.extraScreens = extraScreens
+        self.extraScreenFps = extraScreenFps
+        self.extraScreenFlags = extraScreenFlags
     }
 
     public var wantsDepth: Bool { flags & 0b0001 != 0 }
     public var wantsInput: Bool { flags & 0b0010 != 0 }
     public var muteMac: Bool { flags & 0b0100 != 0 }
     public var aligned: Bool { flags & 0b1000 != 0 }
+    public var wantsNormalExtraResolution: Bool { extraScreenFlags & 0b0001 != 0 }
+}
+
+/// Per-screen status returned in `STREAM_STARTED` for requested extra virtual screens.
+public struct ExtraScreenSetupInfo: Equatable, Sendable {
+    public var screenIndex: UInt8
+    public var created: Bool
+    public var videoCodec: UInt8
+    public var fps: Int
+    public var width: Int
+    public var height: Int
+    public var displayWidth: Int
+    public var displayHeight: Int
+
+    public init(screenIndex: UInt8, created: Bool, videoCodec: UInt8 = 1, fps: Int = 30,
+                width: Int = 0, height: Int = 0, displayWidth: Int = 0, displayHeight: Int = 0) {
+        self.screenIndex = screenIndex; self.created = created; self.videoCodec = videoCodec; self.fps = fps
+        self.width = width; self.height = height; self.displayWidth = displayWidth; self.displayHeight = displayHeight
+    }
+}
+
+/// Mid-session secondary screen availability change (forwarded to `SCREEN_STATUS` 0x16).
+public struct ScreenStatusUpdate: Equatable, Sendable {
+    public enum Reason: UInt8, Sendable {
+        case displayRemoved = 0
+        case captureFailed = 1
+        case encodeFailed = 2
+    }
+
+    public var screenIndex: UInt8
+    public var available: Bool
+    public var reason: Reason
+
+    public init(screenIndex: UInt8, available: Bool, reason: Reason) {
+        self.screenIndex = screenIndex; self.available = available; self.reason = reason
+    }
 }
 
 /// Every `STREAM_STARTED` field the host decides (the server adds sessionId, udpPort, mediaKey).
@@ -62,6 +107,20 @@ public struct StreamSetupInfo: Equatable, Sendable {
     public var depthKind: UInt8
     public var depthCodec: UInt8
     public var audioConfig: Data
+    public var extraScreens: [ExtraScreenSetupInfo]
+
+    public init(videoCodec: UInt8, audioCodec: UInt8, width: Int, height: Int, fps: Int,
+                initialBitrateKbps: UInt32, displayWidth: Int, displayHeight: Int,
+                audioSampleRate: Int, audioChannels: Int, audioFrameSamples: Int,
+                depthWidth: Int, depthHeight: Int, depthFps: Int, depthKind: UInt8,
+                depthCodec: UInt8, audioConfig: Data, extraScreens: [ExtraScreenSetupInfo] = []) {
+        self.videoCodec = videoCodec; self.audioCodec = audioCodec; self.width = width; self.height = height
+        self.fps = fps; self.initialBitrateKbps = initialBitrateKbps; self.displayWidth = displayWidth
+        self.displayHeight = displayHeight; self.audioSampleRate = audioSampleRate; self.audioChannels = audioChannels
+        self.audioFrameSamples = audioFrameSamples; self.depthWidth = depthWidth; self.depthHeight = depthHeight
+        self.depthFps = depthFps; self.depthKind = depthKind; self.depthCodec = depthCodec
+        self.audioConfig = audioConfig; self.extraScreens = extraScreens
+    }
 }
 
 public enum StreamStartFailure: Error, Equatable, Sendable, CustomStringConvertible {
@@ -136,12 +195,14 @@ public enum HostCapabilities {
     public static let depthKind0: UInt32 = 1 << 5
     public static let input: UInt32 = 1 << 6
     public static let displaySelection: UInt32 = 1 << 7
+    public static let multiScreen: UInt32 = 1 << 11
 
-    public static func compute(videoCodecs: [VideoCodec], audioCodecs: [AudioCodec]) -> UInt32 {
+    public static func compute(videoCodecs: [VideoCodec], audioCodecs: [AudioCodec], multiScreen: Bool = false) -> UInt32 {
         var caps: UInt32 = depthKind0 | input | displaySelection
         if videoCodecs.contains(.hevc) { caps |= hevc }
         if videoCodecs.contains(.h264) { caps |= h264 }
         for codec in audioCodecs { caps |= codec.hostCapBit }
+        if multiScreen { caps |= Self.multiScreen }
         return caps
     }
 }

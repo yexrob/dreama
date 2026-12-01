@@ -19,6 +19,7 @@ public final class CGEventInjector: InputInjector {
     private let source: CGEventSource?
 
     private var displayID: CGDirectDisplayID
+    private var screenDisplays: [UInt8: CGDirectDisplayID]
     private var bounds: CGRect
     private var position: CGPoint?
     private var buttonsDown: Set<UInt8> = []
@@ -42,6 +43,7 @@ public final class CGEventInjector: InputInjector {
         self.boundsProvider = bounds
         self.clock = clock
         self.displayID = displayID
+        self.screenDisplays = [0: displayID]
         self.bounds = bounds(displayID)
         self.source = CGEventSource(stateID: .hidSystemState)
     }
@@ -49,9 +51,36 @@ public final class CGEventInjector: InputInjector {
     public func setDisplay(_ id: CGDirectDisplayID) {
         lock.withLock {
             displayID = id
+            screenDisplays = [0: id]
             bounds = boundsProvider(id)
             if let p = position { position = PointerMapper.clamp(p, to: bounds) }
         }
+    }
+
+    public func setScreenDisplays(_ displays: [UInt8: CGDirectDisplayID]) {
+        lock.withLock {
+            var updated = displays
+            if let primary = updated[0] {
+                displayID = primary
+            } else {
+                updated[0] = displayID
+            }
+            screenDisplays = updated
+            bounds = boundsProvider(displayID)
+            if let p = position {
+                let union = combinedBoundsLocked()
+                position = PointerMapper.clamp(p, to: union)
+            }
+        }
+    }
+
+    private func combinedBoundsLocked() -> CGRect {
+        var union = CGRect.null
+        for id in screenDisplays.values {
+            let r = boundsProvider(id)
+            if r.width > 0 && r.height > 0 { union = union.union(r) }
+        }
+        return union.isNull ? bounds : union
     }
 
     public func handle(_ event: InputEvent) {
@@ -79,10 +108,19 @@ public final class CGEventInjector: InputInjector {
     private func handleLocked(_ event: InputEvent) {
         switch event {
         case .pointerMove(let x, let y):
-            move(to: PointerMapper.point(x: x, y: y, in: bounds), delta: nil)
+            let rect = boundsProvider(screenDisplays[0] ?? displayID)
+            bounds = rect
+            move(to: PointerMapper.point(x: x, y: y, in: rect), delta: nil)
+        case .pointerMoveScreen(let screen, let x, let y):
+            guard let targetID = screenDisplays[screen] else { return }
+            let rect = boundsProvider(targetID)
+            guard rect.width > 0 && rect.height > 0 else { return }
+            bounds = rect
+            move(to: PointerMapper.point(x: x, y: y, in: rect), delta: nil)
         case .pointerMoveRel(let dx, let dy):
             let p = currentPosition()
-            move(to: PointerMapper.clamp(CGPoint(x: p.x + CGFloat(dx), y: p.y + CGFloat(dy)), to: bounds),
+            let clampRect = screenDisplays.count > 1 ? combinedBoundsLocked() : bounds
+            move(to: PointerMapper.clamp(CGPoint(x: p.x + CGFloat(dx), y: p.y + CGFloat(dy)), to: clampRect),
                  delta: (Int64(dx), Int64(dy)))
         case .button(let button, let down):
             guard button <= 2 else { return }

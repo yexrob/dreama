@@ -212,6 +212,65 @@ public final class CoreGraphicsVirtualDisplayBackend: VirtualDisplayBackend, @un
     }
 }
 
+/// In-memory virtual display backend for `.synthetic` bench/test capture modes so tests and
+/// `dreama-host-bench --synthetic` can verify full 3-screen streaming without creating real macOS displays.
+public final class SyntheticVirtualDisplayBackend: VirtualDisplayBackend, @unchecked Sendable {
+    private final class Handle: VirtualDisplayHandle, @unchecked Sendable {
+        let displayID: CGDirectDisplayID
+        private let onInvalidate: () -> Void
+        init(displayID: CGDirectDisplayID, onInvalidate: @escaping () -> Void) {
+            self.displayID = displayID; self.onInvalidate = onInvalidate
+        }
+        func invalidate() { onInvalidate() }
+    }
+
+    private let lock = NSLock()
+    private var nextID: CGDirectDisplayID = 900_001
+    private var boundsByID: [CGDirectDisplayID: CGRect] = [:]
+    public let mainBounds: CGRect
+
+    public init(mainBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080)) {
+        self.mainBounds = mainBounds
+    }
+
+    public var isAvailable: Bool { true }
+
+    public func createDisplay(config: VirtualDisplayConfig,
+                              onTerminated: @escaping @Sendable () -> Void) -> VirtualDisplayHandle? {
+        _ = onTerminated
+        return lock.withLock {
+            let id = nextID
+            nextID += 1
+            boundsByID[id] = CGRect(origin: .zero, size: config.preset.fallbackLogicalSize)
+            return Handle(displayID: id) { [weak self] in
+                self?.lock.withLock { _ = self?.boundsByID.removeValue(forKey: id) }
+            }
+        }
+    }
+
+    public func displayBounds(_ displayID: CGDirectDisplayID) -> CGRect {
+        lock.withLock { boundsByID[displayID] ?? mainBounds }
+    }
+
+    public func activeDisplayIDs() -> [CGDirectDisplayID] {
+        lock.withLock { Array(boundsByID.keys).sorted() }
+    }
+
+    public func configureOrigins(_ origins: [(displayID: CGDirectDisplayID, origin: CGPoint)]) -> Bool {
+        lock.withLock {
+            for item in origins {
+                if var b = boundsByID[item.displayID] {
+                    b.origin = item.origin
+                    boundsByID[item.displayID] = b
+                }
+            }
+            return true
+        }
+    }
+
+    public func restorePermanentConfiguration() {}
+}
+
 /// Persisted crash-recovery marker written before creating virtual displays and removed after clean teardown.
 public struct VirtualDisplayRecoveryMarker: Codable, Equatable, Sendable {
     public struct Entry: Codable, Equatable, Sendable {
@@ -424,10 +483,11 @@ public final class VirtualDisplayManager: @unchecked Sendable {
     }
 
     private func handleDisplayTerminated(screenIndex: UInt8, forward: @escaping @Sendable (UInt8) -> Void) {
-        let existed: Bool = lock.withLock {
-            managed.removeValue(forKey: screenIndex) != nil
+        let removed: ManagedDisplay? = lock.withLock {
+            managed.removeValue(forKey: screenIndex)
         }
-        guard existed else { return }
+        guard let removed else { return }
+        removed.handle.invalidate()
         persistActiveMarkerLockedState()
         DreamaLog.warning("depth3d: virtual display screen=\(screenIndex) terminated by system", category: "display")
         forward(screenIndex)

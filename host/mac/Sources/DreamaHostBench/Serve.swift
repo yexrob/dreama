@@ -29,6 +29,7 @@ func runServe(_ args: Args) throws {
     try args.finish()
     try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
+    options.stateDirectory = stateDir
 
     let service = HostService(options: options, injector: NullInjector())
     service.loadModel()

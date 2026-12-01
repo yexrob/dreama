@@ -22,6 +22,7 @@ public struct DepthSettings: Equatable, Sendable {
 }
 
 public struct StreamConfiguration: Sendable {
+    public var screenIndex: UInt8
     public var displayID: CGDirectDisplayID
     public var width: Int
     public var height: Int
@@ -35,11 +36,16 @@ public struct StreamConfiguration: Sendable {
     public var aligned: Bool
     /// nil = no audio.
     public var audioCodec: AudioCodec?
+    /// When > 0 (secondary screens: 2 s), re-encodes an IDR heartbeat of the last frame while the
+    /// capture source is idle so static secondary screens use minimal bandwidth yet recover quickly.
+    public var idleKeyframeHeartbeatNs: UInt64
 
-    public init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int,
+    public init(screenIndex: UInt8 = 0, displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int,
                 pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                 videoCodecs: [VideoCodec] = [.hevc, .h264], bitrateKbps: UInt32, requireHardwareEncoder: Bool = true,
-                depth: DepthSettings? = nil, aligned: Bool = false, audioCodec: AudioCodec? = nil) {
+                depth: DepthSettings? = nil, aligned: Bool = false, audioCodec: AudioCodec? = nil,
+                idleKeyframeHeartbeatNs: UInt64 = 0) {
+        self.screenIndex = screenIndex
         self.displayID = displayID
         self.width = width
         self.height = height
@@ -51,6 +57,7 @@ public struct StreamConfiguration: Sendable {
         self.depth = depth
         self.aligned = aligned
         self.audioCodec = audioCodec
+        self.idleKeyframeHeartbeatNs = idleKeyframeHeartbeatNs
     }
 }
 
@@ -117,6 +124,10 @@ public final class StreamPipeline {
     private var audioDelay = AudioDelayLine()
     private var audioFramer: AudioFramer?
     private var outputTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private let heartbeatQueue = DispatchQueue(label: "dev.dreama.pipeline.heartbeat", qos: .utility)
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastSubmittedFrameNs: UInt64 = 0
     private var running = false
     private var paused = false
     private var failed = false
@@ -196,6 +207,15 @@ public final class StreamPipeline {
 
     public func start() {
         lock.withLock { running = true }
+        if configuration.idleKeyframeHeartbeatNs > 0 {
+            let intervalMs = max(50, Int(configuration.idleKeyframeHeartbeatNs / 4_000_000))
+            let t = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+            t.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs),
+                       leeway: .milliseconds(25))
+            t.setEventHandler { [weak self] in self?.heartbeatTick() }
+            lock.withLock { heartbeatTimer = t }
+            t.resume()
+        }
         let request = CaptureRequest(displayID: configuration.displayID, width: configuration.width,
                                      height: configuration.height, fps: configuration.fps,
                                      pixelFormat: configuration.pixelFormat, showsCursor: true,
@@ -206,10 +226,15 @@ public final class StreamPipeline {
 
     /// Stops capture and encoding and flushes what is held. Safe to call more than once.
     public func stop() {
-        let wasRunning: Bool = lock.withLock {
-            defer { running = false }
-            return running
+        let (wasRunning, hbTimer): (Bool, DispatchSourceTimer?) = lock.withLock {
+            defer {
+                running = false
+                heartbeatTimer = nil
+                lastPixelBuffer = nil
+            }
+            return (running, heartbeatTimer)
         }
+        hbTimer?.cancel()
         guard wasRunning else { return }
         source.stop()
         let (encoder, depth) = lock.withLock { (self.encoder, self.depthStage) }
@@ -302,12 +327,40 @@ public final class StreamPipeline {
             return
         }
         let frameId: UInt32 = lock.withLock {
+            if configuration.idleKeyframeHeartbeatNs > 0 {
+                lastPixelBuffer = frame.pixelBuffer
+                lastSubmittedFrameNs = HostClock.nowNs()
+            }
             defer { nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1 }
             return nextFrameId
         }
         // the depth decision is made now, so the video frame's hasDepth flag is final
         let hasDepth = depth?.offer(frame, frameId: frameId) ?? false
         if !encoder.encode(frame.pixelBuffer, frameId: frameId, captureNs: frame.captureNs, hasDepth: hasDepth) {
+            rebuildEncoder()
+        }
+    }
+
+    /// Secondary-screen idle heartbeat: while ScreenCaptureKit reports `.idle` (static screen),
+    /// emit one IDR frame every `idleKeyframeHeartbeatNs` (2 s) without sending intermediate frames.
+    private func heartbeatTick() {
+        let now = HostClock.nowNs()
+        let work: (VideoEncoder, CVPixelBuffer, UInt32)? = lock.withLock {
+            guard running, !failed, !paused, stats.screenStatic,
+                  configuration.idleKeyframeHeartbeatNs > 0,
+                  let encoder = self.encoder,
+                  let pb = self.lastPixelBuffer,
+                  now &- lastSubmittedFrameNs >= configuration.idleKeyframeHeartbeatNs else {
+                return nil
+            }
+            lastSubmittedFrameNs = now
+            let fid = nextFrameId
+            nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1
+            return (encoder, pb, fid)
+        }
+        guard let (encoder, pb, fid) = work else { return }
+        encoder.requestKeyframe()
+        if !encoder.encode(pb, frameId: fid, captureNs: now, hasDepth: false) {
             rebuildEncoder()
         }
     }
@@ -360,7 +413,9 @@ public final class StreamPipeline {
 
     // MARK: Encoded / depth / audio → output queue
 
-    private func encoded(_ frame: EncodedVideoFrame) {
+    private func encoded(_ rawFrame: EncodedVideoFrame) {
+        var frame = rawFrame
+        frame.screenIndex = configuration.screenIndex
         let now = frame.encodedNs
         lock.withLock {
             stats.encodedFrames += 1

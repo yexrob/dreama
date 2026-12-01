@@ -37,6 +37,7 @@ public struct VideoEncoderConfiguration: Sendable {
 
 /// One encoded access unit, Annex B.
 public struct EncodedVideoFrame: Sendable {
+    public var screenIndex: UInt8
     public let frameId: UInt32
     public let captureNs: UInt64
     public let isKeyframe: Bool
@@ -47,6 +48,13 @@ public struct EncodedVideoFrame: Sendable {
     public let encodedNs: UInt64
     /// Time spent inside the encoder (submit → output), ns.
     public let encodeNs: UInt64
+
+    public init(screenIndex: UInt8 = 0, frameId: UInt32, captureNs: UInt64, isKeyframe: Bool,
+                hasParameterSets: Bool, hasDepth: Bool, data: Data, encodedNs: UInt64, encodeNs: UInt64) {
+        self.screenIndex = screenIndex; self.frameId = frameId; self.captureNs = captureNs
+        self.isKeyframe = isKeyframe; self.hasParameterSets = hasParameterSets; self.hasDepth = hasDepth
+        self.data = data; self.encodedNs = encodedNs; self.encodeNs = encodeNs
+    }
 }
 
 public enum VideoEncoderError: Error, CustomStringConvertible {

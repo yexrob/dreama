@@ -102,6 +102,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let mbps = String(format: "%.1f", Double(stats?.bitrateKbps ?? 0) / 1000)
             menu.addItem(disabled(L10n.format(.statusStreamDetail, info.width, info.height, info.fps,
                                               info.videoCodec.description, mbps)))
+            for extra in info.extraScreens {
+                menu.addItem(disabled(L10n.format(.statusExtraScreen, extra.name, extra.width, extra.height, extra.fps)))
+            }
             let depth: String
             if !info.depthRequested || stats?.depthActive != true {
                 depth = L10n.text(.depthOff)
@@ -140,6 +143,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let displays = NSMenuItem(title: L10n.text(.displayMenu), action: nil, keyEquivalent: "")
         displays.submenu = displayMenu()
         menu.addItem(displays)
+        if service.virtualDisplaysAvailable {
+            let virtualToggle = action(L10n.text(.allowVirtualDisplays), #selector(toggleAllowVirtualDisplays))
+            virtualToggle.state = service.allowVirtualDisplays ? .on : .off
+            menu.addItem(virtualToggle)
+        } else {
+            menu.addItem(disabled(L10n.text(.allowVirtualDisplaysUnavailable)))
+        }
         menu.addItem(.separator())
 
         let login = action(L10n.text(.launchAtLogin), #selector(toggleLaunchAtLogin))
@@ -189,7 +199,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         auto.state = current == nil ? .on : .off
         sub.addItem(auto)
         let names = Self.screenNames()
-        for display in DisplayCatalog.online() {
+        let virtualIDs = service.activeVirtualDisplayIDs
+        for display in DisplayCatalog.online() where !virtualIDs.contains(display.id) {
             let name = names[display.id] ?? L10n.format(.displayFallbackName, display.id)
             let item = action(L10n.format(.displayEntry, name, display.pixelWidth, display.pixelHeight),
                               #selector(selectDisplay(_:)))
@@ -227,6 +238,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectDisplay(_ sender: NSMenuItem) {
         service.displayOverride = sender.tag == 0 ? nil : CGDirectDisplayID(sender.tag)
+    }
+
+    @objc private func toggleAllowVirtualDisplays() {
+        service.allowVirtualDisplays.toggle()
     }
 
     @objc private func openPairing() {

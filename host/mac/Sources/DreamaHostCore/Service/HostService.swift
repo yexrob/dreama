@@ -28,6 +28,8 @@ public final class HostService {
         public var requireHardwareEncoder = true
         public var pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         public var maxPendingDepth = 1
+        /// Directory for recovery markers (virtual displays). Nil disables marker persistence.
+        public var stateDirectory: URL? = nil
         public init() {}
     }
 
@@ -39,6 +41,21 @@ public final class HostService {
         case failed(String)
     }
 
+    /// Summary of one active extra virtual screen shown in the menu bar.
+    public struct ExtraScreenSummary: Equatable, Sendable {
+        public var screenIndex: UInt8
+        public var name: String
+        public var width: Int
+        public var height: Int
+        public var fps: Int
+        public var displayID: CGDirectDisplayID
+
+        public init(screenIndex: UInt8, name: String, width: Int, height: Int, fps: Int, displayID: CGDirectDisplayID) {
+            self.screenIndex = screenIndex; self.name = name; self.width = width; self.height = height
+            self.fps = fps; self.displayID = displayID
+        }
+    }
+
     /// What the menu shows about the current stream.
     public struct StreamInfo: Equatable, Sendable {
         public var deviceName: String
@@ -48,6 +65,7 @@ public final class HostService {
         public var videoCodec: VideoCodec
         public var depthRequested: Bool
         public var aligned: Bool
+        public var extraScreens: [ExtraScreenSummary] = []
     }
 
     /// A pairing request waiting for the PIN to be entered on the headset. The PIN is only for
@@ -70,10 +88,16 @@ public final class HostService {
         }
     }
 
+    public static let allowVirtualDisplaysKey = "allowVirtualDisplays"
+    public static let secondaryIdleHeartbeatNs: UInt64 = 2_000_000_000
+
     public let options: Options
     public let videoCodecs: [VideoCodec]
     public let audioCodecs: [AudioCodec]
-    public var hostCaps: UInt32 { HostCapabilities.compute(videoCodecs: videoCodecs, audioCodecs: audioCodecs) }
+    public var hostCaps: UInt32 {
+        HostCapabilities.compute(videoCodecs: videoCodecs, audioCodecs: audioCodecs,
+                                 multiScreen: allowVirtualDisplays && virtualDisplayManager.isAvailable)
+    }
 
     /// UI refresh hook; called on an arbitrary queue.
     public var onChange: (() -> Void)?
@@ -81,12 +105,21 @@ public final class HostService {
     public var onStatus: ((HostStatusInfo) -> Void)?
     /// The service wants the stream of this generation ended (capture or encoder failure).
     public var onStopRequest: ((StreamStopReason, UInt64) -> Void)?
+    /// Mid-session secondary screen status change (screen removed / failed).
+    public var onScreenStatus: ((ScreenStatusUpdate, UInt64) -> Void)?
 
     private let lock = NSLock()
     private let injector: InputInjector
+    private let virtualDisplayManager: VirtualDisplayManager
+    private let defaults: UserDefaults
+    private var allowVirtualDisplaysValue: Bool
     private var model: DepthModel?
     private var modelStateValue: ModelState = .notLoaded
     private var pipeline: StreamPipeline?
+    private var secondaryPipelines: [UInt8: StreamPipeline] = [:]
+    private var secondarySources: [UInt8: CaptureSource] = [:]
+    private var screenDisplayMap: [UInt8: CGDirectDisplayID] = [:]
+    private var totalTargetBitrateKbps: UInt32 = 20_000
     /// The server's generation of the running pipeline's stream.
     private var pipelineGeneration: UInt64?
     private var source: CaptureSource?
@@ -102,10 +135,29 @@ public final class HostService {
     private var timer: DispatchSourceTimer?
     private let timerQueue = DispatchQueue(label: "dev.dreama.service.timer")
     private let startQueue = DispatchQueue(label: "dev.dreama.service.start", qos: .userInitiated)
+    /// Optional test/bench hook to customize secondary capture sources (e.g. failing or synthetic sources).
+    public var secondarySourceFactory: ((VirtualDisplaySlot) -> CaptureSource)?
 
-    public init(options: Options = Options(), injector: InputInjector? = nil) {
+    public init(options: Options = Options(), injector: InputInjector? = nil,
+                virtualDisplayBackend: VirtualDisplayBackend? = nil,
+                defaults: UserDefaults = .standard) {
         self.options = options
         self.injector = injector ?? CGEventInjector()
+        self.defaults = defaults
+        if defaults.object(forKey: Self.allowVirtualDisplaysKey) == nil {
+            self.allowVirtualDisplaysValue = true
+        } else {
+            self.allowVirtualDisplaysValue = defaults.bool(forKey: Self.allowVirtualDisplaysKey)
+        }
+        let resolvedBackend: VirtualDisplayBackend
+        if let virtualDisplayBackend {
+            resolvedBackend = virtualDisplayBackend
+        } else if case .synthetic = options.capture {
+            resolvedBackend = SyntheticVirtualDisplayBackend()
+        } else {
+            resolvedBackend = CoreGraphicsVirtualDisplayBackend()
+        }
+        self.virtualDisplayManager = VirtualDisplayManager(backend: resolvedBackend, stateDirectory: options.stateDirectory)
         self.videoCodecs = VideoEncoder.availableCodecs(requireHardware: options.requireHardwareEncoder)
         self.audioCodecs = AudioEncoder.availableCodecs()
         lastTrusted = AccessibilityPermission.isTrusted
@@ -114,11 +166,36 @@ public final class HostService {
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         timer = t
-        DreamaLog.info("host service: video \(videoCodecs.map(\.description)), audio \(audioCodecs.map(\.description))",
+        DreamaLog.info("host service: video \(videoCodecs.map(\.description)), audio \(audioCodecs.map(\.description)), "
+                       + "virtualDisplays=\(virtualDisplayManager.isAvailable) allowed=\(allowVirtualDisplaysValue)",
                        category: "service")
     }
 
-    deinit { timer?.cancel() }
+    deinit {
+        timer?.cancel()
+        virtualDisplayManager.destroyAllDisplays()
+    }
+
+    /// True when the macOS CGVirtualDisplay API (or synthetic backend) is available.
+    public var virtualDisplaysAvailable: Bool { virtualDisplayManager.isAvailable }
+
+    /// Settings toggle: 「允许头显创建虚拟屏幕」 (default true).
+    public var allowVirtualDisplays: Bool {
+        get { lock.withLock { allowVirtualDisplaysValue } }
+        set {
+            lock.withLock {
+                allowVirtualDisplaysValue = newValue
+                defaults.set(newValue, forKey: Self.allowVirtualDisplaysKey)
+            }
+            DreamaLog.info("depth3d: allowVirtualDisplays=\(newValue)", category: "service")
+            onChange?()
+        }
+    }
+
+    /// Display IDs of Dreama's currently live virtual screens (filtered out of the primary display picker).
+    public var activeVirtualDisplayIDs: Set<CGDirectDisplayID> {
+        Set(virtualDisplayManager.activeDisplays.map(\.displayID))
+    }
 
     // MARK: Model
 
@@ -233,7 +310,38 @@ public final class HostService {
         let size = StreamGeometry.fit(displayWidth: display.width, displayHeight: display.height,
                                       maxWidth: request.maxWidth, maxHeight: request.maxHeight)
         let fps = min(max(1, request.fps), 120)
-        let bitrate = InitialBitrate.kbps(width: size.width, height: size.height, fps: fps, maxKbps: request.maxBitrateKbps)
+        let primaryInitial = InitialBitrate.kbps(width: size.width, height: size.height, fps: fps, maxKbps: request.maxBitrateKbps)
+
+        // Create requested virtual secondary displays (if allowed & available).
+        let requestedExtras = allowVirtualDisplays ? max(0, min(request.extraScreens, VirtualDisplayManager.maxVirtualDisplays)) : 0
+        let extraPreset: VirtualDisplayPreset = request.wantsNormalExtraResolution ? .normal1080 : .hidpi1440
+        let extraFps = request.extraScreenFps == 60 ? 60 : 30
+        var createdSlots: [VirtualDisplaySlot] = []
+        if requestedExtras > 0 {
+            createdSlots = virtualDisplayManager.createDisplays(
+                count: requestedExtras,
+                preset: extraPreset,
+                relativeTo: displayID,
+                onTerminated: { [weak self] screenIndex in
+                    self?.dropSecondaryScreen(screenIndex, reason: .displayRemoved, generation: generation)
+                }
+            )
+        }
+
+        // When extra screens are active, size the initial aggregate bitrate so primary keeps its
+        // target share (60 %) up to maxBitrateKbps; AIMD adapts the aggregate from there.
+        let totalBitrate: UInt32
+        if createdSlots.isEmpty {
+            totalBitrate = primaryInitial
+        } else {
+            let expanded = UInt32((Double(primaryInitial) / BitrateAllocator.primaryShare).rounded())
+            let ceiling = request.maxBitrateKbps > 0 ? request.maxBitrateKbps : expanded
+            totalBitrate = max(BitrateAllocator.minTotalKbps, min(ceiling, expanded))
+        }
+
+        // Tentative bitrate split (re-split below if any secondary encoder fails to start).
+        var split = BitrateAllocator.allocate(totalKbps: totalBitrate, secondaryScreens: createdSlots.map(\.screenIndex))
+        let primaryBitrate = split[0] ?? totalBitrate
 
         let modelInstalled: Bool = {
             switch options.model {
@@ -252,8 +360,8 @@ public final class HostService {
                                   // would go without it; only start depth when the model is idle
                                   maxPending: request.aligned ? 0 : options.maxPendingDepth)
         }
-        let config = StreamConfiguration(displayID: displayID, width: size.width, height: size.height, fps: fps,
-                                         pixelFormat: options.pixelFormat, videoCodecs: codecs, bitrateKbps: bitrate,
+        let config = StreamConfiguration(screenIndex: 0, displayID: displayID, width: size.width, height: size.height, fps: fps,
+                                         pixelFormat: options.pixelFormat, videoCodecs: codecs, bitrateKbps: primaryBitrate,
                                          requireHardwareEncoder: options.requireHardwareEncoder, depth: depth,
                                          aligned: request.aligned, audioCodec: audio)
         let source: CaptureSource
@@ -265,6 +373,7 @@ public final class HostService {
         do {
             pipeline = try StreamPipeline(configuration: config, source: source, model: lock.withLock { model }, sink: sink)
         } catch {
+            virtualDisplayManager.destroyAllDisplays()
             return .failure(.encoderUnavailable("\(error)"))
         }
         pipeline.onFailure = { [weak self] failure in
@@ -277,10 +386,97 @@ public final class HostService {
             self.stopStream(generation: generation)
             self.onStopRequest?(reason, generation)
         }
+
+        // Build secondary pipelines (HEVC preferred, no depth, no audio, 2 s idle keyframe heartbeat).
+        // If any secondary encoder cannot be created (e.g. Apple Silicon session limit), drop that screen
+        // cleanly and report created=false in STREAM_STARTED without affecting primary or other secondaries.
+        let secondaryCodecs: [VideoCodec] = codecs.contains(.hevc) ? [.hevc] : codecs
+        var secPipelines: [UInt8: StreamPipeline] = [:]
+        var secSources: [UInt8: CaptureSource] = [:]
+        var extraSetupInfos: [ExtraScreenSetupInfo] = []
+        var extraSummaries: [ExtraScreenSummary] = []
+        var displayMap: [UInt8: CGDirectDisplayID] = [0: displayID]
+
+        let slotByIndex = Dictionary(uniqueKeysWithValues: createdSlots.map { ($0.screenIndex, $0) })
+        if requestedExtras > 0 {
+            for idx in 1...UInt8(requestedExtras) {
+                guard let slot = slotByIndex[idx] else {
+                    extraSetupInfos.append(ExtraScreenSetupInfo(screenIndex: idx, created: false, videoCodec: 0, fps: 0))
+                    continue
+                }
+                let secBitrate = split[idx] ?? BitrateAllocator.minSecondaryKbps
+                let secConfig = StreamConfiguration(
+                    screenIndex: idx,
+                    displayID: slot.displayID,
+                    width: slot.pixelWidth,
+                    height: slot.pixelHeight,
+                    fps: extraFps,
+                    pixelFormat: options.pixelFormat,
+                    videoCodecs: secondaryCodecs,
+                    bitrateKbps: secBitrate,
+                    requireHardwareEncoder: options.requireHardwareEncoder,
+                    depth: nil,
+                    aligned: false,
+                    audioCodec: nil,
+                    idleKeyframeHeartbeatNs: Self.secondaryIdleHeartbeatNs
+                )
+                let secSource: CaptureSource
+                if let customFactory = secondarySourceFactory {
+                    secSource = customFactory(slot)
+                } else {
+                    switch options.capture {
+                    case .screen: secSource = ScreenCaptureSource()
+                    case .synthetic: secSource = SyntheticCaptureSource(displayWidth: slot.pixelWidth, displayHeight: slot.pixelHeight)
+                    }
+                }
+                do {
+                    let secPipe = try StreamPipeline(configuration: secConfig, source: secSource, model: nil, sink: sink)
+                    secPipe.onFailure = { [weak self] failure in
+                        let reason: ScreenStatusUpdate.Reason
+                        switch failure {
+                        case .capture: reason = .captureFailed
+                        case .encoder: reason = .encodeFailed
+                        }
+                        self?.dropSecondaryScreen(idx, reason: reason, generation: generation)
+                    }
+                    secPipelines[idx] = secPipe
+                    secSources[idx] = secSource
+                    displayMap[idx] = slot.displayID
+                    extraSetupInfos.append(ExtraScreenSetupInfo(
+                        screenIndex: idx, created: true, videoCodec: secPipe.videoCodec.rawValue, fps: extraFps,
+                        width: slot.pixelWidth, height: slot.pixelHeight,
+                        displayWidth: slot.pixelWidth, displayHeight: slot.pixelHeight
+                    ))
+                    extraSummaries.append(ExtraScreenSummary(
+                        screenIndex: idx, name: slot.name, width: slot.pixelWidth, height: slot.pixelHeight,
+                        fps: extraFps, displayID: slot.displayID
+                    ))
+                } catch {
+                    DreamaLog.warning("depth3d: secondary screen \(idx) encoder unavailable (\(error)), dropping screen",
+                                      category: "service")
+                    virtualDisplayManager.destroyDisplay(screenIndex: idx)
+                    extraSetupInfos.append(ExtraScreenSetupInfo(screenIndex: idx, created: false, videoCodec: 0, fps: 0))
+                }
+            }
+        }
+
+        // Re-split bitrate across the actually active screens if any secondary failed to start.
+        let activeSecIndices = secPipelines.keys.sorted()
+        split = BitrateAllocator.allocate(totalKbps: totalBitrate, secondaryScreens: activeSecIndices)
+        pipeline.setBitrate(kbps: split[0] ?? totalBitrate)
+        for idx in activeSecIndices {
+            secPipelines[idx]?.setBitrate(kbps: split[idx] ?? BitrateAllocator.minSecondaryKbps)
+        }
+
         let info = StreamInfo(deviceName: deviceName, width: size.width, height: size.height, fps: fps,
-                              videoCodec: pipeline.videoCodec, depthRequested: depth != nil, aligned: request.aligned)
+                              videoCodec: pipeline.videoCodec, depthRequested: depth != nil, aligned: request.aligned,
+                              extraScreens: extraSummaries)
         lock.withLock {
             self.pipeline = pipeline
+            self.secondaryPipelines = secPipelines
+            self.secondarySources = secSources
+            self.screenDisplayMap = displayMap
+            self.totalTargetBitrateKbps = totalBitrate
             self.pipelineGeneration = generation
             self.source = source
             self.streamInfoValue = info
@@ -289,10 +485,14 @@ public final class HostService {
             self.depthPausedByClient = false
             self.audioMuted = false
         }
-        injector.setDisplay(displayID)
+        injector.setScreenDisplays(displayMap)
         pipeline.start()
+        for idx in activeSecIndices {
+            secPipelines[idx]?.start()
+        }
         if model == nil, depth != nil { loadModel() }
-        DreamaLog.info("stream started: \(size.width)x\(size.height)@\(fps) \(pipeline.videoCodec) \(bitrate) kbps, "
+        DreamaLog.info("depth3d: stream started: \(size.width)x\(size.height)@\(fps) \(pipeline.videoCodec) \(totalBitrate) kbps, "
+                       + "extraScreens=\(activeSecIndices.count)/\(requestedExtras)@\(extraFps)fps, "
                        + "depth \(depth.map { "\($0.width)x\($0.height)" } ?? "off"), "
                        + "audio \(audio?.description ?? "off"), aligned \(request.aligned)", category: "service")
         onChange?()
@@ -301,72 +501,139 @@ public final class HostService {
         let encoder = pipeline.audioEncoder
         return .success(StreamSetupInfo(
             videoCodec: pipeline.videoCodec.rawValue, audioCodec: audio?.rawValue ?? 0,
-            width: size.width, height: size.height, fps: fps, initialBitrateKbps: bitrate,
+            width: size.width, height: size.height, fps: fps, initialBitrateKbps: totalBitrate,
             displayWidth: display.width, displayHeight: display.height,
             audioSampleRate: encoder?.sampleRate ?? 48_000, audioChannels: encoder?.channels ?? 2,
             audioFrameSamples: encoder?.frameSamples ?? 0,
             depthWidth: depth?.width ?? 0, depthHeight: depth?.height ?? 0, depthFps: depth?.fps ?? 0,
             depthKind: DepthKind.rawRelative.rawValue, depthCodec: depth?.codec.rawValue ?? 0,
-            audioConfig: encoder?.decoderConfig ?? Data()))
+            audioConfig: encoder?.decoderConfig ?? Data(),
+            extraScreens: extraSetupInfos))
+    }
+
+    /// Stops a single secondary screen mid-session without disturbing primary streaming, destroys its
+    /// virtual display, re-splits bitrate across remaining screens, and notifies the headset.
+    func dropSecondaryScreen(_ screenIndex: UInt8, reason: ScreenStatusUpdate.Reason, generation: UInt64) {
+        let removed: (StreamPipeline, [UInt8: StreamPipeline], StreamPipeline?, UInt32, [UInt8: CGDirectDisplayID])? = lock.withLock {
+            guard pipelineGeneration == generation, let sec = secondaryPipelines.removeValue(forKey: screenIndex) else {
+                return nil
+            }
+            secondarySources.removeValue(forKey: screenIndex)
+            screenDisplayMap.removeValue(forKey: screenIndex)
+            if var info = streamInfoValue {
+                info.extraScreens.removeAll { $0.screenIndex == screenIndex }
+                streamInfoValue = info
+            }
+            return (sec, secondaryPipelines, pipeline, totalTargetBitrateKbps, screenDisplayMap)
+        }
+        guard let (sec, remainingSecs, primary, totalKbps, displayMap) = removed else { return }
+        sec.onFailure = nil
+        sec.stop()
+        virtualDisplayManager.destroyDisplay(screenIndex: screenIndex)
+        injector.setScreenDisplays(displayMap)
+        // Re-split bitrate across remaining active screens.
+        let split = BitrateAllocator.allocate(totalKbps: totalKbps, secondaryScreens: remainingSecs.keys.sorted())
+        primary?.setBitrate(kbps: split[0] ?? totalKbps)
+        for (idx, p) in remainingSecs {
+            p.setBitrate(kbps: split[idx] ?? BitrateAllocator.minSecondaryKbps)
+        }
+        DreamaLog.warning("depth3d: dropped secondary screen \(screenIndex) mid-session (reason=\(reason.rawValue))",
+                          category: "service")
+        onScreenStatus?(ScreenStatusUpdate(screenIndex: screenIndex, available: false, reason: reason), generation)
+        onChange?()
     }
 
     /// Stops the current stream (server reported it stopped, or the service ended it), releases
-    /// held input. With a `generation`, only the stream of that generation: a stale stop (for a
-    /// stream that a newer one has already replaced) is a no-op.
+    /// held input, and destroys all virtual displays. With a `generation`, only the stream of that
+    /// generation: a stale stop (for a stream that a newer one has already replaced) is a no-op.
     public func stopStream(generation: UInt64? = nil) {
-        let pipeline: StreamPipeline? = lock.withLock {
+        let stopped: (StreamPipeline, [StreamPipeline])? = lock.withLock {
             if let generation, generation != pipelineGeneration { return nil }
-            defer {
-                self.pipeline = nil
-                self.pipelineGeneration = nil
-                self.source = nil
-                self.streamInfoValue = nil
-                self.wantsInput = false
-            }
-            return self.pipeline
+            guard let primary = self.pipeline else { return nil }
+            let secs = Array(self.secondaryPipelines.values)
+            self.pipeline = nil
+            self.secondaryPipelines.removeAll()
+            self.secondarySources.removeAll()
+            self.screenDisplayMap.removeAll()
+            self.pipelineGeneration = nil
+            self.source = nil
+            self.streamInfoValue = nil
+            self.wantsInput = false
+            return (primary, secs)
         }
-        guard let pipeline else {
+        guard let (pipeline, secPipelines) = stopped else {
             if let generation { DreamaLog.debug("stop of stream \(generation) ignored: not running", category: "service") }
             return
         }
-        // lift held keys and buttons first: stopping the pipeline can take a while
+        // lift held keys and buttons first: stopping the pipelines can take a while
         injector.releaseAll()
+        for sec in secPipelines {
+            sec.onFailure = nil
+            sec.stop()
+        }
         pipeline.onFailure = nil
         pipeline.stop()
-        DreamaLog.info("stream stopped", category: "service")
+        virtualDisplayManager.destroyAllDisplays()
+        DreamaLog.info("depth3d: stream stopped", category: "service")
         onChange?()
     }
 
     /// Media heartbeat lost / regained.
     public func setMediaPaused(_ paused: Bool) {
-        let pipeline: StreamPipeline? = lock.withLock {
+        let (pipeline, secs): (StreamPipeline?, [StreamPipeline]) = lock.withLock {
             mediaPaused = paused
-            return self.pipeline
+            return (self.pipeline, Array(self.secondaryPipelines.values))
         }
         pipeline?.setPaused(paused)
+        for s in secs { s.setPaused(paused) }
         if paused { injector.releaseAll() }
         onChange?()
     }
 
     public func applyParams(_ params: StreamParamsUpdate) {
-        let pipeline: StreamPipeline? = lock.withLock {
+        let (pipeline, secs, currentTotal): (StreamPipeline?, [UInt8: StreamPipeline], UInt32) = lock.withLock {
             depthPausedByClient = params.depthPaused
             audioMuted = params.audioMuted
-            return self.pipeline
+            return (self.pipeline, self.secondaryPipelines, self.totalTargetBitrateKbps)
         }
         guard let pipeline else { return }
         if params.fps > 0 { pipeline.setFrameRate(params.fps) }
         if params.depthFps > 0 { pipeline.setDepthFps(params.depthFps) }
-        if params.maxBitrateKbps > 0, pipeline.currentBitrateKbps > params.maxBitrateKbps {
-            pipeline.setBitrate(kbps: max(2_000, params.maxBitrateKbps))
+        if params.maxBitrateKbps > 0, currentTotal > params.maxBitrateKbps {
+            applyTotalBitrate(max(BitrateAllocator.minTotalKbps, params.maxBitrateKbps))
         }
+        _ = secs
         pipeline.setDepthPaused(params.depthPaused)
         publishStatus()
     }
 
-    public func keyframeRequested() { lock.withLock { pipeline }?.requestKeyframe() }
+    public func keyframeRequested(screenIndex: UInt8 = 0) {
+        let target: StreamPipeline? = lock.withLock {
+            screenIndex == 0 ? pipeline : secondaryPipelines[screenIndex]
+        }
+        target?.requestKeyframe()
+    }
 
-    public func setTargetBitrate(_ kbps: UInt32) { lock.withLock { pipeline }?.setBitrate(kbps: kbps) }
+    public func setTargetBitrate(_ kbps: UInt32) {
+        applyTotalBitrate(kbps)
+    }
+
+    private func applyTotalBitrate(_ totalKbps: UInt32) {
+        let (primary, secs): (StreamPipeline?, [UInt8: StreamPipeline]) = lock.withLock {
+            totalTargetBitrateKbps = max(BitrateAllocator.minTotalKbps, totalKbps)
+            return (pipeline, secondaryPipelines)
+        }
+        let split = BitrateAllocator.allocate(totalKbps: totalKbps, secondaryScreens: secs.keys.sorted())
+        primary?.setBitrate(kbps: split[0] ?? totalKbps)
+        for (idx, p) in secs {
+            p.setBitrate(kbps: split[idx] ?? BitrateAllocator.minSecondaryKbps)
+        }
+    }
+
+    /// Snapshot of a secondary screen's pipeline stats (for tests and diagnostics).
+    public func secondaryPipelineSnapshot(screenIndex: UInt8) -> PipelineStats? {
+        lock.withLock { secondaryPipelines[screenIndex] }?.snapshot()
+    }
 
     /// Input from the headset: only while streaming to a client that asked to send input, and
     /// only with Accessibility permission (the injector drops it otherwise).

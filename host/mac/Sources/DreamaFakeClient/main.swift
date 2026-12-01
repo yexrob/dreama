@@ -10,6 +10,7 @@ let usage = """
 usage: dreama-fake-client [--host 127.0.0.1] [--port 48100] [--pin 123456 | --pin-file PATH]
                           [--duration 30] [--warmup 2] [--width 1920] [--height 1080] [--fps 60]
                           [--codec hevc|h264|any] [--depth on|off] [--depth-size 512x288] [--depth-fps 0]
+                          [--extra-screens 0..2] [--extra-fps 30|60] [--extra-normal]
                           [--aligned] [--max-bitrate 40000] [--loss PCT] [--state-dir PATH] [--json PATH]
                           [--verbose]
   --pin-file  wait for the file (written by `dreama-host-bench serve --pin-file`) and read the PIN
@@ -22,7 +23,7 @@ struct Args {
     var flags: Set<String> = []
     init(_ argv: [String]) throws {
         var i = 0
-        let booleans: Set<String> = ["--aligned", "--verbose", "--help"]
+        let booleans: Set<String> = ["--aligned", "--extra-normal", "--verbose", "--help"]
         while i < argv.count {
             let a = argv[i]
             guard a.hasPrefix("--") else { throw CLIError("unexpected argument \(a)") }
@@ -81,9 +82,17 @@ final class Collector: @unchecked Sendable {
     let lock = NSLock()
     let warmupEndNs: UInt64
     let decodeQueue = DispatchQueue(label: "dev.dreama.fakeclient.decode", qos: .userInteractive)
-    var decoder: VideoDecoder?
+    var decoders: [UInt8: VideoDecoder] = [:]
 
     var videoFrames = 0, keyframes = 0, depthFrames = 0, audioPackets = 0
+    var perScreenFrames: [UInt8: Int] = [:]
+    var perScreenTotalFrames: [UInt8: Int] = [:]
+    var perScreenKeyframes: [UInt8: Int] = [:]
+    var perScreenBytes: [UInt8: Int] = [:]
+    var perScreenDecodedMeasured: [UInt8: Int] = [:]
+    var perScreenLastFrameId: [UInt8: UInt32] = [:]
+    var perScreenOutOfOrder: [UInt8: Int] = [:]
+    var screenStatuses: [ScreenStatus] = []
     /// Frames received after the warmup that decoded (the decoder's own counters cover the whole run).
     var decodedMeasured = 0
     var videoBytes = 0, depthBytes = 0, audioBytes = 0
@@ -98,7 +107,6 @@ final class Collector: @unchecked Sendable {
     var depthIds = Set<UInt32>()
     var depthWithoutVideo = 0
     var depthAfterVideo = 0
-    var lastFrameId: UInt32 = 0
     var outOfOrder = 0
     var stopped: StopReason?
     var disconnected = false
@@ -119,30 +127,46 @@ final class Collector: @unchecked Sendable {
         }
         switch e {
         case .video(let v):
-            videoIds.insert(v.frameId)
-            if v.hasDepth { hasDepthIds.insert(v.frameId) }
-            if v.frameId <= lastFrameId { outOfOrder += 1 }
-            lastFrameId = max(lastFrameId, v.frameId)
+            let s = v.screenIndex
+            perScreenTotalFrames[s, default: 0] += 1
+            if s == 0 {
+                videoIds.insert(v.frameId)
+                if v.hasDepth { hasDepthIds.insert(v.frameId) }
+            }
+            let prevId = perScreenLastFrameId[s] ?? 0
+            if v.frameId <= prevId {
+                outOfOrder += 1
+                perScreenOutOfOrder[s, default: 0] += 1
+            }
+            perScreenLastFrameId[s] = max(prevId, v.frameId)
             // the host clock offset turns local decode time into host time
             let offset = v.receivedCompleteAtNs.map { Int64(bitPattern: $0 &- v.receivedCompleteAtLocalNs) }
             if measuring {
-                videoFrames += 1
-                if v.isKeyframe { keyframes += 1 }
-                videoBytes += v.data.count
-                hostDelayMs.append(Double(v.hostDelayUs) / 1000)
-                if let done = v.receivedCompleteAtNs { captureToCompleteMs.append(ms(v.captureTimeNs, done)) }
+                perScreenFrames[s, default: 0] += 1
+                if v.isKeyframe { perScreenKeyframes[s, default: 0] += 1 }
+                perScreenBytes[s, default: 0] += v.data.count
+                if s == 0 {
+                    videoFrames += 1
+                    if v.isKeyframe { keyframes += 1 }
+                    videoBytes += v.data.count
+                    hostDelayMs.append(Double(v.hostDelayUs) / 1000)
+                    if let done = v.receivedCompleteAtNs { captureToCompleteMs.append(ms(v.captureTimeNs, done)) }
+                }
             }
             let data = v.data, capture = v.captureTimeNs
             decodeQueue.async { [self] in
-                guard let decoder else { return }
+                guard let decoder = decoders[s] else { return }
                 let image = decoder.decode(data)
                 let decodedLocal = HostClock.nowNs()
                 guard image != nil, measuring else { return }
                 lock.withLock {
-                    decodedMeasured += 1
-                    if let offset {
-                        let decodedHost = UInt64(bitPattern: Int64(bitPattern: decodedLocal) &+ offset)
-                        captureToDecodedMs.append(ms(capture, decodedHost))
+                    perScreenDecodedMeasured[s, default: 0] += 1
+                    if s == 0 {
+                        decodedMeasured += 1
+                        if let offset {
+                            let decodedHost = UInt64(bitPattern: Int64(bitPattern: decodedLocal) &+ offset)
+                            captureToDecodedMs.append(ms(capture, decodedHost))
+                        }
                     }
                 }
             }
@@ -163,8 +187,8 @@ final class Collector: @unchecked Sendable {
             }
         case .status(let s):
             lastStatus = s
-        case .screenStatus:
-            break
+        case .screenStatus(let st):
+            screenStatuses.append(st)
         case .streamStopped(let r):
             stopped = r
         case .mediaStalled(let stalled):
@@ -218,6 +242,9 @@ func run() async throws -> Int32 {
     let width = try args.int("--width", 1920), height = try args.int("--height", 1080), fps = try args.int("--fps", 60)
     let (depthW, depthH) = try args.size("--depth-size", (512, 288))
     let depthOn = args.string("--depth", "on") != "off"
+    let extraScreens = max(0, min(2, try args.int("--extra-screens", 0)))
+    let extraFps = try args.int("--extra-fps", 30)
+    let extraNormal = args.flags.contains("--extra-normal")
     let aligned = args.flags.contains("--aligned")
     let loss = try args.double("--loss", 0)
     let codecs: UInt8
@@ -236,7 +263,7 @@ func run() async throws -> Int32 {
     }
     try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
-    var caps = ClientCaps.opus | ClientCaps.aacLC | ClientCaps.aacELD | ClientCaps.sendsInput
+    var caps = ClientCaps.opus | ClientCaps.aacLC | ClientCaps.aacELD | ClientCaps.sendsInput | ClientCaps.multiScreen
     if codecs & 1 != 0 { caps |= ClientCaps.hevc }
     if codecs & 2 != 0 { caps |= ClientCaps.h264 }
     if depthOn { caps |= ClientCaps.depthKind0 }
@@ -247,7 +274,7 @@ func run() async throws -> Int32 {
 
     let ack = try await client.connect(host: host, port: port)
     print("connected to \(ack.hostName) \(ack.hostVersion), host caps 0x\(String(ack.hostCaps, radix: 16)), "
-          + "paired \(ack.paired)")
+          + "minor v\(ack.minorVersion), paired \(ack.paired)")
     if !ack.paired {
         do {
             _ = try await client.pair { _ in try? await readPin(args) }
@@ -261,24 +288,39 @@ func run() async throws -> Int32 {
     var flags: UInt8 = StartStreamRequest.Flag.input
     if depthOn { flags |= StartStreamRequest.Flag.depth }
     if aligned { flags |= StartStreamRequest.Flag.alignedDepth }
+    let extraFlags: UInt8 = extraNormal ? StartStreamRequest.ExtraScreenFlag.normalResolution : 0
     let request = StartStreamRequest(videoCodecs: codecs, audioCodecs: 0b111, flags: flags,
                                      maxWidth: UInt16(width), maxHeight: UInt16(height), fps: UInt16(fps),
                                      maxBitrateKbps: UInt32(try args.int("--max-bitrate", 40_000)),
                                      depthWidth: UInt16(depthW), depthHeight: UInt16(depthH),
-                                     depthFps: UInt16(try args.int("--depth-fps", 0)))
+                                     depthFps: UInt16(try args.int("--depth-fps", 0)),
+                                     extraScreens: UInt8(extraScreens),
+                                     extraScreenFps: UInt8(extraScreens > 0 ? extraFps : 0),
+                                     extraScreenFlags: extraFlags)
     let startedAt = HostClock.nowNs()
     let collector = Collector(warmupEndNs: startedAt + UInt64(warmup * 1e9))
     client.eventHandler = { collector.handle($0) }
     let started = try await client.startStream(request)
     let s = started.setup
     let videoCodec: VideoCodec = s.videoCodec == 2 ? .h264 : .hevc
-    collector.decodeQueue.sync { collector.decoder = VideoDecoder(codec: videoCodec) }
+    collector.decodeQueue.sync {
+        collector.decoders[0] = VideoDecoder(codec: videoCodec)
+        for extra in s.extraScreens where extra.created {
+            let c: VideoCodec = extra.videoCodec == 2 ? .h264 : .hevc
+            collector.decoders[extra.screenIndex] = VideoDecoder(codec: c)
+        }
+    }
     let codecName = videoCodec.description
     let audioName = ["none", "Opus", "AAC-LC", "AAC-ELD"][Int(min(s.audioCodec, 3))]
     print("stream \(s.width)x\(s.height)@\(s.fps) \(codecName) \(s.initialBitrateKbps) kbps, display "
           + "\(s.displayWidth)x\(s.displayHeight), audio \(audioName) \(s.audioFrameSamples) samples, depth "
           + (s.depthWidth > 0 ? "\(s.depthWidth)x\(s.depthHeight) codec \(s.depthCodec)" : "off")
-          + (aligned ? ", aligned" : ""))
+          + (aligned ? ", aligned" : "")
+          + (s.extraScreens.isEmpty ? "" : ", extraScreens=\(s.extraScreens.filter(\.created).count)/\(s.extraScreens.count)"))
+    for extra in s.extraScreens {
+        let cname = extra.videoCodec == 2 ? "H.264" : (extra.videoCodec == 1 ? "HEVC" : "none")
+        print("  extra screen \(extra.screenIndex): created=\(extra.created) \(extra.width)x\(extra.height)@\(extra.fps) \(cname)")
+    }
 
     let end = startedAt + UInt64(duration * 1e9)
     while HostClock.nowNs() < end {
@@ -291,7 +333,11 @@ func run() async throws -> Int32 {
     collector.finish()
 
     let c = collector
-    let (decoded, decodeFailures) = c.decodeQueue.sync { (c.decoder?.decodedFrames ?? 0, c.decoder?.failedFrames ?? 0) }
+    let perScreenDecodedWhole: [UInt8: (decoded: Int, failed: Int)] = c.decodeQueue.sync {
+        c.decoders.mapValues { ($0.decodedFrames, $0.failedFrames) }
+    }
+    let decoded = perScreenDecodedWhole[0]?.decoded ?? 0
+    let decodeFailures = perScreenDecodedWhole[0]?.failed ?? 0
     return try c.lock.withLock { () throws -> Int32 in
     let measuredS = max(0.001, Double(c.lastMeasuredNs &- (c.firstMeasuredNs ?? c.lastMeasuredNs)) / 1e9)
     func kbps(_ bytes: Int) -> Double { Double(bytes) * 8 / measuredS / 1000 }
@@ -299,6 +345,19 @@ func run() async throws -> Int32 {
     print("video  \(c.videoFrames) frames, \(String(format: "%.1f", Double(c.videoFrames) / measuredS)) fps, "
           + "\(String(format: "%.0f", kbps(c.videoBytes))) kbps, keyframes \(c.keyframes), decoded \(c.decodedMeasured), "
           + "whole run decoded \(decoded) / failed \(decodeFailures), out of order \(c.outOfOrder)")
+    for extra in s.extraScreens where extra.created {
+        let idx = extra.screenIndex
+        let f = c.perScreenFrames[idx] ?? 0
+        let b = c.perScreenBytes[idx] ?? 0
+        let kf = c.perScreenKeyframes[idx] ?? 0
+        let dMeas = c.perScreenDecodedMeasured[idx] ?? 0
+        let dWhole = perScreenDecodedWhole[idx]?.decoded ?? 0
+        let dFail = perScreenDecodedWhole[idx]?.failed ?? 0
+        let ooo = c.perScreenOutOfOrder[idx] ?? 0
+        print("screen\(idx) \(f) frames, \(String(format: "%.1f", Double(f) / measuredS)) fps, "
+              + "\(String(format: "%.0f", kbps(b))) kbps, keyframes \(kf), decoded \(dMeas), "
+              + "whole run decoded \(dWhole) / failed \(dFail), out of order \(ooo)")
+    }
     print(fmt("video hostDelayUs", c.hostDelayMs))
     print(fmt("capture→complete (client)", c.captureToCompleteMs))
     print(fmt("capture→decoded", c.captureToDecodedMs))
@@ -350,6 +409,20 @@ func run() async throws -> Int32 {
         print("wrote \(path)")
     }
     if args.values["--state-dir"] == nil { try? FileManager.default.removeItem(at: stateDir) }
+    if extraScreens > 0 {
+        let createdExtras = s.extraScreens.filter(\.created)
+        guard createdExtras.count == extraScreens else {
+            FileHandle.standardError.write(Data("expected \(extraScreens) extra screens, got \(createdExtras.count)\n".utf8))
+            return 4
+        }
+        for extra in createdExtras {
+            let d = perScreenDecodedWhole[extra.screenIndex]?.decoded ?? 0
+            if d == 0 {
+                FileHandle.standardError.write(Data("extra screen \(extra.screenIndex) decoded 0 frames\n".utf8))
+                return 5
+            }
+        }
+    }
     return decoded > 0 ? 0 : 3
     }
 }
