@@ -23,6 +23,7 @@ import com.limelight.local.DreamaHostPaletteStrings
 import com.limelight.local.DreamaHostUiState
 import com.limelight.local.HostConnectionQuality
 import com.limelight.local.HostDepthSourceStatus
+import com.limelight.local.HostMoveBarRenderer
 import com.limelight.local.HostSessionStrip
 import com.limelight.local.PaletteController
 import com.limelight.local.PaletteDrainedInput
@@ -171,6 +172,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var palette: PaletteController? = null
     private var paletteRenderer: PaletteRenderer? = null
     private var sessionStrip: HostSessionStrip? = null
+    private var moveBarRenderer: HostMoveBarRenderer? = null
+    @Volatile private var pendingBarScreen = 0
+    @Volatile private var pendingBarState = XrShared.HOST_BAR_STATE_REST
     private var lastPaletteRowMask = -1
     private var stripHotDisconnectRender = false
     private var stripDimFallbackRender = false
@@ -185,6 +189,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val stripRedrawTask = Runnable {
         val r = renderer ?: return@Runnable
         redrawSessionStripOnWorker(r)
+    }
+    private val moveBarRedrawTask = Runnable {
+        val r = renderer ?: return@Runnable
+        redrawMoveBarOnWorker(r)
     }
 
     @Volatile private var session: DreamaHostSession? = null
@@ -474,6 +482,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         r.setStreamHostName(hostName)
         r.setInputListener(this)
         r.setSessionListener(this)
+        for ((idx, pl) in ui.extraScreenPlacements) {
+            r.setExtraScreenPlacement(idx, pl.pose, pl.hasExplicitPitch, pl.faceRef, pl.nominalWidthM)
+        }
         if (macDepth) {
             // Always wire the live depth gate when Mac depth is active so toggling
             // 「深度对齐：逐帧 / 低延迟」 in the palette takes effect live without reconnecting.
@@ -1268,11 +1279,13 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             palette = ctrl
             paletteRenderer = PaletteRenderer()
             sessionStrip = HostSessionStrip(getString(R.string.vr_host_strip_disconnect))
+            moveBarRenderer = HostMoveBarRenderer()
             syncControllerLookOnWorker(r)
             applyPaletteStereoOnWorker(r)
             r.setPicture(ctrl.hostPictureArray())
             redrawPaletteOnWorker(r)
             redrawSessionStripOnWorker(r)
+            redrawMoveBarOnWorker(r)
             r.notifyPalettePlaybackStart()
         }
     }
@@ -1411,6 +1424,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 main.postDelayed(multiScreenApplyTask, MULTI_SCREEN_APPLY_DEBOUNCE_MS)
             }
         }
+        if (res.multiScreenRearrangeRequested) {
+            r.resetAllExtraScreenPlacements()
+            DreamaHostPaletteStore.clearExtraScreenPlacements(prefsStore)
+        }
         if (res.disconnectRequested) {
             disconnectFromPalette()
         }
@@ -1418,7 +1435,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         val editedNow = res.stereoChanged || res.screenChanged || res.environmentChanged ||
             res.handModeChanged || res.pictureChanged || res.depthAlignChanged || res.statsOverlayChanged ||
             res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE ||
-            res.multiScreenChanged || res.extraScreenFpsChanged
+            res.multiScreenChanged || res.extraScreenFpsChanged || res.multiScreenRearrangeRequested
         if (editedNow) {
             r.markPaletteEdited()
         }
@@ -1508,6 +1525,21 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         )
         if (buf != null) {
             r.postDock(buf, false)
+        }
+    }
+
+    private fun redrawMoveBarOnWorker(r: XrRenderer) {
+        val bar = moveBarRenderer ?: return
+        val screenIdx = pendingBarScreen
+        val state = pendingBarState
+        val label = if (screenIdx <= 0) {
+            getString(R.string.vr_host_move_bar_primary)
+        } else {
+            getString(R.string.vr_host_move_bar_extra_fmt, screenIdx + 1)
+        }
+        val buf = bar.drawIfChanged(label, state)
+        if (buf != null) {
+            r.postHostMoveBar(buf)
         }
     }
 
@@ -1605,6 +1637,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 paletteRenderer = null
                 sessionStrip?.release()
                 sessionStrip = null
+                moveBarRenderer?.release()
+                moveBarRenderer = null
                 palette = null
                 t.quitSafely()
             }
@@ -1713,6 +1747,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         multiScreenDisabledOnMac = getString(R.string.vr_palette_multi_screen_disabled_on_mac),
         multiScreenVirtualUnavailable = getString(R.string.vr_palette_multi_screen_virtual_unavailable),
         multiScreenHeadsetLimit = getString(R.string.vr_palette_multi_screen_headset_limit),
+        multiScreenRearrange = getString(R.string.vr_palette_multi_screen_rearrange),
+        multiScreenRearrangeConfirm = getString(R.string.vr_palette_multi_screen_rearrange_confirm),
+        multiScreenRearrangeCancel = getString(R.string.vr_palette_multi_screen_rearrange_cancel),
+        multiScreenRearrangedToast = getString(R.string.vr_palette_multi_screen_rearranged_toast),
     )
 
     // ---- renderer session ----
@@ -1803,6 +1841,32 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             if (r != null) {
                 redrawPaletteOnWorker(r)
             }
+        }
+    }
+
+    override fun onVrExtraScreenPlacementsDirty(rawEntries: FloatArray, count: Int) {
+        val parsed = DreamaHostPaletteStore.parseNativeExtraScreenPlacements(rawEntries, count)
+        postToPaletteWorker {
+            if (parsed.isNotEmpty()) {
+                DreamaHostPaletteStore.saveExtraScreenPlacements(prefsStore, parsed)
+            }
+            val totalStored = DreamaHostPaletteStore.readExtraScreenPlacements(prefsStore).size
+            val p = palette ?: return@postToPaletteWorker
+            p.syncHostMultiScreenPlacedCount(totalStored)
+            val r = renderer
+            if (r != null) {
+                redrawPaletteOnWorker(r)
+            }
+        }
+    }
+
+    override fun onVrHostMoveBarChanged(screenIndex: Int, barState: Int) {
+        pendingBarScreen = screenIndex
+        pendingBarState = barState
+        val h = paletteHandler ?: return
+        if (!paletteWorkerClosed && !destroyed) {
+            h.removeCallbacks(moveBarRedrawTask)
+            h.post(moveBarRedrawTask)
         }
     }
 
