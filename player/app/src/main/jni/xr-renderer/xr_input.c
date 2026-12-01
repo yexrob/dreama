@@ -981,6 +981,18 @@ static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float cu
 // Drains all cross-thread local playback / palette requests enqueued via JNI
 // onto the render thread so palette, stereo, and screen placement state are
 // mutated from a single thread without races.
+// Synchronizes canonical persisted passthrough-window coordinates from the live
+// LOCAL rect: converts to STAGE whenever STAGE is valid so recentres, out-of-app
+// recentres, and reboots keep the window anchored on the physical desk (B1/M2).
+static void ptWinSyncCanonicalFromLocal(XrCtx* ctx) {
+    if (ctx->ptWinStageValid && ctx->ptWin.hasRegion) {
+        ptWinLocalToStage(&ctx->ptWin, ctx->ptWinLastStageInLocal, &ctx->ptWinCanonical);
+    } else {
+        ctx->ptWinCanonical = ctx->ptWin;
+        ctx->ptWinCanonical.frameKind = PT_WIN_FRAME_LOCAL;
+    }
+}
+
 void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     if (ctx == NULL || !ctx->localCmdLockReady) {
         return;
@@ -1099,18 +1111,66 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->screenNominalCheckPending = 1;
     }
     if (cmd.hasPtWinConfig) {
-        ctx->ptWin = cmd.ptWinConfig;
-        ptWinClampRect(&ctx->ptWin);
-        if (!ctx->ptWin.enabled && ctx->ptWinEdit.mode != PT_EDIT_OFF) {
-            ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 1);
+        ctx->ptWinCanonical = cmd.ptWinConfig;
+        ptWinClampRect(&ctx->ptWinCanonical);
+        if (ctx->ptWinCanonical.frameKind == PT_WIN_FRAME_STAGE) {
+            if (ctx->ptWinStageValid) {
+                ptWinStageToLocal(&ctx->ptWinCanonical, ctx->ptWinLastStageInLocal, &ctx->ptWin);
+            } else {
+                // Wait for tickPassthroughWindowPose to locate STAGE on this frame
+                // before rendering; never draw raw STAGE coordinates as LOCAL.
+                ctx->ptWin = ctx->ptWinCanonical;
+                ctx->ptWin.frameKind = PT_WIN_FRAME_LOCAL;
+                ctx->ptWin.hasRegion = 0;
+            }
+        } else {
+            ctx->ptWin = ctx->ptWinCanonical;
+            if (ctx->ptWinStageValid && ctx->ptWin.hasRegion) {
+                ptWinLocalToStage(&ctx->ptWin, ctx->ptWinLastStageInLocal, &ctx->ptWinCanonical);
+                ctx->ptWinDirtyOut = 1;
+            }
         }
-        LOGEV("ptwin: config enabled=%d hasRegion=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
-              ctx->ptWin.enabled, ctx->ptWin.hasRegion,
-              ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z,
-              ctx->ptWin.width, ctx->ptWin.depth, ctx->ptWin.yaw);
+        if (!ctx->ptWinCanonical.enabled && ctx->ptWinEdit.mode != PT_EDIT_OFF) {
+            ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 1);
+            ptWinSyncCanonicalFromLocal(ctx);
+            ctx->ptWinEditEndedCmd = 1;
+        }
+        ctx->ptWinStateGen++;
+        LOGEV("ptwin: config enabled=%d hasRegion=%d frame=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
+              ctx->ptWinCanonical.enabled, ctx->ptWinCanonical.hasRegion,
+              ctx->ptWinCanonical.frameKind,
+              ctx->ptWinCanonical.center.x, ctx->ptWinCanonical.center.y, ctx->ptWinCanonical.center.z,
+              ctx->ptWinCanonical.width, ctx->ptWinCanonical.depth, ctx->ptWinCanonical.yaw);
+    }
+    if (cmd.hasPtWinEnabled) {
+        int wantOn = cmd.ptWinEnabledVal ? 1 : 0;
+        if (!wantOn && ctx->ptWinEdit.mode != PT_EDIT_OFF) {
+            // L3: Turning the toggle OFF mid-edit commits the live edited native rect
+            // rather than clobbering it with a stale Java cache.
+            ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 1);
+            ctx->ptWin.enabled = 0;
+            ptWinSyncCanonicalFromLocal(ctx);
+            ctx->ptWinDirtyOut = 1;
+            ctx->ptWinEditEndedCmd = 1;
+            ctx->ptWinStateGen++;
+            LOGEV("ptwin: toggle OFF mid-edit committed live rect");
+        } else if (!(cmd.ptWinEditCmd == PT_WIN_EDIT_CMD_BEGIN && wantOn && !ctx->ptWin.hasRegion)) {
+            int prevOn = ctx->ptWinCanonical.enabled;
+            ctx->ptWin.enabled = wantOn;
+            ctx->ptWinCanonical.enabled = wantOn;
+            if (prevOn != wantOn) {
+                ctx->ptWinStateGen++;
+            }
+            LOGEV("ptwin: toggle enabled=%d (hasRegion=%d)", wantOn, ctx->ptWinCanonical.hasRegion);
+        }
     }
     if (cmd.ptWinEditCmd == PT_WIN_EDIT_CMD_BEGIN) {
         if (ctx->alphaBlendSupported && !immersiveActive(ctx)) {
+            if (ctx->ptWinCanonical.hasRegion
+                    && ctx->ptWinCanonical.frameKind == PT_WIN_FRAME_STAGE
+                    && !ctx->ptWin.hasRegion && ctx->ptWinStageValid) {
+                ptWinStageToLocal(&ctx->ptWinCanonical, ctx->ptWinLastStageInLocal, &ctx->ptWin);
+            }
             XrPosef headPose;
             memset(&headPose, 0, sizeof(headPose));
             headPose.orientation.w = 1.0f;
@@ -1124,9 +1184,8 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
             }
             int hadRegion = ctx->ptWin.hasRegion;
             ptWinEditBegin(&ctx->ptWinEdit, &ctx->ptWin, headValid, headPose);
-            if (!hadRegion && ctx->ptWin.hasRegion) {
-                ctx->ptWinDirtyOut = 1;
-            }
+            ptWinSyncCanonicalFromLocal(ctx);
+            ctx->ptWinStateGen++;
             LOGEV("ptwin: edit begin (hadRegion=%d) center=(%.2f,%.2f,%.2f) size=%.2fx%.2f",
                   hadRegion, ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z,
                   ctx->ptWin.width, ctx->ptWin.depth);
@@ -1134,14 +1193,25 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     } else if (cmd.ptWinEditCmd == PT_WIN_EDIT_CMD_COMMIT) {
         if (ctx->ptWinEdit.mode != PT_EDIT_OFF) {
             ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 1);
+            ptWinSyncCanonicalFromLocal(ctx);
             ctx->ptWinDirtyOut = 1;
+            ctx->ptWinEditEndedCmd = 1;
+            ctx->ptWinStateGen++;
             LOGEV("ptwin: edit committed via UI");
         }
     } else if (cmd.ptWinEditCmd == PT_WIN_EDIT_CMD_CANCEL) {
         if (ctx->ptWinEdit.mode != PT_EDIT_OFF) {
             ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 0);
-            LOGEV("ptwin: edit cancelled via UI");
+            ptWinSyncCanonicalFromLocal(ctx);
+            ctx->ptWinDirtyOut = 1;
+            ctx->ptWinEditEndedCmd = 1;
+            ctx->ptWinStateGen++;
+            LOGEV("ptwin: edit cancelled via UI (restored startRect hasRegion=%d enabled=%d)",
+                  ctx->ptWin.hasRegion, ctx->ptWin.enabled);
         }
+    }
+    if (cmd.hasPtWinCmdSeq) {
+        ctx->ptWinAppliedSeq = cmd.ptWinCmdSeq;
     }
     if (allowPlacement && (cmd.hasScreenDims || cmd.hasScreenGiant)) {
         // Both in one batch run in the order they were sent, so the later one's numbers stand
@@ -2023,6 +2093,8 @@ static void releaseInput(XrCtx* ctx, float* out) {
     screenInputReset(&ctx->screenCtrl);
     screenStickBadgeReset(&ctx->stickBadge);
     screenGroundRefReset(&ctx->groundRef);
+    ptWinSwallowReset(&ctx->ptWinSwallow);
+    ctx->ptWinEditEndedCmd = 0;
     ctx->screenAdjustHand = -1;
     ctx->stickBadgeVisible = 0;
     ctx->stickBadgeAlpha = 0.0f;
@@ -4602,8 +4674,9 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
 // clicks while grip moves/adjusts the screen, Menu pins/toggles the palette, and
 // B unpins a pinned palette or undoes screen adjust (suppressing middle-click).
 static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, int gripValid,
-                                  int gripTracked, int handTracking, int* outSuppressLeft,
-                                  int* outSuppressMiddle) {
+                                  int gripTracked, int handTracking,
+                                  int maskTrigger, int maskGrip, int maskB,
+                                  int* outSuppressLeft, int* outSuppressMiddle) {
     *outSuppressLeft = 0;
     *outSuppressMiddle = 0;
     int isRemote = sessionIsRemoteDesktop(ctx);
@@ -4661,6 +4734,12 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     }
     in.gripDown = ctx->grabDown[opH]
             || (f->hand >= 0 && f->hand < HAND_COUNT && ctx->grabDown[f->hand]);
+    if (maskTrigger) {
+        in.triggerDown = 0;
+    }
+    if (maskGrip) {
+        in.gripDown = 0;
+    }
 
     // Mirror operating vs palette-hand sticks when palette is on right hand (§6.3)
     int isCtrl[HAND_COUNT] = {
@@ -4689,7 +4768,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     // Physical face & system buttons remain on their native Quest/Pico controllers
     if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
         in.btnA = isRemote ? 0 : actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
-        in.btnB = ctx->dmZoneOut.consumeB ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
+        in.btnB = (ctx->dmZoneOut.consumeB || maskB)
+                ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
     }
     if (ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER) {
         in.btnY = isRemote ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
@@ -5363,20 +5443,23 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         ctx->paletteTabStepOut = 0;
         ctx->palettePageStepOut = 0;
 
-        // World-locked passthrough window ("透视键盘区") live state & one-shot pulses
+        // World-locked passthrough window ("透视键盘区") canonical state, command
+        // sequence acknowledgment (L4), and one-shot pulses handed back to Java.
         out[IN_PT_WIN_ACTIVE] = ptWinShowsCutout(ctx) ? 1.0f : 0.0f;
         out[IN_PT_WIN_EDITING] = (ctx->ptWinEdit.mode != PT_EDIT_OFF) ? 1.0f : 0.0f;
         out[IN_PT_WIN_DIRTY] = ctx->ptWinDirtyOut ? 1.0f : 0.0f;
         out[IN_PT_WIN_COMMIT_TOAST] = ctx->ptWinCommitToastOut ? 1.0f : 0.0f;
         out[IN_PT_WIN_PICKER_ACTION] = (float)ctx->ptWinPickerActionOut;
-        out[IN_PT_WIN_ENABLED] = ctx->ptWin.enabled ? 1.0f : 0.0f;
-        out[IN_PT_WIN_HAS_REGION] = ctx->ptWin.hasRegion ? 1.0f : 0.0f;
-        out[IN_PT_WIN_CX] = ctx->ptWin.center.x;
-        out[IN_PT_WIN_CY] = ctx->ptWin.center.y;
-        out[IN_PT_WIN_CZ] = ctx->ptWin.center.z;
-        out[IN_PT_WIN_W] = ctx->ptWin.width;
-        out[IN_PT_WIN_D] = ctx->ptWin.depth;
-        out[IN_PT_WIN_YAW] = ctx->ptWin.yaw;
+        out[IN_PT_WIN_ENABLED] = ctx->ptWinCanonical.enabled ? 1.0f : 0.0f;
+        out[IN_PT_WIN_HAS_REGION] = ctx->ptWinCanonical.hasRegion ? 1.0f : 0.0f;
+        out[IN_PT_WIN_CX] = ctx->ptWinCanonical.center.x;
+        out[IN_PT_WIN_CY] = ctx->ptWinCanonical.center.y;
+        out[IN_PT_WIN_CZ] = ctx->ptWinCanonical.center.z;
+        out[IN_PT_WIN_W] = ctx->ptWinCanonical.width;
+        out[IN_PT_WIN_D] = ctx->ptWinCanonical.depth;
+        out[IN_PT_WIN_YAW] = ctx->ptWinCanonical.yaw;
+        out[IN_PT_WIN_FRAME] = (float)ctx->ptWinCanonical.frameKind;
+        out[IN_PT_WIN_APPLIED_SEQ] = (float)ctx->ptWinAppliedSeq;
         ctx->ptWinDirtyOut = 0;
         ctx->ptWinCommitToastOut = 0;
         ctx->ptWinPickerActionOut = PT_WIN_PICKER_ACT_NONE;
@@ -5391,10 +5474,14 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
     (*env)->SetFloatArrayRegion(env, outArr, 0, IN_SLOTS, out);
 }
 
-// Tracks STAGE space in LOCAL space so a pending LOCAL recentre re-anchors
-// the physical desk passthrough window accurately whether or not the runtime
-// populated ReferenceSpaceChangePending.poseValid.
-static void tickPassthroughWindowRecentre(XrCtx* ctx) {
+// Keeps the physical desk passthrough window locked to the real desk across
+// recentres, out-of-app recentres, and reboots (B1 + M2):
+// - When STAGE space is available, canonical coordinates live in STAGE and are
+//   converted STAGE -> LOCAL every frame (and legacy LOCAL configs are promoted
+//   to STAGE once and persisted).
+// - When STAGE is unavailable, LOCAL coordinates are kept and re-anchored only
+//   after the 100 ms recentre hold without clearing pending on stale identity.
+static void tickPassthroughWindowPose(XrCtx* ctx) {
     int stageValid = 0;
     XrPosef stagePose;
     memset(&stagePose, 0, sizeof(stagePose));
@@ -5410,20 +5497,55 @@ static void tickPassthroughWindowRecentre(XrCtx* ctx) {
             stageValid = 1;
         }
     }
+
+    if (stageValid) {
+        int hadPrevStage = ctx->ptWinStageValid;
+        XrPosef prevStage = ctx->ptWinLastStageInLocal;
+        ctx->ptWinLastStageInLocal = stagePose;
+        ctx->ptWinStageValid = 1;
+        // STAGE-canonical projection supersedes the no-STAGE recentre fallback clock.
+        ctx->ptWinRecentre.pending = 0;
+
+        if (ctx->ptWinCanonical.hasRegion) {
+            if (ctx->ptWinCanonical.frameKind == PT_WIN_FRAME_STAGE) {
+                PtWinRect liveLocal;
+                ptWinStageToLocal(&ctx->ptWinCanonical, stagePose, &liveLocal);
+                if (ptWinRectPoseDiffers(&liveLocal, &ctx->ptWin, 1e-4f, 1e-4f)) {
+                    ctx->ptWin = liveLocal;
+                    if (hadPrevStage && ctx->ptWinEdit.mode != PT_EDIT_OFF) {
+                        XrPosef delta = ptWinComposePoseDeltaFromStage(prevStage, stagePose);
+                        if (!ptWinPoseIsNearIdentity(delta, 1e-4f, 1e-4f)) {
+                            ptWinEditReanchorOnRecentre(&ctx->ptWinEdit, delta);
+                        }
+                    }
+                    ctx->ptWinStateGen++;
+                }
+            } else {
+                // Legacy LOCAL config loaded on a STAGE-capable headset: promote to STAGE.
+                ptWinLocalToStage(&ctx->ptWin, stagePose, &ctx->ptWinCanonical);
+                ctx->ptWinDirtyOut = 1;
+                LOGEV("ptwin: promoted legacy LOCAL rect to STAGE center=(%.2f,%.2f,%.2f) yaw=%.2f",
+                      ctx->ptWinCanonical.center.x, ctx->ptWinCanonical.center.y,
+                      ctx->ptWinCanonical.center.z, ctx->ptWinCanonical.yaw);
+            }
+        }
+        return;
+    }
+
+    // No valid STAGE space: keep LOCAL and re-anchor via the 100 ms recentre hold.
     if (ctx->ptWinRecentre.pending) {
         if (ptWinRecentreTick(&ctx->ptWinRecentre, ctx->predictedDisplayTime,
-                              stageValid, stagePose, &ctx->ptWin, &ctx->ptWinEdit)) {
+                              0, stagePose, &ctx->ptWin, &ctx->ptWinEdit)) {
             if (ctx->ptWin.hasRegion) {
+                ctx->ptWinCanonical = ctx->ptWin;
+                ctx->ptWinCanonical.frameKind = PT_WIN_FRAME_LOCAL;
                 ctx->ptWinDirtyOut = 1;
-                LOGEV("ptwin: re-anchored on recentre -> center=(%.2f,%.2f,%.2f) yaw=%.2f",
+                ctx->ptWinStateGen++;
+                LOGEV("ptwin: re-anchored LOCAL on recentre -> center=(%.2f,%.2f,%.2f) yaw=%.2f",
                       ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z,
                       ctx->ptWin.yaw);
             }
         }
-    }
-    if (stageValid && !ctx->ptWinRecentre.pending) {
-        ctx->ptWinLastStageInLocal = stagePose;
-        ctx->ptWinStageValid = 1;
     }
 }
 
@@ -5439,6 +5561,9 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
     }
     if (!ctx->alphaBlendSupported || immersiveActive(ctx)) {
         ptWinEditStop(&ctx->ptWinEdit, &ctx->ptWin, 1);
+        ptWinSyncCanonicalFromLocal(ctx);
+        ctx->ptWinDirtyOut = 1;
+        ctx->ptWinStateGen++;
         ctx->ptWinBPrev = 0;
         ctx->ptWinEditHandActive = -1;
         return 0;
@@ -5494,6 +5619,11 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
     PtWinEditResult res;
     ptWinEditStep(&ctx->ptWinEdit, &ctx->ptWin, &in, &res);
 
+    if (res.rectChanged || res.committed || res.cancelled) {
+        ptWinSyncCanonicalFromLocal(ctx);
+        ctx->ptWinStateGen++;
+    }
+
     if (bEdge || bNow) {
         *suppressMiddleButton = 1;
     }
@@ -5512,9 +5642,12 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
         ctx->ptWinDirtyOut = 1;
         ctx->ptWinCommitToastOut = 1;
         ctx->clickPending = 1;
-        LOGEV("ptwin: committed center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
-              ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z,
-              ctx->ptWin.width, ctx->ptWin.depth, ctx->ptWin.yaw);
+        LOGEV("ptwin: committed frame=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
+              ctx->ptWinCanonical.frameKind,
+              ctx->ptWinCanonical.center.x, ctx->ptWinCanonical.center.y, ctx->ptWinCanonical.center.z,
+              ctx->ptWinCanonical.width, ctx->ptWinCanonical.depth, ctx->ptWinCanonical.yaw);
+    } else if (res.cancelled) {
+        ctx->ptWinDirtyOut = 1;
     } else if (res.rectChanged && modeBefore != PT_EDIT_READY && ctx->ptWinEdit.mode == PT_EDIT_READY) {
         // Persist intermediate grip-move / corner-resize releases cleanly.
         ctx->ptWinDirtyOut = 1;
@@ -5785,7 +5918,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     if (f.headValid) {
         ctx->headPos = f.headPose.position;
     }
-    tickPassthroughWindowRecentre(ctx);
+    tickPassthroughWindowPose(ctx);
     updateHeadTurn(ctx, &f);
 
     readSources(ctx, &f);
@@ -5842,14 +5975,59 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
 
     int suppressLeftButton = 0;
     int suppressMiddleButton = 0;
+    int ptWinWasEditing = (ctx->ptWinEdit.mode != PT_EDIT_OFF) ? 1 : 0;
     int ptWinEditClaim = updatePassthroughWindowEdit(ctx, &f, &suppressLeftButton,
                                                      &suppressMiddleButton);
+    int ptWinEditingNow = (ctx->ptWinEdit.mode != PT_EDIT_OFF) ? 1 : 0;
+    int ptWinJustEnded = ((ptWinWasEditing && !ptWinEditingNow) || ctx->ptWinEditEndedCmd) ? 1 : 0;
+    ctx->ptWinEditEndedCmd = 0;
+
+    // B3: Sync screenCtrl prevB/prevGrip/prevTrigger during editing and on the
+    // commit/cancel frame, and latch held B, grip, and trigger until released so
+    // an edit commit never closes the palette, arms exit, starts screen adjust,
+    // starts a screen grab, or sends host clicks.
+    int rawPtTrig = (ctx->triggerDown[HAND_RIGHT] || ctx->triggerDown[HAND_LEFT]) ? 1 : 0;
+    int rawPtGrip = (ctx->grabDown[HAND_RIGHT] || ctx->grabDown[HAND_LEFT]) ? 1 : 0;
+    int rawPtB = (!ctx->padMode && actionBool(ctx, ctx->middleClickAction, -1)) ? 1 : 0;
+    int maskPtTrig = 0;
+    int maskPtGrip = 0;
+    int maskPtB = 0;
+    if (ptWinEditingNow || ptWinJustEnded) {
+        if (ptWinJustEnded) {
+            ptWinSwallowLatch(&ctx->ptWinSwallow, rawPtTrig, rawPtGrip, rawPtB);
+            if (ctx->triggerDown[HAND_RIGHT]) swallowTrigger(ctx, HAND_RIGHT);
+            if (ctx->triggerDown[HAND_LEFT]) swallowTrigger(ctx, HAND_LEFT);
+        }
+        screenCtrlSyncButtons(&ctx->screenCtrl, rawPtTrig, rawPtGrip, rawPtB);
+        if (rawPtB || ptWinJustEnded) {
+            suppressMiddleButton = 1;
+        }
+        if (ptWinJustEnded && rawPtTrig) {
+            suppressLeftButton = 1;
+        }
+        // Flush edit/palette haptics even while updateLocalMediaInput is bypassed.
+        if (ctx->palettePendingHaptic != PALETTE_HAPTIC_NONE) {
+            int hh = (ctx->paletteHapticHand >= 0 && ctx->paletteHapticHand < HAND_COUNT)
+                    ? ctx->paletteHapticHand : HAND_RIGHT;
+            applyPaletteHaptic(ctx, ctx->palettePendingHaptic, hh, f.now);
+            ctx->palettePendingHaptic = PALETTE_HAPTIC_NONE;
+        }
+    } else {
+        int mTrig = rawPtTrig, mGrip = rawPtGrip, mB = rawPtB;
+        ptWinSwallowStep(&ctx->ptWinSwallow, rawPtTrig, rawPtGrip, rawPtB,
+                         &mTrig, &mGrip, &mB);
+        maskPtTrig = (rawPtTrig && !mTrig) ? 1 : 0;
+        maskPtGrip = (rawPtGrip && !mGrip) ? 1 : 0;
+        maskPtB = (rawPtB && !mB) ? 1 : 0;
+        if (maskPtTrig) suppressLeftButton = 1;
+        if (maskPtB) suppressMiddleButton = 1;
+    }
 
     // Where the handle is clear of the picture, so a trigger press there cannot
     // have been meant as a click
     int offPicture = f.hand >= 0 && (f.hitU[f.hand] < 0.0f || f.hitU[f.hand] > 1.0f
                                      || f.hitV[f.hand] < 0.0f || f.hitV[f.hand] > 1.0f);
-    if (!ptWinEditClaim && ctx->ptWinEdit.mode == PT_EDIT_OFF
+    if (!ptWinEditClaim && !ptWinEditingNow && !ptWinJustEnded && !maskPtGrip
             && !(sessionHasPalette(ctx) && (ctx->palette.dragging || ctx->dmZoneDrag.active
                                             || ctx->dmZoneOut.claimRay))) {
         applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
@@ -5866,9 +6044,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     f.radius = ctx->screenRadius;
     f.bar = barFrame(ctx);
 
-    if (sessionHasPalette(ctx) && ctx->ptWinEdit.mode == PT_EDIT_OFF && !ptWinEditClaim) {
+    if (sessionHasPalette(ctx) && !ptWinEditingNow && !ptWinJustEnded && !ptWinEditClaim) {
         updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteGripTracked,
-                              paletteHandTracking, &suppressLeftButton, &suppressMiddleButton);
+                              paletteHandTracking, maskPtTrig, maskPtGrip, maskPtB,
+                              &suppressLeftButton, &suppressMiddleButton);
     }
 
     // A handle stays lit while it is being dragged, however far the ray has
@@ -6183,7 +6362,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* en
     LOGI("depth3d: screen face viewer %s", enabled ? "on" : "off");
 }
 
-// Thread-safe passthrough window ("透视键盘区") configuration setter from Java/UI.
+// Thread-safe passthrough window ("透视键盘区") full configuration setter from Java/UI.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* env, jobject thiz,
                                                                        jlong handle,
@@ -6191,7 +6370,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* e
                                                                        jboolean hasRegion,
                                                                        jfloat cx, jfloat cy,
                                                                        jfloat cz, jfloat width,
-                                                                       jfloat depth, jfloat yaw) {
+                                                                       jfloat depth, jfloat yaw,
+                                                                       jint frameKind,
+                                                                       jint cmdSeq) {
     (void)env;
     (void)thiz;
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
@@ -6202,6 +6383,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* e
     ptWinInitDefault(&cfg);
     cfg.enabled = enabled ? 1 : 0;
     cfg.hasRegion = hasRegion ? 1 : 0;
+    cfg.frameKind = (frameKind == PT_WIN_FRAME_STAGE) ? PT_WIN_FRAME_STAGE : PT_WIN_FRAME_LOCAL;
     cfg.center.x = cx;
     cfg.center.y = cy;
     cfg.center.z = cz;
@@ -6213,6 +6395,31 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* e
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.hasPtWinConfig = 1;
     ctx->localPending.ptWinConfig = cfg;
+    ctx->localPending.hasPtWinEnabled = 0;
+    ctx->localPending.hasPtWinCmdSeq = 1;
+    ctx->localPending.ptWinCmdSeq = (int)cmdSeq;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+// Thread-safe lightweight toggle setter (L3): updates enabled state without
+// overwriting live edited native geometry with a stale Java cache.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindowEnabled(JNIEnv* env,
+                                                                              jobject thiz,
+                                                                              jlong handle,
+                                                                              jboolean enabled,
+                                                                              jint cmdSeq) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localCmdLockReady) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasPtWinEnabled = 1;
+    ctx->localPending.ptWinEnabledVal = enabled ? 1 : 0;
+    ctx->localPending.hasPtWinCmdSeq = 1;
+    ctx->localPending.ptWinCmdSeq = (int)cmdSeq;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
@@ -6221,7 +6428,8 @@ JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindowEdit(JNIEnv* env,
                                                                            jobject thiz,
                                                                            jlong handle,
-                                                                           jint cmd) {
+                                                                           jint cmd,
+                                                                           jint cmdSeq) {
     (void)env;
     (void)thiz;
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
@@ -6230,5 +6438,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindowEdit(JNIEn
     }
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.ptWinEditCmd = (int)cmd;
+    ctx->localPending.hasPtWinCmdSeq = 1;
+    ctx->localPending.ptWinCmdSeq = (int)cmdSeq;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }

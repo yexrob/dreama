@@ -2330,6 +2330,7 @@ typedef struct XrCtx {
     int ptWinPickerHover;
     int ptWinBPrev;
     int ptWinEditHandActive;
+    int ptWinEditEndedCmd;
     int ptWinAppliedSeq;
     uint32_t ptWinStateGen;
     uint32_t ptWinRoomGen;

@@ -1328,8 +1328,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     danmakuInit(ctx);
     danmakuZoneDragInit(&ctx->dmZoneDrag);
     ptWinInitDefault(&ctx->ptWin);
+    ptWinInitDefault(&ctx->ptWinCanonical);
     ptWinEditInit(&ctx->ptWinEdit);
     ptWinRecentreReset(&ctx->ptWinRecentre);
+    ptWinSwallowReset(&ctx->ptWinSwallow);
     ctx->ptWinPickerHover = -1;
     atomic_init(&ctx->depthContentPhiBits, 0);
     {
