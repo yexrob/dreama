@@ -2322,7 +2322,11 @@ typedef struct XrCtx {
     PtWinRecentreClock ptWinRecentre;
     PtWinSwallowState ptWinSwallow;
     int ptWinStageValid;
+    int ptWinTempLocalActive;
     XrPosef ptWinLastStageInLocal;
+    XrPosef ptWinLastRoomHeadPose;
+    int ptWinLastRoomHeadValid;
+    int64_t ptWinLastRoomRenderNs;
     int ptWinDirtyOut;
     int ptWinCommitToastOut;
     int ptWinHapticOut;

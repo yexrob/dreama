@@ -723,6 +723,8 @@ void releaseRoomSwapchain(XrCtx* ctx) {
     ctx->roomEyeWidth = 0;
     ctx->roomEyeHeight = 0;
     ctx->roomRendered = 0;
+    ctx->ptWinLastRoomHeadValid = 0;
+    ctx->ptWinLastRoomRenderNs = 0;
 }
 
 // Brings up everything the room draws with, the first frame that asks for it.
@@ -854,6 +856,29 @@ static int locateRoomViews(XrCtx* ctx) {
     }
     ctx->roomViewsValid = 1;
     return 1;
+}
+
+// Locates the head pose in LOCAL space at predictedDisplayTime for M-a's
+// paused/low-fps cinema room parallax refresh check (works even when the
+// pointer is disabled and nativeUpdateInput skips head pose updates).
+static int locateHeadInLocal(XrCtx* ctx, XrPosef* outPose) {
+    if (ctx->session != XR_NULL_HANDLE && ctx->viewSpace != XR_NULL_HANDLE
+            && ctx->localSpace != XR_NULL_HANDLE) {
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT
+                | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->viewSpace, ctx->localSpace,
+                                       ctx->predictedDisplayTime, &loc))
+                && (loc.locationFlags & need) == need) {
+            *outPose = loc.pose;
+            return 1;
+        }
+    }
+    if (ctx->headWorldPoseValid) {
+        *outPose = ctx->headWorldPose;
+        return 1;
+    }
+    return 0;
 }
 
 // Everything the room has to have built or rebuilt before it can be drawn.
@@ -1340,12 +1365,20 @@ void renderRoom(XrCtx* ctx) {
     xrReleaseSwapchainImage(ctx->roomSwapchain, &release);
     ctx->roomRendered = 1;
     ctx->roomRenderedThisFrame = 1;
+    if (ctx->ptWinRoomHasCut) {
+        ctx->ptWinLastRoomRenderNs = nowNs();
+        XrPosef headNow;
+        if (locateHeadInLocal(ctx, &headNow)) {
+            ctx->ptWinLastRoomHeadPose = headNow;
+            ctx->ptWinLastRoomHeadValid = 1;
+        }
+    }
 }
 
 // Renders the dedicated lightweight half-res RGBA8 no-depth backdrop swapchain
-// for Void, Dim, or Full-Passthrough-Edit. Called ONLY when state/rect/env
-// changes, after recentre, or while actively editing — zero per-frame GL cost
-// when committed and static (M1b).
+// for Void, Dim, or Full-Passthrough-Edit. Re-rendered every display frame with
+// the current stereo views whenever submitted (H1) so head translation never
+// causes parallax drift or frustum-edge full-passthrough leaks.
 static void renderPtBackdrop(XrCtx* ctx, int envKind) {
     if (!ensurePtBackdropSwapchain(ctx) || !ensurePtWinPrograms(ctx)) {
         return;
@@ -1407,13 +1440,17 @@ static void renderPtBackdrop(XrCtx* ctx, int envKind) {
     ctx->ptBackdropGen = ctx->ptWinStateGen;
 }
 
-// Updates passthrough-window rendering on demand (M1a + M1b):
-// - 3D room: keeps the room's normal video cadence and triggers an extra room
-//   pass ONLY when the window toggles, edits, moves/resizes, or recentres.
-// - Void / Dim / Full-PT edit: renders the dedicated half-res no-depth backdrop
-//   swapchain ONLY on change, after recentre, or while actively editing.
+// Updates passthrough-window rendering for this display frame (H1, M-a, M1a/M1b):
+// - 3D room: keeps the room's normal video cadence; triggers an extra room pass
+//   on toggle, edit, rect/recentre change, OR when the video produced no new
+//   frame (paused / low fps) and the head moved > 1 cm or rotated > 0.5 deg
+//   since the last room render, capped at 30 Hz (M-a).
+// - Void / Dim / Full-PT edit: re-renders the lightweight half-res no-depth
+//   backdrop swapchain every display frame with the current stereo views so a
+//   depthless projection layer never drifts under translation or leaks full
+//   passthrough past the old frustum edge (H1).
 void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
-    if (ctx == NULL) {
+    if (ctx == NULL || !ctx->shouldRender) {
         return;
     }
     int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
@@ -1424,6 +1461,18 @@ void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
                     || (wantRoomCut && (ctx->ptWinRoomGen != ctx->ptWinStateGen
                                         || !ctx->roomRendered
                                         || ptWinShowsOutline(ctx))));
+        if (!needsExtraRoomPass && wantRoomCut && !ctx->roomRenderedThisFrame) {
+            XrPosef curHead;
+            int curHeadValid = locateHeadInLocal(ctx, &curHead);
+            if (ptWinRoomNeedsParallaxRefresh(ctx->roomRenderedThisFrame,
+                                              ctx->ptWinLastRoomHeadValid,
+                                              ctx->ptWinLastRoomHeadPose,
+                                              curHeadValid, curHead,
+                                              ctx->ptWinLastRoomRenderNs,
+                                              nowNs())) {
+                needsExtraRoomPass = 1;
+            }
+        }
         if (needsExtraRoomPass) {
             prepareRoom(ctx);
             renderRoom(ctx);
@@ -1435,12 +1484,7 @@ void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
     }
     int envKind = (ctx->passthrough && !ctx->passthroughDim) ? 3
             : ((ctx->passthrough && ctx->passthroughDim) ? 2 : 1);
-    if (!ctx->ptBackdropRendered || !ctx->ptBackdropViewsValid
-            || ctx->ptBackdropEnvKind != envKind
-            || ctx->ptBackdropGen != ctx->ptWinStateGen
-            || ptWinShowsOutline(ctx)) {
-        renderPtBackdrop(ctx, envKind);
-    }
+    renderPtBackdrop(ctx, envKind);
 }
 
 // The model of a room going up that will not be put in: a newer pick, a

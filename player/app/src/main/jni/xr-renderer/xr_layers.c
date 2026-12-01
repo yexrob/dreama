@@ -590,7 +590,8 @@ static void addPtBackdropLayer(XrCtx* ctx, FrameLayers* layers, int* outBackdrop
     if (outBackdropAdded != NULL) {
         *outBackdropAdded = 0;
     }
-    if (!ptWinUsesBackdropSwapchain(ctx)
+    if (!ctx->shouldRender
+            || !ptWinUsesBackdropSwapchain(ctx)
             || !ctx->ptBackdropRendered || !ctx->ptBackdropViewsValid
             || ctx->ptBackdropSwapchain == XR_NULL_HANDLE) {
         return;
