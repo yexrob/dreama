@@ -175,11 +175,93 @@ static void testStereoUpgradeRetryPolicy(void) {
     CHECK(reclaim == 1 && latch == 1);
 }
 
+static void testDreamaHostMultiScreenSwapchainBudget(void) {
+    // Moonlight and local playback must remain unaffected (0 extra virtual screens).
+    CHECK(xrSwapchainMaxExtraScreens(SESSION_KIND_MOONLIGHT) == 0);
+    CHECK(xrSwapchainMaxExtraScreens(SESSION_KIND_LOCAL_FILE) == 0);
+
+    // Dreama Host: base peak with all lazy features (including XR_SC_PT_BACKDROP)
+    // + 1 transient 3D stereo upgrade is 17 -> 32 - 17 = 15 extra virtual screens.
+    int maxExtra = xrSwapchainMaxExtraScreens(SESSION_KIND_DREAMA_HOST);
+    CHECK(maxExtra == XR_MAX_EXTRA_SCREENS);
+    CHECK(maxExtra == 15);
+    CHECK(xrSwapchainPeakWithExtraScreens(SESSION_KIND_DREAMA_HOST, 0) == 17);
+    CHECK(xrSwapchainPeakWithExtraScreens(SESSION_KIND_DREAMA_HOST, maxExtra)
+          == XR_SWAPCHAIN_PICO_CAP);
+    CHECK(xrSwapchainPeakWithExtraScreens(SESSION_KIND_DREAMA_HOST, maxExtra) <= 32);
+
+    // Slot mapping bounds
+    CHECK(xrSwapchainExtraVideoSlot(-1) == XR_SC_SLOT_COUNT);
+    CHECK(xrSwapchainExtraVideoSlot(0) == XR_SC_EXTRA_VIDEO_0);
+    CHECK(xrSwapchainExtraVideoSlot(14) == XR_SC_EXTRA_VIDEO_14);
+    CHECK(xrSwapchainExtraVideoSlot(15) == XR_SC_SLOT_COUNT);
+
+    // Extra video slots must never be in eager init masks for any session kind.
+    const int kinds[3] = {
+        SESSION_KIND_MOONLIGHT, SESSION_KIND_LOCAL_FILE, SESSION_KIND_DREAMA_HOST
+    };
+    for (int k = 0; k < 3; k++) {
+        uint64_t mask = xrSwapchainInitMask(kinds[k]);
+        for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+            XrSwapchainSlot slot = xrSwapchainExtraVideoSlot(i);
+            CHECK((mask & (1ULL << (unsigned)slot)) == 0ULL);
+        }
+    }
+
+    // Full Dreama Host ledger simulation across 2 sessions:
+    // init (10) -> splash lift (9) -> all lazy Dreama Host chains including
+    // passthrough backdrop (7 -> 16) + maxExtra virtual screens (15 -> 31)
+    // + transient 3D stereo upgrade (+1 -> 32 == cap) -> clean teardown (0).
+    XrSwapchainLedger ledger;
+    xrSwapchainLedgerInit(&ledger, XR_SWAPCHAIN_PICO_CAP);
+    for (int session = 0; session < 2; session++) {
+        uint64_t initMask = xrSwapchainInitMask(SESSION_KIND_DREAMA_HOST);
+        for (int s = 0; s < XR_SC_SLOT_COUNT; s++) {
+            if ((initMask & (1ULL << (unsigned)s)) != 0ULL) {
+                CHECK(xrSwapchainLedgerAcquire(&ledger, (XrSwapchainSlot)s) == 1);
+            }
+        }
+        CHECK(ledger.aliveCount == 10);
+
+        xrSwapchainLedgerRelease(&ledger, XR_SC_SPLASH);
+        CHECK(ledger.aliveCount == 9);
+
+        const XrSwapchainSlot hostLazy[] = {
+            XR_SC_OVERLAY, XR_SC_HINT, XR_SC_DOCK, XR_SC_ROOM,
+            XR_SC_PT_BACKDROP, XR_SC_MODELS, XR_SC_STICK_BADGE
+        };
+        for (size_t i = 0; i < sizeof(hostLazy) / sizeof(hostLazy[0]); i++) {
+            CHECK(xrSwapchainLedgerAcquire(&ledger, hostLazy[i]) == 1);
+        }
+        CHECK(ledger.aliveCount == 16);
+
+        for (int i = 0; i < maxExtra; i++) {
+            CHECK(xrSwapchainLedgerAcquire(&ledger, xrSwapchainExtraVideoSlot(i)) == 1);
+        }
+        CHECK(ledger.aliveCount == 31);
+
+        // Mid-session 3D stereo upgrade still fits within PICO 4's 32-swapchain cap!
+        CHECK(xrSwapchainLedgerBeginVideoUpgrade(&ledger) == 1);
+        CHECK(ledger.peakCount == XR_SWAPCHAIN_PICO_CAP);
+        CHECK(ledger.peakCount <= 32);
+        xrSwapchainLedgerEndVideoUpgrade(&ledger, 1);
+        CHECK(ledger.aliveCount == 31);
+
+        // Full teardown releases every slot with zero leak.
+        for (int s = 0; s < XR_SC_SLOT_COUNT; s++) {
+            xrSwapchainLedgerRelease(&ledger, (XrSwapchainSlot)s);
+        }
+        CHECK(ledger.aliveCount == 0);
+        CHECK(ledger.aliveMask == 0ULL);
+    }
+}
+
 int main(void) {
     testSessionKindGating();
     testInitAndPeakCountsStayUnderCap();
     testLedgerAccountingAndMultiSession();
     testLedgerCapEnforcementAndReclaim();
     testStereoUpgradeRetryPolicy();
+    testDreamaHostMultiScreenSwapchainBudget();
     return checksDone("xr_swapchain_budget");
 }

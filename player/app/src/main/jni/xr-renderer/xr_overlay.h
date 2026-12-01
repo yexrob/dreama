@@ -1534,7 +1534,13 @@ typedef enum {
     OVERLAY_SLOT_MODELS_POINTER = 13,
     // Informational stats overlay quad (top-left of screen): droppable under
     // tight layer limits ahead of essential UI (palette, session strip, video).
-    OVERLAY_SLOT_STATS = 14
+    OVERLAY_SLOT_STATS = 14,
+    // Secondary virtual screen hover outline (Dreama Host multi-screen): droppable
+    // before any secondary video screen if composition layer budget is saturated.
+    OVERLAY_SLOT_EXTRA_OUTLINE = 15,
+    // Secondary virtual screen video layers (pushed in gaze-proximity order so
+    // trimming from the tail drops only screens farthest outside the viewer's FOV).
+    OVERLAY_SLOT_EXTRA_SCREEN = 16
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
@@ -1560,7 +1566,7 @@ int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int 
 // host unit tests (zero drift between runtime gating and layer-budget tests).
 // ============================================================================
 
-#define OVERLAY_FRAME_MAX_LAYERS 24
+#define OVERLAY_FRAME_MAX_LAYERS 40
 
 typedef enum {
     OVERLAY_LAYER_ROOM           = 0,

@@ -182,6 +182,40 @@ int xrSwapchainPeakWithUpgrade(int sessionKind) {
     return popcount64(mask) + 1;
 }
 
+int xrSwapchainMaxExtraScreens(int sessionKind) {
+    if (sessionKind != SESSION_KIND_DREAMA_HOST) {
+        return 0;
+    }
+    int basePeak = xrSwapchainPeakWithUpgrade(sessionKind);
+    int avail = XR_SWAPCHAIN_PICO_CAP - basePeak;
+    if (avail < 0) {
+        return 0;
+    }
+    if (avail > XR_MAX_EXTRA_SCREENS) {
+        avail = XR_MAX_EXTRA_SCREENS;
+    }
+    return avail;
+}
+
+int xrSwapchainPeakWithExtraScreens(int sessionKind, int extraScreens) {
+    int n = extraScreens;
+    if (n < 0) {
+        n = 0;
+    }
+    int maxExtra = xrSwapchainMaxExtraScreens(sessionKind);
+    if (n > maxExtra) {
+        n = maxExtra;
+    }
+    return xrSwapchainPeakWithUpgrade(sessionKind) + n;
+}
+
+XrSwapchainSlot xrSwapchainExtraVideoSlot(int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= XR_MAX_EXTRA_SCREENS) {
+        return XR_SC_SLOT_COUNT;
+    }
+    return (XrSwapchainSlot)(XR_SC_EXTRA_VIDEO_0 + slotIndex);
+}
+
 XrStereoUpgradeOutcome xrStereoUpgradeDecide(int alreadyStereo, int latchedFailed,
                                              int firstTryOk, int retryOk,
                                              int* outShouldReclaimAndRetry,

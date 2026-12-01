@@ -48,6 +48,22 @@ typedef enum {
     XR_SC_DM_PROJ0,
     XR_SC_DM_PROJ1,
     XR_SC_IMMERSIVE,
+    // Secondary virtual screen video swapchains (Dreama Host only; 2D mono, never stereo-upgraded)
+    XR_SC_EXTRA_VIDEO_0,
+    XR_SC_EXTRA_VIDEO_1,
+    XR_SC_EXTRA_VIDEO_2,
+    XR_SC_EXTRA_VIDEO_3,
+    XR_SC_EXTRA_VIDEO_4,
+    XR_SC_EXTRA_VIDEO_5,
+    XR_SC_EXTRA_VIDEO_6,
+    XR_SC_EXTRA_VIDEO_7,
+    XR_SC_EXTRA_VIDEO_8,
+    XR_SC_EXTRA_VIDEO_9,
+    XR_SC_EXTRA_VIDEO_10,
+    XR_SC_EXTRA_VIDEO_11,
+    XR_SC_EXTRA_VIDEO_12,
+    XR_SC_EXTRA_VIDEO_13,
+    XR_SC_EXTRA_VIDEO_14,
     XR_SC_SLOT_COUNT
 } XrSwapchainSlot;
 
@@ -84,6 +100,20 @@ int xrSwapchainInitCount(int sessionKind);
 // available to sessionKind active PLUS the +1 transient video swapchain during
 // stereo upgrade. Must stay strictly <= XR_SWAPCHAIN_PICO_CAP.
 int xrSwapchainPeakWithUpgrade(int sessionKind);
+
+// Maximum simultaneous extra virtual screens permitted by the swapchain budget
+// for sessionKind while preserving full headroom for 3D stereo upgrade (+1) and
+// passthrough backdrop (XR_SC_PT_BACKDROP). Returns 0 for Moonlight / local file.
+int xrSwapchainMaxExtraScreens(int sessionKind);
+
+// Worst-case Dreama Host peak swapchain count with extraScreens active,
+// including all lazy features (room, passthrough backdrop, models, dock,
+// stick badge, overlay, hint) plus +1 transient 3D stereo upgrade.
+int xrSwapchainPeakWithExtraScreens(int sessionKind, int extraScreens);
+
+// Maps extra screen slot [0..XR_MAX_EXTRA_SCREENS-1] to its XrSwapchainSlot,
+// or XR_SC_SLOT_COUNT if out of range.
+XrSwapchainSlot xrSwapchainExtraVideoSlot(int slotIndex);
 
 // Outcome of the stereo video swapchain upgrade state machine.
 typedef enum {

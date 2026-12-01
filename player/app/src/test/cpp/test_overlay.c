@@ -13171,6 +13171,68 @@ static void testSurroundWorldAzimuthStabilityAcrossHeadTurn(void) {
     }
 }
 
+static void testDreamaHostMultiScreenLayerBudget(void) {
+    // Case A: 3-screen Dreama Host (room + 2 primary stereo video + 2 extra screens +
+    // extra outline + palette + models + beam + dot = 10 layers) -> all 10 kept.
+    int slots10[10] = {
+        OVERLAY_SLOT_OTHER,         // room
+        OVERLAY_SLOT_OTHER,         // primary L
+        OVERLAY_SLOT_OTHER,         // primary R
+        OVERLAY_SLOT_EXTRA_SCREEN,  // screen 2
+        OVERLAY_SLOT_EXTRA_SCREEN,  // screen 3
+        OVERLAY_SLOT_EXTRA_OUTLINE, // hover outline
+        OVERLAY_SLOT_OTHER,         // palette
+        OVERLAY_SLOT_MODELS,        // controller models
+        OVERLAY_SLOT_OTHER,         // beam
+        OVERLAY_SLOT_OTHER          // dot
+    };
+    int keep[OVERLAY_FRAME_MAX_LAYERS];
+    int kept = overlayApplyLayerBudget(slots10, 10, 32, keep);
+    CHECK(kept == 10);
+    for (int i = 0; i < 10; i++) CHECK(keep[i] == 1);
+
+    // Case B: 16-screen Dreama Host (room + 2 primary stereo + 15 extra screens ordered closest
+    // to farthest + extra outline + palette + models + beam + dot + toast = 23 layers).
+    // Must trim down to exactly 16 layers, dropping toast, models, extra outline, and farthest
+    // extra screens while preserving primary video, palette, beam, dot, and closest extra screens.
+    int slots23[23];
+    int n = 0;
+    slots23[n++] = OVERLAY_SLOT_OTHER; // 0: room
+    slots23[n++] = OVERLAY_SLOT_OTHER; // 1: primary L
+    slots23[n++] = OVERLAY_SLOT_OTHER; // 2: primary R
+    int extraStart = n;
+    for (int i = 0; i < 15; i++) {
+        slots23[n++] = OVERLAY_SLOT_EXTRA_SCREEN; // 3..17 (closest first, farthest last)
+    }
+    int outlineIdx = n;
+    slots23[n++] = OVERLAY_SLOT_EXTRA_OUTLINE; // 18
+    slots23[n++] = OVERLAY_SLOT_OTHER;         // 19: palette
+    int modelsIdx = n;
+    slots23[n++] = OVERLAY_SLOT_MODELS;        // 20
+    slots23[n++] = OVERLAY_SLOT_OTHER;         // 21: beam
+    slots23[n++] = OVERLAY_SLOT_OTHER;         // 22: dot
+    CHECK(n == 23);
+
+    kept = overlayApplyLayerBudget(slots23, n, 32, keep);
+    CHECK(kept == OVERLAY_HARD_MAX_LAYERS);
+    // Core layers (room, primary L/R, palette, beam, dot) all kept
+    CHECK(keep[0] == 1 && keep[1] == 1 && keep[2] == 1);
+    CHECK(keep[19] == 1 && keep[21] == 1 && keep[22] == 1);
+    // Optional visuals dropped before extra screens
+    CHECK(keep[modelsIdx] == 0);
+    CHECK(keep[outlineIdx] == 0);
+    // Closest 10 extra screens kept, farthest 5 dropped (6 core + 10 extra = 16)
+    int extraKept = 0;
+    for (int i = 0; i < 15; i++) {
+        if (keep[extraStart + i]) {
+            extraKept++;
+        }
+    }
+    CHECK(extraKept == 10);
+    for (int i = 0; i < 10; i++) CHECK(keep[extraStart + i] == 1);
+    for (int i = 10; i < 15; i++) CHECK(keep[extraStart + i] == 0);
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -13232,6 +13294,7 @@ int main(void) {
     testNearScreenOverlaysSitOnTheScreenPlane();
     testFlatModeDockLayerBudget();
     testDreamaHostLayerBudgetAndDropPolicy();
+    testDreamaHostMultiScreenLayerBudget();
     testSurroundWorldAzimuthStabilityAcrossHeadTurn();
     return checksDone("xr_overlay");
 }

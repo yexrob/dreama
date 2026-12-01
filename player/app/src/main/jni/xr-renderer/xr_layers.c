@@ -80,7 +80,7 @@
 // until it has gone.
 // Sized well past all that anyway: an overflow here is a smashed stack, and
 // the margin costs a few pointers.
-#define FRAME_MAX_LAYERS 24
+#define FRAME_MAX_LAYERS 40
 
 // The display tab's marks go back to Java one value a row
 _Static_assert(MARK_VALUES == COG_OPTION_COUNT, "a mark for every display tab row");
@@ -109,6 +109,11 @@ typedef struct {
     XrCompositionLayerCylinderKHR glowCylinder;
     XrCompositionLayerQuad video[2];
     XrCompositionLayerCylinderKHR cylinder[2];
+    // Dreama Host multi-screen virtual secondary displays (2D mono quad/cylinder + hover highlight)
+    XrCompositionLayerQuad extraVideo[XR_MAX_EXTRA_SCREENS];
+    XrCompositionLayerCylinderKHR extraCylinder[XR_MAX_EXTRA_SCREENS];
+    XrCompositionLayerQuad extraOutlineQuad;
+    XrCompositionLayerCylinderKHR extraOutlineCyl;
     XrCompositionLayerQuad danmakuShadowQuad;
     XrCompositionLayerCylinderKHR danmakuShadowCyl;
     XrCompositionLayerQuad danmakuQuad[2];
@@ -252,6 +257,17 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
         return OVERLAY_SLOT_SUBTITLE;
     }
     if (layer == &layers->immersiveDim) return OVERLAY_SLOT_IMMERSIVE_DIM;
+    if (layer == &layers->extraOutlineQuad || layer == &layers->extraOutlineCyl) {
+        return OVERLAY_SLOT_EXTRA_OUTLINE;
+    }
+    if ((const char*)layer >= (const char*)&layers->extraVideo[0]
+            && (const char*)layer < (const char*)&layers->extraVideo[XR_MAX_EXTRA_SCREENS]) {
+        return OVERLAY_SLOT_EXTRA_SCREEN;
+    }
+    if ((const char*)layer >= (const char*)&layers->extraCylinder[0]
+            && (const char*)layer < (const char*)&layers->extraCylinder[XR_MAX_EXTRA_SCREENS]) {
+        return OVERLAY_SLOT_EXTRA_SCREEN;
+    }
     return OVERLAY_SLOT_OTHER;
 }
 
@@ -887,6 +903,147 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
             quad->eyeVisibility = visibility;
             quad->subImage = subImage;
             pushLayer(ctx, layers, quad);
+        }
+    }
+}
+
+// Dreama Host multi-screen virtual secondary displays: flat 2D mono quad/cylinder
+// layers arranged on the same arc around the primary screen, following primary
+// movement/resizing/curvature, plus a subtle hover highlight outline reusing
+// ctx->outlineSwapchain when the pointer ray hovers a secondary screen.
+static void addExtraVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST) {
+        return;
+    }
+    XrMultiScreenDesc descs[XR_MAX_EXTRA_SCREENS];
+    int slotForScreen[XR_MAX_EXTRA_SCREENS];
+    int n = 0;
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        if (ctx->extraScreens[i].active && ctx->extraScreens[i].screenIndex > 0
+                && ctx->extraScreens[i].width > 0 && ctx->extraScreens[i].height > 0) {
+            descs[n].screenIndex = ctx->extraScreens[i].screenIndex;
+            descs[n].aspect = (float)ctx->extraScreens[i].width / (float)ctx->extraScreens[i].height;
+            slotForScreen[n] = i;
+            n++;
+        }
+    }
+    if (n <= 0) {
+        return;
+    }
+
+    float arcR = view->placedDistM >= 0.5f
+            ? view->placedDistM : screenPlacedDistanceFromOrigin(view->screenPose);
+    if (arcR < 0.5f) {
+        arcR = 3.0f;
+    }
+    int curved = (view->curve > SCREEN_CURVE_EPS && ctx->cylinderSupported) ? 1 : 0;
+    XrMultiScreenPlacement placements[XR_MAX_EXTRA_SCREENS];
+    int placed = xrMultiScreenComputeLayout(
+            view->screenPose, view->screenWidth, view->screenHeight,
+            arcR, ctx->screenRadius, curved,
+            descs, n, placements, XR_MAX_EXTRA_SCREENS);
+    if (placed <= 0) {
+        return;
+    }
+
+    // Order by gaze proximity (hovered screen first, then smallest angle from head forward)
+    // so overlayApplyLayerBudget only trims screens farthest outside FOV if >16 layers.
+    Vec3 headPos = view->headLocked
+            ? (Vec3){ 0.0f, 0.0f, 0.0f }
+            : (Vec3){ ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
+    Vec3 headFwd = view->headLocked
+            ? (Vec3){ 0.0f, 0.0f, -1.0f }
+            : (ctx->headWorldOriValid
+               ? quatRotate(ctx->headWorldOri, (Vec3){ 0.0f, 0.0f, -1.0f })
+               : quatRotate(view->screenPose.orientation, (Vec3){ 0.0f, 0.0f, -1.0f }));
+    int order[XR_MAX_EXTRA_SCREENS];
+    xrMultiScreenSortPriority(headPos, headFwd, ctx->hoverScreenIndex, placements, placed, order);
+
+    const XrMultiScreenPlacement* hoveredPlacement = NULL;
+    for (int k = 0; k < placed; k++) {
+        const XrMultiScreenPlacement* p = &placements[order[k]];
+        int slot = -1;
+        for (int j = 0; j < n; j++) {
+            if (descs[j].screenIndex == p->screenIndex) {
+                slot = slotForScreen[j];
+                break;
+            }
+        }
+        if (slot < 0 || !ctx->extraScreens[slot].hasFrame
+                || ctx->extraScreens[slot].swapchain == XR_NULL_HANDLE) {
+            continue;
+        }
+        int sw = ctx->extraScreens[slot].width;
+        int sh = ctx->extraScreens[slot].height;
+
+        if (p->curved && p->radius > 0.05f) {
+            XrCompositionLayerCylinderKHR* cyl = &layers->extraCylinder[k];
+            memset(cyl, 0, sizeof(*cyl));
+            cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+            cyl->next = layers->videoSettingsChain;
+            cyl->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            cyl->subImage.swapchain = ctx->extraScreens[slot].swapchain;
+            cyl->subImage.imageRect.offset.x = 0;
+            cyl->subImage.imageRect.offset.y = 0;
+            cyl->subImage.imageRect.extent.width = sw;
+            cyl->subImage.imageRect.extent.height = sh;
+            cyl->subImage.imageArrayIndex = 0;
+            cyl->space = view->space;
+            Vec3 axisLocal = { 0.0f, 0.0f, p->radius };
+            cyl->pose = poseOffset(p->pose, axisLocal);
+            cyl->radius = p->radius;
+            cyl->centralAngle = cylinderAngle(p->width, p->radius);
+            cyl->aspectRatio = p->width / p->height;
+            pushLayer(ctx, layers, cyl);
+        }
+        else {
+            XrCompositionLayerQuad* quad = &layers->extraVideo[k];
+            quadLayer(quad, layers->videoSettingsChain, 0,
+                      ctx->extraScreens[slot].swapchain, sw, sh,
+                      view->space, p->pose, p->width, p->height);
+            quad->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            pushLayer(ctx, layers, quad);
+        }
+
+        if (p->screenIndex == ctx->hoverScreenIndex) {
+            hoveredPlacement = p;
+        }
+    }
+
+    // Subtle hover highlight on the currently hovered secondary screen (0 extra swapchains).
+    if (hoveredPlacement != NULL && ctx->outlineReady
+            && ctx->outlineSwapchain != XR_NULL_HANDLE) {
+        float ow = hoveredPlacement->width * 1.015f;
+        float oh = hoveredPlacement->height * 1.015f;
+        if (hoveredPlacement->curved && hoveredPlacement->radius > 0.05f) {
+            XrCompositionLayerCylinderKHR* oc = &layers->extraOutlineCyl;
+            memset(oc, 0, sizeof(*oc));
+            oc->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+            oc->next = NULL;
+            oc->layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            oc->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            oc->subImage.swapchain = ctx->outlineSwapchain;
+            oc->subImage.imageRect.offset.x = 0;
+            oc->subImage.imageRect.offset.y = 0;
+            oc->subImage.imageRect.extent.width = OUTLINE_TEX;
+            oc->subImage.imageRect.extent.height = OUTLINE_TEX;
+            oc->subImage.imageArrayIndex = 0;
+            oc->space = view->space;
+            Vec3 axisLocal = { 0.0f, 0.0f, hoveredPlacement->radius };
+            oc->pose = poseOffset(hoveredPlacement->pose, axisLocal);
+            oc->radius = hoveredPlacement->radius > 0.01f ? hoveredPlacement->radius - 0.004f : hoveredPlacement->radius;
+            oc->centralAngle = cylinderAngle(ow, oc->radius);
+            oc->aspectRatio = ow / oh;
+            pushLayer(ctx, layers, oc);
+        }
+        else {
+            Vec3 proudLocal = { 0.0f, 0.0f, 0.004f };
+            quadLayer(&layers->extraOutlineQuad, NULL,
+                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->outlineSwapchain, OUTLINE_TEX, OUTLINE_TEX,
+                      view->space, poseOffset(hoveredPlacement->pose, proudLocal), ow, oh);
+            layers->extraOutlineQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            pushLayer(ctx, layers, &layers->extraOutlineQuad);
         }
     }
 }
@@ -3393,6 +3550,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         }
         else {
             addVideoLayers(ctx, &view, &layers);
+            addExtraVideoLayers(ctx, &view, &layers);
             addDanmakuLayers(ctx, &view, &layers);
         }
         addSubtitleLayer(ctx, &view, &layers, frameNs);

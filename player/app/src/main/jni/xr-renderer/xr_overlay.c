@@ -6352,7 +6352,9 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         OVERLAY_SLOT_DANMAKU_SHADOW,
         OVERLAY_SLOT_DANMAKU,
         OVERLAY_SLOT_SUBTITLE,
-        OVERLAY_SLOT_STICK_BADGE
+        OVERLAY_SLOT_STICK_BADGE,
+        OVERLAY_SLOT_EXTRA_OUTLINE,
+        OVERLAY_SLOT_EXTRA_SCREEN
         // Never OVERLAY_SLOT_MODELS_POINTER: the ray and its dot are in it,
         // and as their own quads (OVERLAY_SLOT_OTHER) they are never dropped
         // either. Nothing it could give way to costs fewer layers: it is one,

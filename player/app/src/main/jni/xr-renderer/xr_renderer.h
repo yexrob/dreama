@@ -54,6 +54,7 @@
 #include "xr_headaim.h"
 #include "xr_gamepad.h"
 #include "xr_swapchain_budget.h"
+#include "xr_multiscreen.h"
 #include "xr_screen_ctrl.h"
 #include "xr_palette.h"
 #include "xr_overlay.h"
@@ -2650,6 +2651,21 @@ typedef struct XrCtx {
     int gpuTimerActive;
     GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
     FrameStageProf frameProf;
+
+    // Dreama Host multi-screen virtual displays (flat 2D mono swapchains; unused in Moonlight/local)
+    struct {
+        int active;
+        int screenIndex;
+        int width;
+        int height;
+        GLuint oesTexture;
+        XrSwapchain swapchain;
+        XrSwapchainImageOpenGLESKHR* images;
+        uint32_t imageCount;
+        int hasFrame;
+    } extraScreens[XR_MAX_EXTRA_SCREENS];
+    int hoverScreenIndex;
+    int lastHitScreen;
 } XrCtx;
 
 typedef void (*PFNGENQUERIESEXT)(GLsizei, GLuint*);
@@ -2740,6 +2756,9 @@ void depthFreeHeap(XrCtx* ctx);
 
 // xr_session.c: the last of XrCtx, once nothing else holds it
 void xrCtxFree(XrCtx* ctx);
+void destroyExtraScreen(XrCtx* ctx, int slot);
+void destroyAllExtraScreens(XrCtx* ctx);
+void blitExtraScreenFrame(XrCtx* ctx, int slot, const float* texMatrix);
 
 // xr_ambilight.c: the frame colour sample, letterbox detection and the glow
 int initAmbilight(XrCtx* ctx);

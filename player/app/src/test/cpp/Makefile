@@ -16,7 +16,7 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
          $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay \
-         $(OUT)/test_passthrough_window \
+         $(OUT)/test_passthrough_window $(OUT)/test_multiscreen \
          $(OUT)/test_immersive $(OUT)/test_hand $(OUT)/test_pointer
 
 # The FFmpeg decoder's channel matrix against a real libswresample, where the
@@ -198,6 +198,14 @@ $(OUT)/test_passthrough_window: test_passthrough_window.c check.h \
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_passthrough_window.c \
 		$(SRC)/xr_passthrough_window.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
+
+# Dreama Host multi-screen arc/row layout (1..16 screens), ray hit picking, and gaze priority
+$(OUT)/test_multiscreen: test_multiscreen.c check.h $(SRC)/xr_multiscreen.c $(SRC)/xr_multiscreen.h \
+                         $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
+                         $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_swapchain_budget.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_multiscreen.c $(SRC)/xr_multiscreen.c \
+		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # The audio module ships at -O2 and this test prints what its kernels cost, so
 # it is built the way the app builds it

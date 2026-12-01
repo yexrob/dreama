@@ -1884,8 +1884,11 @@ typedef struct {
     int aimValid[SRC_COUNT];
     float hitU[SRC_COUNT];
     float hitV[SRC_COUNT];
+    int hitScreen[SRC_COUNT];
     int hovers[SRC_COUNT];
     int corners[SRC_COUNT];
+    XrMultiScreenPlacement extraLayout[XR_MAX_EXTRA_SCREENS];
+    int extraLayoutCount;
     int moved;
     // The same per hand, for each controller's own clock
     int handMoved[HAND_COUNT];
@@ -2249,9 +2252,39 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
     f->hitV[h] = pv;
 }
 
+static void computeExtraScreenLayoutForInput(const XrCtx* ctx, InputFrame* f) {
+    f->extraLayoutCount = 0;
+    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || immersiveActive(ctx)) {
+        return;
+    }
+    XrMultiScreenDesc descs[XR_MAX_EXTRA_SCREENS];
+    int n = 0;
+    for (int i = 0; i < XR_MAX_EXTRA_SCREENS; i++) {
+        if (ctx->extraScreens[i].active && ctx->extraScreens[i].screenIndex > 0
+                && ctx->extraScreens[i].width > 0 && ctx->extraScreens[i].height > 0) {
+            descs[n].screenIndex = ctx->extraScreens[i].screenIndex;
+            descs[n].aspect = (float)ctx->extraScreens[i].width / (float)ctx->extraScreens[i].height;
+            n++;
+        }
+    }
+    if (n <= 0) {
+        return;
+    }
+    float arcR = ctx->screenPlacedDistM >= 0.5f
+            ? ctx->screenPlacedDistM
+            : screenPlacedDistanceFromOrigin(f->screenPose);
+    if (arcR < 0.5f) {
+        arcR = 3.0f;
+    }
+    f->extraLayoutCount = xrMultiScreenComputeLayout(
+            f->screenPose, f->width, f->height, arcR, f->radius, f->curved,
+            descs, n, f->extraLayout, XR_MAX_EXTRA_SCREENS);
+}
+
 // Where a source's ray lands: the keyboard, the picture and its furniture, or
 // in a room the picture and the stand in
 static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
+    f->hitScreen[h] = 0;
     // The keyboard is not modal, but it does own the ground it covers: it
     // hangs in front of the bar, so a ray that lands on it must not reach the
     // picture or the furniture behind.
@@ -2264,8 +2297,28 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
         f->hovers[h] = HOVER_KBPANEL;
         f->hitU[h] = kbU;
         f->hitV[h] = kbV;
+        return;
     }
-    else if (!f->roomOn) {
+
+    // Dreama Host multi-screen: test ray against primary + all secondary screens
+    // and pick the closest positive hit. If a secondary screen wins, route directly
+    // to HOVER_SCREEN on that screenIndex (no separate grab handles on secondaries).
+    if (f->extraLayoutCount > 0) {
+        int pickedScreen = 0;
+        float pickedU = 0.0f, pickedV = 0.0f;
+        if (xrMultiScreenPick(f->aimPoses[h], f->screenPose, f->width, f->height,
+                              f->radius, f->curved, f->extraLayout, f->extraLayoutCount,
+                              &pickedScreen, &pickedU, &pickedV)
+                && pickedScreen > 0) {
+            f->hovers[h] = HOVER_SCREEN;
+            f->hitScreen[h] = pickedScreen;
+            f->hitU[h] = pickedU;
+            f->hitV[h] = pickedV;
+            return;
+        }
+    }
+
+    if (!f->roomOn) {
         if (screenPick(f->aimPoses[h], f->screenPose, f->width, f->height,
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], f->width, f->height,
@@ -3620,15 +3673,20 @@ static void beamToFurniture(XrCtx* ctx, InputFrame* f) {
 // Smooths the hit point, hands it to Java and ends the ray on it
 static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
     if (!hit) {
+        ctx->hoverScreenIndex = -1;
         return;
     }
-    // Filtering across a gap or a change of hands would slide the cursor
-    // in from wherever it used to be
-    if (f->hand != ctx->lastHand || f->now - ctx->lastHitNs > POINTER_RESET_NS) {
+    int hitScreen = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitScreen[f->hand] : 0;
+    ctx->hoverScreenIndex = hitScreen;
+    // Filtering across a gap, a change of hands, or a screen switch would slide
+    // the cursor in from wherever it used to be
+    if (f->hand != ctx->lastHand || hitScreen != ctx->lastHitScreen
+            || f->now - ctx->lastHitNs > POINTER_RESET_NS) {
         ctx->filterU.valid = 0;
         ctx->filterV.valid = 0;
     }
     ctx->lastHand = f->hand;
+    ctx->lastHitScreen = hitScreen;
     ctx->lastHitNs = f->now;
 
     float u = euroFilter(&ctx->filterU, f->hitU[f->hand], f->dt, ctx->pointerMinCutoff,
@@ -3649,12 +3707,33 @@ static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
         f->out[IN_HIT] = 1.0f;
         f->out[IN_U] = u;
         f->out[IN_V] = v;
+        f->out[IN_HIT_SCREEN] = (float)hitScreen;
     }
 
     // The ray is only drawn when it lands on something, which is what
     // makes a laser readable rather than a light show
-    Vec3 endPoint = screenPoint(u, v, f->screenPose, f->width, f->height, f->radius,
-                                f->curved);
+    Vec3 endPoint;
+    if (hitScreen > 0) {
+        const XrMultiScreenPlacement* target = NULL;
+        for (int i = 0; i < f->extraLayoutCount; i++) {
+            if (f->extraLayout[i].screenIndex == hitScreen) {
+                target = &f->extraLayout[i];
+                break;
+            }
+        }
+        if (target != NULL) {
+            endPoint = screenPoint(u, v, target->pose, target->width, target->height,
+                                   target->radius, target->curved);
+        }
+        else {
+            endPoint = screenPoint(u, v, f->screenPose, f->width, f->height, f->radius,
+                                   f->curved);
+        }
+    }
+    else {
+        endPoint = screenPoint(u, v, f->screenPose, f->width, f->height, f->radius,
+                               f->curved);
+    }
     ctx->beamStart = f->aimPoses[f->hand].position;
     ctx->beamEnd.x = endPoint.x;
     ctx->beamEnd.y = endPoint.y;
@@ -4728,7 +4807,9 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
     int barUp = ctx->localMedia && immersiveTransportShown(ctx) && f->hand >= 0;
-    in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, f->hover,
+    int hoverForAdjust = (f->hand >= 0 && f->hand < SRC_COUNT && f->hitScreen[f->hand] > 0)
+            ? HOVER_NONE : f->hover;
+    in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, hoverForAdjust,
                                                            ctx->paletteHit.rowAdjustable,
                                                            barUp,
                                                            hitU, hitV, videoAspect,
@@ -5937,6 +6018,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         f.curved = 0;
     }
     f.bar = barFrame(ctx);
+    computeExtraScreenLayoutForInput(ctx, &f);
 
     f.now = nowNs();
     f.dt = ctx->lastInputNs != 0 ? (f.now - ctx->lastInputNs) / 1e9f : 0.0f;
@@ -6087,10 +6169,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // have been meant as a click
     int offPicture = f.hand >= 0 && (f.hitU[f.hand] < 0.0f || f.hitU[f.hand] > 1.0f
                                      || f.hitV[f.hand] < 0.0f || f.hitV[f.hand] > 1.0f);
+    int hoverForGrab = (f.hand >= 0 && f.hand < SRC_COUNT && f.hitScreen[f.hand] > 0)
+            ? HOVER_NONE : f.hover;
     if (!ptWinEditClaim && !ptWinEditingNow && !ptWinJustEnded && !maskPtGrip
             && !(sessionHasPalette(ctx) && (ctx->palette.dragging || ctx->dmZoneDrag.active
                                             || ctx->dmZoneOut.claimRay))) {
-        applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
+        applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, hoverForGrab, ctx->hoverCorner,
                   offPicture, f.height, f.curved);
     }
     // A local drag let go before its ease square finished lands it here, and
@@ -6103,12 +6187,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     f.height = ctx->screenWidth * videoHOverW;
     f.radius = ctx->screenRadius;
     f.bar = barFrame(ctx);
+    computeExtraScreenLayoutForInput(ctx, &f);
 
     if (sessionHasPalette(ctx) && !ptWinEditingNow && !ptWinJustEnded && !ptWinEditClaim) {
         updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteGripTracked,
                               paletteHandTracking, maskPtTrig, maskPtGrip, maskPtB, maskPtY,
                               &suppressLeftButton, &suppressMiddleButton);
     }
+    computeExtraScreenLayoutForInput(ctx, &f);
 
     // A handle stays lit while it is being dragged, however far the ray has
     // wandered from it in the meantime
@@ -6137,6 +6223,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             ? (ctx->grabByGaze || ctx->grabHand == SRC_GAZE) : f.hand == SRC_GAZE;
 
     if (ctx->grabMode != GRAB_NONE) {
+        ctx->hoverScreenIndex = -1;
         beamToHandle(ctx, &f);
         updateStickBadgePose(ctx, &f);
         writeInputPose(ctx, out);
@@ -6145,6 +6232,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     }
 
     if (!ctx->pointerOn) {
+        ctx->hoverScreenIndex = -1;
         // The ray still shows on the handles, the grid, and during passthrough-window editing
         if (ptWinEditClaim && ctx->ptWinEdit.hasBeamHit && f.headValid
                 && ctx->ptWinEditHandActive >= 0 && ctx->ptWinEditHandActive < HAND_COUNT

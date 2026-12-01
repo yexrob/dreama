@@ -496,7 +496,13 @@
 #define IN_PT_WIN_YAW           (IN_PT_WIN_D + 1)
 #define IN_PT_WIN_FRAME         (IN_PT_WIN_YAW + 1)
 #define IN_PT_WIN_APPLIED_SEQ   (IN_PT_WIN_FRAME + 1)
-#define IN_SLOTS                (IN_PT_WIN_APPLIED_SEQ + 1)
+// Protocol screen index currently hit by the pointer ray (0 = primary, >= 1 = extra virtual screen)
+#define IN_HIT_SCREEN           (IN_PT_WIN_APPLIED_SEQ + 1)
+#define IN_SLOTS                (IN_HIT_SCREEN + 1)
+
+// Upper bound on simultaneous extra virtual screens in Dreama Host (derived from
+// XR_SWAPCHAIN_PICO_CAP (32) - Dreama Host base peak with 3D upgrade & pt backdrop (17) = 15).
+#define XR_MAX_EXTRA_SCREENS    15
 
 // Reference space in which persisted passthrough-window coordinates live.
 #define PT_WIN_FRAME_LOCAL      0

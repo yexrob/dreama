@@ -1848,3 +1848,81 @@ void gpuTimerDrainAll(XrCtx* ctx) {
         }
     }
 }
+
+// Blits a decoded secondary virtual screen's OES frame into its 2D mono OpenXR
+// swapchain using ctx->program in flat mono mode (honoring Dreama Host picture grade).
+// Render thread only; zero work when the secondary screen is idle/static.
+void blitExtraScreenFrame(XrCtx* ctx, int slot, const float* texMatrix) {
+    if (ctx == NULL || texMatrix == NULL || slot < 0 || slot >= XR_MAX_EXTRA_SCREENS) {
+        return;
+    }
+    if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || ctx->program == 0 || ctx->fbo == 0) {
+        return;
+    }
+    if (!ctx->extraScreens[slot].active
+            || ctx->extraScreens[slot].swapchain == XR_NULL_HANDLE
+            || ctx->extraScreens[slot].images == NULL
+            || ctx->extraScreens[slot].oesTexture == 0
+            || ctx->extraScreens[slot].width <= 0
+            || ctx->extraScreens[slot].height <= 0) {
+        return;
+    }
+
+    uint32_t imageIndex = 0;
+    XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (XR_FAILED(xrAcquireSwapchainImage(ctx->extraScreens[slot].swapchain,
+                                          &acquireInfo, &imageIndex))) {
+        return;
+    }
+    XrSwapchainImageWaitInfo waitInfo = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrWaitSwapchainImage(ctx->extraScreens[slot].swapchain, &waitInfo))) {
+        XrSwapchainImageReleaseInfo relInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+        xrReleaseSwapchainImage(ctx->extraScreens[slot].swapchain, &relInfo);
+        return;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->extraScreens[slot].images[imageIndex].image, 0);
+    glViewport(0, 0, ctx->extraScreens[slot].width, ctx->extraScreens[slot].height);
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+
+    glUseProgram(ctx->program);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->extraScreens[slot].oesTexture);
+    glUniformMatrix4fv(ctx->texMatrixUniform, 1, GL_FALSE, texMatrix);
+    glUniform1f(ctx->disparityUniform, 0.0f);
+    glUniform1f(ctx->occlusionUniform, 0.0f);
+    glUniform1f(ctx->eyeIndexUniform, 0.0f);
+    glUniform1f(ctx->barTestUniform, 0.0f);
+    glUniform3f(ctx->tintUniform, 1.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->sourceFormatUniform, 0.0f);
+    glUniform1f(ctx->srcInsetUniform, -1.0f);
+    glUniform1f(ctx->edgeFadeUniform, 0.0f);
+    glUniform1f(ctx->depthCubicUniform, 0.0f);
+    glUniform1f(ctx->warpCubicUniform, 0.0f);
+    glUniform4f(ctx->cropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
+    glUniform1f(ctx->depthCroppedUniform, 0.0f);
+    setGradeUniforms(ctx, ctx->gradeOnUniform, ctx->gradeUniform, ctx->gradeOn);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    XrSwapchainImageReleaseInfo releaseInfo = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
+    xrReleaseSwapchainImage(ctx->extraScreens[slot].swapchain, &releaseInfo);
+    ctx->extraScreens[slot].hasFrame = 1;
+}
