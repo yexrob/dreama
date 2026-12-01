@@ -2381,6 +2381,7 @@ typedef struct XrCtx {
     GLint ptWinCutBoxHalfExtRadUniform;
     GLint ptWinCutFeatherUniform;
     GLint ptWinCutHeadFadeUniform;
+    GLint ptWinCutBoxCutUniform;
     GLuint ptWinOutlineProgram;
     GLint ptWinOutlineViewProjUniform;
     GLint ptWinOutlineCenterUniform;
@@ -2812,6 +2813,7 @@ void releaseRoomSwapchain(XrCtx* ctx);
 void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 int ptWinShowsCutout(const XrCtx* ctx);
 int ptWinShowsOutline(const XrCtx* ctx);
+int ptWinHeadFadeActive(const XrCtx* ctx);
 int ptWinNeedsAlphaBlend(const XrCtx* ctx);
 int ptWinUsesBackdropSwapchain(XrCtx* ctx);
 void releasePtBackdropSwapchain(XrCtx* ctx);

@@ -549,7 +549,8 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers,
     }
     if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid, ctx->passthrough)
             && ctx->roomSwapchain != XR_NULL_HANDLE) {
-        int useAlpha = ((ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx))
+        int useAlpha = ((ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx)
+                         || ptWinHeadFadeActive(ctx))
                         && ctx->ptWinRoomHasCut) ? 1 : 0;
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));

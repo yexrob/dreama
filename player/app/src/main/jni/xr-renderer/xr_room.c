@@ -1007,8 +1007,13 @@ int ptWinShowsOutline(const XrCtx* ctx) {
             && ctx->ptWinEdit.mode != PT_EDIT_OFF && ctx->ptWin.hasRegion;
 }
 
+int ptWinHeadFadeActive(const XrCtx* ctx) {
+    return ctx != NULL && ctx->alphaBlendSupported && !immersiveActive(ctx)
+            && ctx->ptWinHeadFade > 1e-4f;
+}
+
 int ptWinNeedsAlphaBlend(const XrCtx* ctx) {
-    return ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx);
+    return ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx) || ptWinHeadFadeActive(ctx);
 }
 
 // True when Void, Dim, or Full-Passthrough-Edit needs the dedicated lightweight
@@ -1025,7 +1030,7 @@ int ptWinUsesBackdropSwapchain(XrCtx* ctx) {
     if (ptWinShowsOutline(ctx)) {
         return 1;
     }
-    if (ptWinShowsCutout(ctx)) {
+    if (ptWinShowsCutout(ctx) || ptWinHeadFadeActive(ctx)) {
         // Full un-dimmed passthrough already shows the real world everywhere.
         if (ctx->passthrough && !ctx->passthroughDim) {
             return 0;
@@ -1094,6 +1099,7 @@ static int ensurePtWinPrograms(XrCtx* ctx) {
     ctx->ptWinCutBoxHalfExtRadUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_boxHalfExtRad");
     ctx->ptWinCutFeatherUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_feather");
     ctx->ptWinCutHeadFadeUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_headFade");
+    ctx->ptWinCutBoxCutUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_boxCut");
 
     ctx->ptWinOutlineViewProjUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_viewProj");
     ctx->ptWinOutlineCenterUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_center");
@@ -1284,16 +1290,29 @@ void destroyPassthroughWindowGl(XrCtx* ctx) {
 // display frame (called before room and backdrop rendering so both see the
 // exact same fade value). Starts fading in only when an eye enters strictly
 // inside the 3D volume (0 cm margin), and fades back out only once both eyes
-// are at least PT_WIN_HEAD_EXIT_HYST_M (3 cm) outside the volume.
+// are at least PT_WIN_HEAD_EXIT_HYST_M (3 cm) outside the volume. Turning the
+// cutout off while inside fades smoothly back to 0; focus loss and splash
+// hard-reset immediately.
 void updatePassthroughWindowHeadFade(XrCtx* ctx) {
     if (ctx == NULL) {
         return;
     }
-    if (!ctx->shouldRender || ctx->sessionState != XR_SESSION_STATE_FOCUSED
-            || ctx->splash.phase != SPLASH_GONE || !ptWinShowsCutout(ctx)) {
+    int hardReset = (!ctx->shouldRender || ctx->sessionState != XR_SESSION_STATE_FOCUSED
+                     || ctx->splash.phase != SPLASH_GONE
+                     || !ctx->alphaBlendSupported || immersiveActive(ctx)) ? 1 : 0;
+    if (hardReset) {
+        XrPosef zeroPose;
+        memset(&zeroPose, 0, sizeof(zeroPose));
+        zeroPose.orientation.w = 1.0f;
+        ctx->ptWinHeadFade = ptWinStepHeadFade(&ctx->ptWinHeadInside,
+                                               &ctx->ptWinHeadFadeProg,
+                                               1, 0, 0, NULL, zeroPose, 0.0f, 0.0f);
+        ctx->ptWinHeadFadeLastNs = 0;
+        return;
+    }
+    int cutoutOn = ptWinShowsCutout(ctx) ? 1 : 0;
+    if (!cutoutOn && ctx->ptWinHeadFadeProg <= 0.0f && ctx->ptWinHeadFade <= 0.0f) {
         ctx->ptWinHeadInside = 0;
-        ctx->ptWinHeadFadeProg = 0.0f;
-        ctx->ptWinHeadFade = 0.0f;
         ctx->ptWinHeadFadeLastNs = 0;
         return;
     }
@@ -1305,27 +1324,30 @@ void updatePassthroughWindowHeadFade(XrCtx* ctx) {
     ctx->ptWinHeadFadeLastNs = tNow;
 
     XrPosef headPose;
-    int targetInside = ctx->ptWinHeadInside;
-    if (locateHeadInLocal(ctx, &headPose)) {
-        float halfIpd = ctx->eyeSeparationValid ? (ctx->eyeSeparationM * 0.5f) : 0.032f;
-        targetInside = ptWinHeadPoseInBox(&ctx->ptWin, headPose, halfIpd,
-                                          ctx->ptWinHeadInside, PT_WIN_HEAD_EXIT_HYST_M);
+    memset(&headPose, 0, sizeof(headPose));
+    headPose.orientation.w = 1.0f;
+    int headValid = cutoutOn ? locateHeadInLocal(ctx, &headPose) : 0;
+    float halfIpd = ctx->eyeSeparationValid ? (ctx->eyeSeparationM * 0.5f) : 0.032f;
+    ctx->ptWinHeadFade = ptWinStepHeadFade(&ctx->ptWinHeadInside,
+                                           &ctx->ptWinHeadFadeProg,
+                                           0, cutoutOn, headValid,
+                                           &ctx->ptWin, headPose, halfIpd, dt);
+    if (!cutoutOn && ctx->ptWinHeadFadeProg <= 0.0f) {
+        ctx->ptWinHeadFadeLastNs = 0;
     }
-    ctx->ptWinHeadInside = targetInside;
-    ctx->ptWinHeadFade = ptWinStepFade(&ctx->ptWinHeadFadeProg, targetInside, dt,
-                                       PT_WIN_HEAD_FADE_S);
 }
 
-// Renders the analytic 3D rounded-box passthrough cutout into the currently
-// bound FBO (room or half-res backdrop) with zero face overlap / double-darkening
-// and linear-light sRGB blending. Uses a front-face-culled bounding box during
-// normal viewing (skipping ~80-90% of pixels) and switches seamlessly to a
-// fullscreen NDC pass whenever an eye is within 16 cm of the box or during the
-// 150 ms head-inside fade so near-plane clipping can never happen.
+// Renders the analytic 3D rounded-box passthrough cutout (or fullscreen head
+// fade-out when boxCut == 0) into the currently bound FBO (room or half-res
+// backdrop) with zero face overlap / double-darkening and linear-light sRGB
+// blending. Uses a front-face-culled bounding box during normal viewing
+// (skipping ~80-90% of pixels) and switches seamlessly to a fullscreen NDC pass
+// whenever an eye is within 16 cm of the box, during the 150 ms head-inside
+// fade, or when fading back out after the cutout is turned off.
 static int drawPtWinCutEyes(XrCtx* ctx, int eyeW, int eyeH,
                             const XrView views[ROOM_EYES],
-                            float farZ, int restoreDepthTest) {
-    if (!ensurePtWinPrograms(ctx) || !ctx->ptWin.hasRegion) {
+                            float farZ, int restoreDepthTest, int boxCut) {
+    if (!ensurePtWinPrograms(ctx) || (boxCut && !ctx->ptWin.hasRegion)) {
         return 0;
     }
     Vec3 midCenter, halfExt;
@@ -1359,6 +1381,7 @@ static int drawPtWinCutEyes(XrCtx* ctx, int eyeW, int eyeH,
                 halfExt.x, halfExt.y, halfExt.z, ctx->ptWin.cornerRadius);
     glUniform1f(ctx->ptWinCutFeatherUniform, feather);
     glUniform1f(ctx->ptWinCutHeadFadeUniform, ctx->ptWinHeadFade);
+    glUniform1i(ctx->ptWinCutBoxCutUniform, boxCut ? 1 : 0);
 
     for (int eye = 0; eye < ROOM_EYES; eye++) {
         glViewport(eye * eyeW, 0, eyeW, eyeH);
@@ -1371,8 +1394,8 @@ static int drawPtWinCutEyes(XrCtx* ctx, int eyeW, int eyeH,
         glUniform3f(ctx->ptWinCutRayOriginUniform,
                     rayOriginLocal.x, rayOriginLocal.y, rayOriginLocal.z);
 
-        float eyeSdf = ptWinBoxPointSdf(&ctx->ptWin, eyePos);
-        int useFullScreen = (ctx->ptWinHeadFade > 1e-4f || eyeSdf <= 0.16f) ? 1 : 0;
+        float eyeSdf = boxCut ? ptWinBoxPointSdf(&ctx->ptWin, eyePos) : 0.0f;
+        int useFullScreen = (!boxCut || ctx->ptWinHeadFade > 1e-4f || eyeSdf <= 0.16f) ? 1 : 0;
         glUniform1i(ctx->ptWinCutFullScreenUniform, useFullScreen);
 
         if (useFullScreen) {
@@ -1603,7 +1626,9 @@ void renderRoom(XrCtx* ctx) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
-    int fullHeadPassthrough = ptWinShowsCutout(ctx) && ctx->ptWinHeadFade >= 0.9999f;
+    int boxCut = ptWinShowsCutout(ctx) ? 1 : 0;
+    int applyCutPass = (boxCut || ptWinHeadFadeActive(ctx)) ? 1 : 0;
+    int fullHeadPassthrough = applyCutPass && ctx->ptWinHeadFade >= 0.9999f;
     if (fullHeadPassthrough) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClearDepthf(1.0f);
@@ -1623,9 +1648,9 @@ void renderRoom(XrCtx* ctx) {
 
     int cutDrawn = fullHeadPassthrough ? 1 : 0;
     int outlineDrawn = 0;
-    if (ptWinShowsCutout(ctx) && !fullHeadPassthrough) {
+    if (applyCutPass && !fullHeadPassthrough) {
         cutDrawn = drawPtWinCutEyes(ctx, ctx->roomEyeWidth, ctx->roomEyeHeight,
-                                    ctx->roomViews, ctx->roomFarZ, 1);
+                                    ctx->roomViews, ctx->roomFarZ, 1, boxCut);
     }
     if (ptWinShowsOutline(ctx)) {
         outlineDrawn = drawPtWinOutlineEyes(ctx, ctx->roomEyeWidth, ctx->roomEyeHeight,
@@ -1633,7 +1658,7 @@ void renderRoom(XrCtx* ctx) {
     }
     ctx->ptWinRoomHasCut = (cutDrawn || outlineDrawn) ? 1 : 0;
     ctx->ptWinRoomGen = ctx->ptWinStateGen;
-    ctx->ptWinRoomHeadFade = ptWinShowsCutout(ctx) ? ctx->ptWinHeadFade : 0.0f;
+    ctx->ptWinRoomHeadFade = applyCutPass ? ctx->ptWinHeadFade : 0.0f;
 
     if (roomTiming) {
         pfnEndQuery(GL_TIME_ELAPSED_EXT);
@@ -1703,7 +1728,9 @@ static void renderPtBackdrop(XrCtx* ctx, int envKind) {
 
     int inFullPt = (envKind == 3);
     int inDim = (envKind == 2);
-    int fullHeadPassthrough = ptWinShowsCutout(ctx) && !inFullPt && ctx->ptWinHeadFade >= 0.9999f;
+    int boxCut = ptWinShowsCutout(ctx) ? 1 : 0;
+    int applyCutPass = (!inFullPt && (boxCut || ptWinHeadFadeActive(ctx))) ? 1 : 0;
+    int fullHeadPassthrough = applyCutPass && ctx->ptWinHeadFade >= 0.9999f;
     if (inFullPt || fullHeadPassthrough) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     } else if (inDim) {
@@ -1713,9 +1740,9 @@ static void renderPtBackdrop(XrCtx* ctx, int envKind) {
     }
     glClear(GL_COLOR_BUFFER_BIT);
 
-    if (ptWinShowsCutout(ctx) && !inFullPt && !fullHeadPassthrough) {
+    if (applyCutPass && !fullHeadPassthrough) {
         drawPtWinCutEyes(ctx, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
-                         ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
+                         ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0, boxCut);
     }
     if (ptWinShowsOutline(ctx)) {
         drawPtWinOutlineEyes(ctx, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
@@ -1747,8 +1774,10 @@ void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
     }
     int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
     if (inRoom) {
-        int wantRoomCut = (ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx)) ? 1 : 0;
-        float curFade = ptWinShowsCutout(ctx) ? ctx->ptWinHeadFade : 0.0f;
+        int boxCut = ptWinShowsCutout(ctx) ? 1 : 0;
+        int fadeActive = ptWinHeadFadeActive(ctx) ? 1 : 0;
+        int wantRoomCut = (boxCut || fadeActive || ptWinShowsOutline(ctx)) ? 1 : 0;
+        float curFade = (boxCut || fadeActive) ? ctx->ptWinHeadFade : 0.0f;
         int fadeChanged = fabsf(curFade - ctx->ptWinRoomHeadFade) > 1e-4f ? 1 : 0;
         int needsExtraRoomPass = !ctx->roomRenderedThisFrame
                 && (ctx->ptWinRoomHasCut != wantRoomCut
@@ -1756,7 +1785,7 @@ void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
                     || (wantRoomCut && (ctx->ptWinRoomGen != ctx->ptWinStateGen
                                         || !ctx->roomRendered
                                         || ptWinShowsOutline(ctx))));
-        if (!needsExtraRoomPass && wantRoomCut && !ctx->roomRenderedThisFrame
+        if (!needsExtraRoomPass && boxCut && !ctx->roomRenderedThisFrame
                 && curFade < 0.9999f) {
             XrPosef curHead;
             int curHeadValid = locateHeadInLocal(ctx, &curHead);

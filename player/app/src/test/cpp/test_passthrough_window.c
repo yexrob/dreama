@@ -1234,6 +1234,38 @@ static void test_3d_volume_ray_box_head_inside_and_fade(void) {
     }
     CHECK_NEAR(prog, 0.0f, 1e-4f);
     CHECK_NEAR(prevF, 0.0f, 1e-4f);
+
+    // 5. Cutout turned OFF while head is inside: ptWinStepHeadFade smoothly ramps
+    //    back to 0 over 150 ms (NO hard reset); focus loss / splash hard-resets!
+    int headInside = 0;
+    float headProg = 0.0f;
+    XrPosef headInBox = makePose(0.0f, 0.92f, -0.50f, 0.0f, 0.0f);
+    float f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 1.0f, 1e-5f);
+
+    // Turn cutout OFF while head stays inside -> smooth ramp 1 -> 0.5 -> 0 (not instant 0!)
+    r.enabled = 0;
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 0, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 0);
+    CHECK_NEAR(headProg, 0.5f, 1e-5f);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 0, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK_NEAR(headProg, 0.0f, 1e-5f);
+    CHECK_NEAR(f, 0.0f, 1e-5f);
+
+    // Re-enter with cutout ON, then focus loss / splash (hardReset = 1) resets immediately to 0!
+    r.enabled = 1;
+    f = ptWinStepHeadFade(&headInside, &headProg, 0, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 1);
+    CHECK_NEAR(f, 0.5f, 1e-5f);
+    f = ptWinStepHeadFade(&headInside, &headProg, 1, 1, 1, &r, headInBox, 0.032f, 0.075f);
+    CHECK(headInside == 0);
+    CHECK_NEAR(headProg, 0.0f, 1e-6f);
+    CHECK_NEAR(f, 0.0f, 1e-6f);
 }
 
 static void test_box_height_clamp_and_stick_adjust(void) {

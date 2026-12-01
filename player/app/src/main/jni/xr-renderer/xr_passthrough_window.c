@@ -468,6 +468,35 @@ float ptWinStepFade(float* progress, int targetOn, float dtS, float durationS) {
     return p * p * (3.0f - 2.0f * p);
 }
 
+float ptWinStepHeadFade(int* wasInside, float* progress, int hardReset,
+                        int cutoutOn, int headPoseValid,
+                        const PtWinRect* r, XrPosef headPose,
+                        float halfIpdM, float dtS) {
+    if (hardReset) {
+        if (wasInside != NULL) {
+            *wasInside = 0;
+        }
+        if (progress != NULL) {
+            *progress = 0.0f;
+        }
+        return 0.0f;
+    }
+    int prevInside = wasInside != NULL ? *wasInside : 0;
+    int targetInside = 0;
+    if (cutoutOn && r != NULL && r->hasRegion) {
+        if (headPoseValid) {
+            targetInside = ptWinHeadPoseInBox(r, headPose, halfIpdM,
+                                              prevInside, PT_WIN_HEAD_EXIT_HYST_M);
+        } else {
+            targetInside = prevInside;
+        }
+    }
+    if (wasInside != NULL) {
+        *wasInside = targetInside;
+    }
+    return ptWinStepFade(progress, targetInside, dtS, PT_WIN_HEAD_FADE_S);
+}
+
 int ptWinModelShouldFade(const PtWinRect* r, int editActive, Vec3 modelPos) {
     if (r == NULL || !r->enabled || !r->hasRegion || editActive) {
         return 0;

@@ -231,6 +231,17 @@ int ptWinHeadPoseInBox(const PtWinRect* r, XrPosef headPose, float halfIpdM,
 // durationS seconds and returns Hermite smoothstep(progress).
 float ptWinStepFade(float* progress, int targetOn, float dtS, float durationS);
 
+// Steps the head-inside-box fade state machine for one display frame:
+// - hardReset != 0 (focus loss, splash, immersive, or unsupported alpha blend)
+//   resets *wasInside and *progress immediately to 0.
+// - cutoutOn == 0 (cutout turned off while head is inside) clears *wasInside
+//   and lets ptWinStepFade smoothly ramp back to 0 over PT_WIN_HEAD_FADE_S.
+// - cutoutOn != 0 triggers strictly inside the box with 3 cm exit hysteresis.
+float ptWinStepHeadFade(int* wasInside, float* progress, int hardReset,
+                        int cutoutOn, int headPoseValid,
+                        const PtWinRect* r, XrPosef headPose,
+                        float halfIpdM, float dtS);
+
 // Returns 1 iff a virtual hand/controller model at modelPos should fade out:
 // cutout enabled & hasRegion, NOT in edit mode, and modelPos inside the 3D box.
 int ptWinModelShouldFade(const PtWinRect* r, int editActive, Vec3 modelPos);
