@@ -104,6 +104,11 @@ object PassthroughWindowStore {
     private const val MM10_PER_M = 10000.0f
     private const val CDEG_PER_RAD = (18000.0 / PI).toFloat()
 
+    // Single shared lock serializing read/migration, save, and clear across all
+    // callers (including distinct AndroidPrefsStore wrappers over the same
+    // SharedPreferences) so concurrent first reads migrate a v1 region once.
+    private val storeLock = Any()
+
     @JvmStatic
     fun keyPrefixForSessionKind(sessionKind: Int): String = when (sessionKind) {
         XrShared.SESSION_KIND_LOCAL_FILE -> PREFIX_LOCAL
@@ -112,12 +117,12 @@ object PassthroughWindowStore {
     }
 
     @JvmStatic
-    fun read(store: PrefsStore, sessionKind: Int): PassthroughWindowConfig {
+    fun read(store: PrefsStore, sessionKind: Int): PassthroughWindowConfig = synchronized(storeLock) {
         val p = keyPrefixForSessionKind(sessionKind)
         val hasRegion = store.getBoolean(p + SUFFIX_HAS_REGION, false)
         val enabled = store.getBoolean(p + SUFFIX_ENABLED, false)
         if (!hasRegion) {
-            return PassthroughWindowConfig(enabled = enabled, hasRegion = false)
+            return@synchronized PassthroughWindowConfig(enabled = enabled, hasRegion = false)
         }
         val storedVersion = store.getInt(p + SUFFIX_VERSION, 1)
         val cx = store.getInt(p + SUFFIX_CX_MM10, 0) / MM10_PER_M
@@ -161,13 +166,13 @@ object PassthroughWindowStore {
             referenceFrame = frame,
         ).sanitized()
         if (needsMigration) {
-            store.batch { b ->
+            store.batchCommit { b ->
                 b.putInt(p + SUFFIX_CY_MM10, (config.centerY * MM10_PER_M).roundToInt())
                 b.putInt(p + SUFFIX_H_MM10, (config.boxHeight * MM10_PER_M).roundToInt())
                 b.putInt(p + SUFFIX_VERSION, PassthroughWindowConfig.CURRENT_VERSION)
             }
         }
-        return config
+        config
     }
 
     @JvmStatic
@@ -176,21 +181,23 @@ object PassthroughWindowStore {
 
     @JvmStatic
     fun save(store: PrefsStore, sessionKind: Int, config: PassthroughWindowConfig) {
-        val p = keyPrefixForSessionKind(sessionKind)
-        val s = config.sanitized()
-        store.batch { b ->
-            b.putInt(p + SUFFIX_VERSION, PassthroughWindowConfig.CURRENT_VERSION)
-            b.putBoolean(p + SUFFIX_ENABLED, s.enabled)
-            b.putBoolean(p + SUFFIX_HAS_REGION, s.hasRegion)
-            if (s.hasRegion) {
-                b.putInt(p + SUFFIX_CX_MM10, (s.centerX * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_CY_MM10, (s.centerY * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_CZ_MM10, (s.centerZ * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_W_MM10, (s.width * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_D_MM10, (s.depth * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_H_MM10, (s.boxHeight * MM10_PER_M).roundToInt())
-                b.putInt(p + SUFFIX_YAW_CDEG, (s.yawRad * CDEG_PER_RAD).roundToInt())
-                b.putString(p + SUFFIX_FRAME, s.referenceFrame)
+        synchronized(storeLock) {
+            val p = keyPrefixForSessionKind(sessionKind)
+            val s = config.sanitized()
+            store.batch { b ->
+                b.putInt(p + SUFFIX_VERSION, PassthroughWindowConfig.CURRENT_VERSION)
+                b.putBoolean(p + SUFFIX_ENABLED, s.enabled)
+                b.putBoolean(p + SUFFIX_HAS_REGION, s.hasRegion)
+                if (s.hasRegion) {
+                    b.putInt(p + SUFFIX_CX_MM10, (s.centerX * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_CY_MM10, (s.centerY * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_CZ_MM10, (s.centerZ * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_W_MM10, (s.width * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_D_MM10, (s.depth * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_H_MM10, (s.boxHeight * MM10_PER_M).roundToInt())
+                    b.putInt(p + SUFFIX_YAW_CDEG, (s.yawRad * CDEG_PER_RAD).roundToInt())
+                    b.putString(p + SUFFIX_FRAME, s.referenceFrame)
+                }
             }
         }
     }
@@ -202,19 +209,21 @@ object PassthroughWindowStore {
 
     @JvmStatic
     fun clear(store: PrefsStore, sessionKind: Int) {
-        val p = keyPrefixForSessionKind(sessionKind)
-        store.batch { b ->
-            b.remove(p + SUFFIX_VERSION)
-            b.remove(p + SUFFIX_ENABLED)
-            b.remove(p + SUFFIX_HAS_REGION)
-            b.remove(p + SUFFIX_CX_MM10)
-            b.remove(p + SUFFIX_CY_MM10)
-            b.remove(p + SUFFIX_CZ_MM10)
-            b.remove(p + SUFFIX_W_MM10)
-            b.remove(p + SUFFIX_D_MM10)
-            b.remove(p + SUFFIX_H_MM10)
-            b.remove(p + SUFFIX_YAW_CDEG)
-            b.remove(p + SUFFIX_FRAME)
+        synchronized(storeLock) {
+            val p = keyPrefixForSessionKind(sessionKind)
+            store.batch { b ->
+                b.remove(p + SUFFIX_VERSION)
+                b.remove(p + SUFFIX_ENABLED)
+                b.remove(p + SUFFIX_HAS_REGION)
+                b.remove(p + SUFFIX_CX_MM10)
+                b.remove(p + SUFFIX_CY_MM10)
+                b.remove(p + SUFFIX_CZ_MM10)
+                b.remove(p + SUFFIX_W_MM10)
+                b.remove(p + SUFFIX_D_MM10)
+                b.remove(p + SUFFIX_H_MM10)
+                b.remove(p + SUFFIX_YAW_CDEG)
+                b.remove(p + SUFFIX_FRAME)
+            }
         }
     }
 }
