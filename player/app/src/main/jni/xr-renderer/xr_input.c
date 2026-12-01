@@ -2484,7 +2484,7 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
     f->hitV[h] = pv;
 }
 
-static void computeExtraScreenLayoutForInput(const XrCtx* ctx, InputFrame* f) {
+static void computeExtraScreenLayoutForInput(XrCtx* ctx, InputFrame* f) {
     f->extraLayoutCount = 0;
     if (ctx->sessionKind != SESSION_KIND_DREAMA_HOST || immersiveActive(ctx)) {
         return;
@@ -5258,7 +5258,6 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     int targetCurved = f->curved;
     readInputScreenGeom(ctx, f, targetScreenId, &targetPose, &targetW, &targetH,
                         &targetR, &targetCurved);
-    Vec3 sp = { targetPose.position.x, targetPose.position.y, targetPose.position.z };
     // Hold the head position snapshotted at adjust start so leaning does not fight distance D
     // (through the glide after the release too: it places from the same head)
     Vec3 distRef = screenInputAdjustHoldsScreen(&ctx->screenCtrl) ? ctx->adjustRefHeadPos : head;
