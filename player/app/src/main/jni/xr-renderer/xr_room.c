@@ -989,7 +989,7 @@ int ptWinNeedsAlphaBlend(const XrCtx* ctx) {
 // True when Void, Dim, or Full-Passthrough-Edit needs the dedicated lightweight
 // half-resolution RGBA8 no-depth backdrop swapchain (XR_SC_PT_BACKDROP).
 // 3D rooms never use this swapchain; they apply the cutout directly in roomSwapchain.
-int ptWinUsesBackdropSwapchain(const XrCtx* ctx) {
+int ptWinUsesBackdropSwapchain(XrCtx* ctx) {
     if (ctx == NULL || !ctx->alphaBlendSupported || immersiveActive(ctx)) {
         return 0;
     }

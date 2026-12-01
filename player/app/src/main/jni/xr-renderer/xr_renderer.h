@@ -2778,7 +2778,7 @@ void worldEyeSize(XrCtx* ctx, int* outW, int* outH);
 int ptWinShowsCutout(const XrCtx* ctx);
 int ptWinShowsOutline(const XrCtx* ctx);
 int ptWinNeedsAlphaBlend(const XrCtx* ctx);
-int ptWinUsesBackdropSwapchain(const XrCtx* ctx);
+int ptWinUsesBackdropSwapchain(XrCtx* ctx);
 void releasePtBackdropSwapchain(XrCtx* ctx);
 void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx);
 void destroyPassthroughWindowGl(XrCtx* ctx);
