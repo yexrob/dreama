@@ -478,7 +478,33 @@
 // and immersive local playback whenever the dock swapchain is available; 0 for PC streaming or
 // when the dock swapchain failed)
 #define IN_PALETTE_DOCK (IN_IMMERSIVE_DOCK + 1)
-#define IN_SLOTS    (IN_PALETTE_DOCK + 1)
+// World-locked passthrough window ("透视键盘区") status, live geometry in LOCAL
+// reference space, and one-shot commit/persist/picker pulses handed back to Java.
+#define IN_PT_WIN_ACTIVE        (IN_PALETTE_DOCK + 1)
+#define IN_PT_WIN_EDITING       (IN_PT_WIN_ACTIVE + 1)
+#define IN_PT_WIN_DIRTY         (IN_PT_WIN_EDITING + 1)
+#define IN_PT_WIN_COMMIT_TOAST  (IN_PT_WIN_DIRTY + 1)
+#define IN_PT_WIN_PICKER_ACTION (IN_PT_WIN_COMMIT_TOAST + 1)
+#define IN_PT_WIN_ENABLED       (IN_PT_WIN_PICKER_ACTION + 1)
+#define IN_PT_WIN_HAS_REGION    (IN_PT_WIN_ENABLED + 1)
+#define IN_PT_WIN_CX            (IN_PT_WIN_HAS_REGION + 1)
+#define IN_PT_WIN_CY            (IN_PT_WIN_CX + 1)
+#define IN_PT_WIN_CZ            (IN_PT_WIN_CY + 1)
+#define IN_PT_WIN_W             (IN_PT_WIN_CZ + 1)
+#define IN_PT_WIN_D             (IN_PT_WIN_W + 1)
+#define IN_PT_WIN_YAW           (IN_PT_WIN_D + 1)
+#define IN_SLOTS                (IN_PT_WIN_YAW + 1)
+
+// Passthrough window edit commands queued from Java -> native
+#define PT_WIN_EDIT_CMD_NONE    0
+#define PT_WIN_EDIT_CMD_BEGIN   1
+#define PT_WIN_EDIT_CMD_COMMIT  2
+#define PT_WIN_EDIT_CMD_CANCEL  3
+
+// Moonlight environment picker footer actions (IN_PT_WIN_PICKER_ACTION)
+#define PT_WIN_PICKER_ACT_NONE   0
+#define PT_WIN_PICKER_ACT_TOGGLE 1
+#define PT_WIN_PICKER_ACT_EDIT   2
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1
@@ -634,10 +660,18 @@
 #define PICKER_HEADER_PX 40
 #define PICKER_CELL_PX 256
 // Follows the cell, so the columns always divide the texture exactly and a
-// cell stays square however many of them there are
+// cell stays square however many of them there are. Below the environment row
+// sits an optional passthrough-window footer strip (hidden by sub-rect crop
+// when the runtime does not offer XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND).
 #define PICKER_TEX_W (PICKER_CELL_PX * PICKER_COLS)
 #define PICKER_BAND_PX (PICKER_HEADER_PX + PICKER_CELL_PX)
-#define PICKER_TEX_H (PICKER_BAND_PX * PICKER_ROWS)
+#define PICKER_BASE_TEX_H (PICKER_BAND_PX * PICKER_ROWS)
+#define PICKER_FOOTER_PX 84
+#define PICKER_TEX_H (PICKER_BASE_TEX_H + PICKER_FOOTER_PX)
+#define PICKER_PT_TOGGLE_L 0.02f
+#define PICKER_PT_TOGGLE_R 0.49f
+#define PICKER_PT_EDIT_L   0.51f
+#define PICKER_PT_EDIT_R   0.98f
 // The cells of the grid, in the order they are drawn, and how many of them
 // there are. A cell is a place in the grid and nothing more: what gets saved
 // is the stable id it maps to.

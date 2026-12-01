@@ -1703,15 +1703,18 @@ static void addPickerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     if (level > 0.0f && ctx->pickerReady) {
         float pickW, pickH;
         XrPosef pickPose = pickerPose(ctx, &pickW, &pickH);
+        int effH = ctx->alphaBlendSupported ? PICKER_TEX_H : PICKER_BASE_TEX_H;
+        // Bitmap rows are uploaded bottom-up, so hiding the bottom footer crops from y=PICKER_FOOTER_PX.
+        int subY = ctx->alphaBlendSupported ? 0 : PICKER_FOOTER_PX;
 
-        quadLayer(&layers->picker, fadeNext(ctx, layers, FADE_PICKER, 1, level),
-                  XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->pickerSwapchain,
-                  PICKER_TEX_W, PICKER_TEX_H, view->space, pickPose, pickW, pickH);
+        quadLayerRect(&layers->picker, fadeNext(ctx, layers, FADE_PICKER, 1, level),
+                      XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, ctx->pickerSwapchain,
+                      0, subY, PICKER_TEX_W, effH, view->space, pickPose, pickW, pickH);
         pushLayer(ctx, layers, &layers->picker);
 
         if (ctx->outlineReady) {
             float cellW = pickW / (float)PICKER_COLS;
-            float cellH = pickH * (float)PICKER_CELL_PX / (float)PICKER_TEX_H;
+            float cellH = pickH * (float)PICKER_CELL_PX / (float)effH;
             // Hover rings the cell, the choice sits inside it, so both
             // read at once when the ray is over what is already selected
             int marks[2] = { ctx->pickerHover, ctx->pickerChoice };
@@ -1728,7 +1731,7 @@ static void addPickerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* laye
                 // Down the texture past this band's header to the middle
                 // of its row of cells
                 float centreV = (row * PICKER_BAND_PX + PICKER_HEADER_PX
-                                 + PICKER_CELL_PX * 0.5f) / (float)PICKER_TEX_H;
+                                 + PICKER_CELL_PX * 0.5f) / (float)effH;
                 Vec3 local;
                 local.x = ((col + 0.5f) / PICKER_COLS - 0.5f) * pickW;
                 local.y = (0.5f - centreV) * pickH;
@@ -1739,6 +1742,25 @@ static void addPickerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* laye
                           XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                           ctx->outlineSwapchain, OUTLINE_TEX, OUTLINE_TEX, view->space,
                           poseOffset(pickPose, local), cellW * scales[m], cellH * scales[m]);
+                pushLayer(ctx, layers, mark);
+            }
+
+            // Highlight ring on the passthrough-window footer pill when hovered
+            if (ctx->alphaBlendSupported && ctx->ptWinPickerHover >= 0 && ctx->pickerHover < 0) {
+                float u0 = ctx->ptWinPickerHover == 0 ? PICKER_PT_TOGGLE_L : PICKER_PT_EDIT_L;
+                float u1 = ctx->ptWinPickerHover == 0 ? PICKER_PT_TOGGLE_R : PICKER_PT_EDIT_R;
+                float centreV = ((float)PICKER_BASE_TEX_H + (float)PICKER_FOOTER_PX * 0.5f)
+                        / (float)effH;
+                Vec3 local;
+                local.x = (0.5f * (u0 + u1) - 0.5f) * pickW;
+                local.y = (0.5f - centreV) * pickH;
+                local.z = 0.004f;
+                XrCompositionLayerQuad* mark = &layers->outline[0];
+                quadLayer(mark, fadeNext(ctx, layers, FADE_PICKER, 0, level),
+                          XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                          ctx->outlineSwapchain, OUTLINE_TEX, OUTLINE_TEX, view->space,
+                          poseOffset(pickPose, local), (u1 - u0) * pickW,
+                          ((float)(PICKER_FOOTER_PX - 14) / (float)effH) * pickH);
                 pushLayer(ctx, layers, mark);
             }
         }

@@ -2318,6 +2318,8 @@ typedef struct XrCtx {
     int ptWinHapticOut;
     int ptWinPickerActionOut;
     int ptWinPickerHover;
+    int ptWinBPrev;
+    int ptWinEditHandActive;
     int roomRenderedThisFrame;
     int roomBackdropHasAlpha;
     GLuint ptWinCutProgram;
