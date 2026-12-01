@@ -26,7 +26,20 @@
 
 // Same 100 ms recentre hold xr_session.c uses for head aim when changeTime
 // arrives as 0 or ahead of when the runtime actually moves LOCAL space.
-#define PT_WIN_RECENTRE_HOLD_NS     100000000LL
+#define PT_WIN_RECENTRE_HOLD_NS              100000000LL
+
+// L2: STAGE-in-LOCAL change thresholds (1 mm and 0.1 deg) so sub-millimetre
+// tracking jitter never bumps ptWinStateGen.
+#define PT_WIN_STAGE_CHANGE_POS_M            0.001f
+#define PT_WIN_STAGE_CHANGE_YAW_RAD          (0.1f * 0.017453292519943295f)
+
+// M-a: In 3D cinema room mode with the cutout active and no new video frame
+// (paused or low fps), trigger an extra room+cutout pass when the head moves
+// more than ~1 cm or rotates more than ~0.5 deg since the last room render,
+// capped at 30 Hz.
+#define PT_WIN_ROOM_PARALLAX_POS_M           0.01f
+#define PT_WIN_ROOM_PARALLAX_ANGLE_RAD       (0.5f * 0.017453292519943295f)
+#define PT_WIN_ROOM_PARALLAX_MIN_INTERVAL_NS 33333333LL
 
 // Minimum drag distance on the desk plane to treat press-drag-release as a
 // single-stroke rectangle rather than the first corner of a two-click flow.
@@ -83,11 +96,12 @@ typedef struct {
     XrPosef oldStageInLocal;
 } PtWinRecentreClock;
 
-// Post-commit button swallow latches so B, grip, and trigger held at edit
-// commit/cancel never close the palette, arm exit, start screen adjust, or
-// trigger play/pause until released.
+// Post-commit button swallow latches so B, left Y, grip, and trigger held at
+// edit commit/cancel never close the palette, toggle danmaku, arm exit, start
+// screen adjust, or trigger play/pause until released (B3, L5).
 typedef struct {
     int swallowB;
+    int swallowY;
     int swallowGrip;
     int swallowTrigger;
 } PtWinSwallowState;
@@ -182,20 +196,40 @@ int ptWinShouldRequestAlphaBlend(int alphaBlendSupported,
                                  int ptWinWantsAlpha,
                                  int cutoutLayerSubmitted);
 
-// --- STAGE <-> LOCAL conversion & pose predicates (B1 / M2) ---
+// --- STAGE <-> LOCAL conversion, preservation & pose predicates (B1 / M2 / L1 / L2) ---
 
 void ptWinStageToLocal(const PtWinRect* stageRect, XrPosef stageInLocal, PtWinRect* outLocal);
 void ptWinLocalToStage(const PtWinRect* localRect, XrPosef stageInLocal, PtWinRect* outStage);
+// Updates canonical persisted storage from a live LOCAL rect while strictly
+// preserving any previously saved STAGE region when STAGE is unavailable in
+// this session (L1). Returns 1 if liveLocal is a session-only temporary LOCAL
+// override (canonical STAGE kept intact, *outShouldPersist = 0), or 0 otherwise.
+int ptWinSyncCanonicalAfterLocalChange(PtWinRect* canonical,
+                                       const PtWinRect* liveLocal,
+                                       int stageValid,
+                                       XrPosef stageInLocal,
+                                       int* outShouldPersist);
 int ptWinRectPoseDiffers(const PtWinRect* a, const PtWinRect* b, float posEpsM, float yawEpsRad);
 int ptWinPoseIsNearIdentity(XrPosef pose, float posEpsM, float angleEpsRad);
 
-// --- Post-commit button swallow (B3) ---
+// --- Paused / low-fps cinema room parallax refresh gate (M-a) ---
+
+// Returns 1 iff 3D room mode with an active cutout should run an extra room+cut
+// pass because no new video frame rendered this display frame, at least 33.3 ms
+// (30 Hz cap) have elapsed since lastRenderNs, and the head pose moved > 1 cm
+// or rotated > 0.5 deg since lastHead.
+int ptWinRoomNeedsParallaxRefresh(int roomRenderedThisFrame,
+                                  int hasLastHead, XrPosef lastHead,
+                                  int curHeadValid, XrPosef curHead,
+                                  int64_t lastRenderNs, int64_t nowNs);
+
+// --- Post-commit button swallow (B3 / L5) ---
 
 void ptWinSwallowReset(PtWinSwallowState* sw);
-void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB);
+void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB, int rawY);
 int ptWinSwallowStep(PtWinSwallowState* sw,
-                     int rawTrigger, int rawGrip, int rawB,
-                     int* outTrigger, int* outGrip, int* outB);
+                     int rawTrigger, int rawGrip, int rawB, int rawY,
+                     int* outTrigger, int* outGrip, int* outB, int* outY);
 
 // --- Ray intersection & two-corner / resize placement ---
 

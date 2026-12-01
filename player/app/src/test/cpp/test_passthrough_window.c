@@ -553,10 +553,10 @@ static void test_linear_light_srgb_feather_l1(void) {
     }
 }
 
-static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
-    // Verify holding B, trigger, or grip across edit commit and releasing them
-    // afterwards NEVER closes the palette, arms double-B exit, fires play/pause,
-    // or starts screen adjust / sphere drag.
+static void test_post_commit_swallow_and_screen_ctrl_b3_l5(void) {
+    // Verify holding B, left Y, trigger, or grip across edit commit and
+    // releasing them afterwards NEVER closes the palette, toggles danmaku,
+    // arms double-B exit, fires play/pause, or starts screen adjust / sphere drag.
     ScreenInputState sc;
     screenInputInit(&sc);
     PtWinSwallowState sw;
@@ -577,12 +577,12 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     ScreenInputResult out;
 
     // 1. B pressed to commit edit: latch B and sync screenCtrl.
-    ptWinSwallowLatch(&sw, 0, 0, 1);
-    screenCtrlSyncButtons(&sc, 0, 0, 1);
+    ptWinSwallowLatch(&sw, 0, 0, 1, 0);
+    screenCtrlSyncButtons(&sc, 0, 0, 1, 0);
 
     // Next frame: B is STILL held down -> swallowed, no palette close or exit prompt.
-    int mTrig = 0, mGrip = 0, mB = 0;
-    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, &mTrig, &mGrip, &mB) == 1);
+    int mTrig = 0, mGrip = 0, mB = 0, mY = 0;
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, 0, &mTrig, &mGrip, &mB, &mY) == 1);
     CHECK(mB == 0);
     f.nowNs = 100000000LL;
     f.btnB = mB;
@@ -590,7 +590,7 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     CHECK(out.bAction == SCREEN_B_NONE);
 
     // Release B -> swallow clears cleanly, still no B action.
-    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 0, &mTrig, &mGrip, &mB, &mY) == 0);
     CHECK(mB == 0);
     f.nowNs += 14000000LL;
     f.btnB = mB;
@@ -598,7 +598,7 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     CHECK(out.bAction == SCREEN_B_NONE);
 
     // Fresh B press after release -> closes palette normally!
-    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, &mTrig, &mGrip, &mB) == 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 1, 0, &mTrig, &mGrip, &mB, &mY) == 0);
     CHECK(mB == 1);
     f.nowNs += 14000000LL;
     f.btnB = mB;
@@ -610,11 +610,51 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     f.btnB = 0;
     screenInputStep(&sc, &f, &out);
 
-    // 2. Trigger held across corner-2 commit + stick deflected: must NOT start adjust
+    // 2. Left Y pressed to commit edit (L5): latch Y and sync screenCtrl prevY.
+    ptWinSwallowLatch(&sw, 0, 0, 0, 1);
+    screenCtrlSyncButtons(&sc, 0, 0, 0, 1);
+
+    // Next frame: Y still held -> swallowed, must NOT toggle danmaku.
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 1, &mTrig, &mGrip, &mB, &mY) == 1);
+    CHECK(mY == 0);
+    f.nowNs += 14000000LL;
+    f.btnY = mY;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.yToggleDanmaku == 0);
+
+    // Even a direct unmasked raw Y=1 frame right after screenCtrlSyncButtons fires nothing.
+    screenCtrlSyncButtons(&sc, 0, 0, 0, 1);
+    f.nowNs += 14000000LL;
+    f.btnY = 1;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.yToggleDanmaku == 0);
+
+    // Release Y -> swallow clears cleanly, still no danmaku toggle.
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 0, &mTrig, &mGrip, &mB, &mY) == 0);
+    CHECK(mY == 0);
+    f.nowNs += 14000000LL;
+    f.btnY = 0;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.yToggleDanmaku == 0);
+
+    // Fresh left Y press after release -> toggles danmaku normally!
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 1, &mTrig, &mGrip, &mB, &mY) == 0);
+    CHECK(mY == 1);
+    f.nowNs += 14000000LL;
+    f.btnY = mY;
+    screenInputStep(&sc, &f, &out);
+    CHECK(out.yToggleDanmaku == 1);
+
+    // Release Y before next test
+    f.nowNs += 14000000LL;
+    f.btnY = 0;
+    screenInputStep(&sc, &f, &out);
+
+    // 3. Trigger held across corner-2 commit + stick deflected: must NOT start adjust
     // and releasing trigger must NOT fire play/pause!
-    ptWinSwallowLatch(&sw, 1, 0, 0);
-    screenCtrlSyncButtons(&sc, 1, 0, 0);
-    CHECK(ptWinSwallowStep(&sw, 1, 0, 0, &mTrig, &mGrip, &mB) == 1);
+    ptWinSwallowLatch(&sw, 1, 0, 0, 0);
+    screenCtrlSyncButtons(&sc, 1, 0, 0, 0);
+    CHECK(ptWinSwallowStep(&sw, 1, 0, 0, 0, &mTrig, &mGrip, &mB, &mY) == 1);
     CHECK(mTrig == 0);
     f.nowNs += 14000000LL;
     f.triggerDown = mTrig;
@@ -624,36 +664,40 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     CHECK(out.playPause == 0);
 
     // Also test direct raw-button call right after screenCtrlSyncButtons (even without mask):
-    screenCtrlSyncButtons(&sc, 1, 1, 1);
+    screenCtrlSyncButtons(&sc, 1, 1, 1, 1);
     f.nowNs += 14000000LL;
     f.triggerDown = 1;
     f.gripDown = 1;
     f.btnB = 1;
+    f.btnY = 1;
     f.rStickX = 0.9f;
     screenInputStep(&sc, &f, &out);
     CHECK(out.bAction == SCREEN_B_NONE);
+    CHECK(out.yToggleDanmaku == 0);
     CHECK(out.adjustActive == 0);
     CHECK(out.sphereDragActive == 0);
     CHECK(out.playPause == 0);
-    // Releasing all three on the next frame fires NOTHING:
+    // Releasing all four on the next frame fires NOTHING:
     f.nowNs += 14000000LL;
     f.triggerDown = 0;
     f.gripDown = 0;
     f.btnB = 0;
+    f.btnY = 0;
     f.rStickX = 0.0f;
     screenInputStep(&sc, &f, &out);
     CHECK(out.bAction == SCREEN_B_NONE);
+    CHECK(out.yToggleDanmaku == 0);
     CHECK(out.adjustActive == 0);
     CHECK(out.sphereDragActive == 0);
     CHECK(out.playPause == 0);
 
     // Release trigger swallow latch cleanly
-    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 0, &mTrig, &mGrip, &mB, &mY) == 0);
 
-    // 3. Grip held across commit: swallowed until release, no sphere drag / adjust.
-    ptWinSwallowLatch(&sw, 0, 1, 0);
-    screenCtrlSyncButtons(&sc, 0, 1, 0);
-    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, &mTrig, &mGrip, &mB) == 1);
+    // 4. Grip held across commit: swallowed until release, no sphere drag / adjust.
+    ptWinSwallowLatch(&sw, 0, 1, 0, 0);
+    screenCtrlSyncButtons(&sc, 0, 1, 0, 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, 0, &mTrig, &mGrip, &mB, &mY) == 1);
     CHECK(mGrip == 0);
     f.nowNs += 14000000LL;
     f.gripDown = mGrip;
@@ -662,18 +706,180 @@ static void test_post_commit_swallow_and_screen_ctrl_b3(void) {
     CHECK(out.sphereDragActive == 0);
     CHECK(out.adjustActive == 0);
     // Release grip -> swallow clears
-    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 0, 0, 0, &mTrig, &mGrip, &mB, &mY) == 0);
     f.nowNs += 14000000LL;
     f.gripDown = 0;
     f.rStickY = 0.0f;
     screenInputStep(&sc, &f, &out);
     // Fresh grip press -> starts sphere drag normally
-    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, &mTrig, &mGrip, &mB) == 0);
+    CHECK(ptWinSwallowStep(&sw, 0, 1, 0, 0, &mTrig, &mGrip, &mB, &mY) == 0);
     CHECK(mGrip == 1);
     f.nowNs += 14000000LL;
     f.gripDown = mGrip;
     screenInputStep(&sc, &f, &out);
     CHECK(out.sphereDragActive == 1);
+}
+
+static void test_room_parallax_refresh_m_a(void) {
+    XrPosef lastHead = makePose(0.0f, 1.50f, 0.0f, 0.0f, 0.0f);
+    int64_t t0 = 1000000000LL;
+    int64_t tAfter30Hz = t0 + PT_WIN_ROOM_PARALLAX_MIN_INTERVAL_NS;
+    int64_t tBefore30Hz = t0 + PT_WIN_ROOM_PARALLAX_MIN_INTERVAL_NS - 1000000LL;
+
+    // 1. Video already rendered room this frame -> never refresh even on huge head jump.
+    XrPosef bigMove = makePose(0.20f, 1.50f, 0.0f, 0.50f, 0.0f);
+    CHECK(ptWinRoomNeedsParallaxRefresh(1, 1, lastHead, 1, bigMove, t0, tAfter30Hz) == 0);
+
+    // 2. Invalid current head pose -> no refresh.
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 0, bigMove, t0, tAfter30Hz) == 0);
+
+    // 3. First pose capture (hasLastHead == 0) after 30 Hz interval -> refresh.
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 0, lastHead, 1, lastHead, t0, tAfter30Hz) == 1);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 0, lastHead, 1, lastHead, t0, tBefore30Hz) == 0);
+
+    // 4. Still head or motion below thresholds (< 1 cm and < 0.5 deg) -> no refresh.
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, lastHead, t0, tAfter30Hz) == 0);
+    XrPosef subMove = makePose(0.008f, 1.50f, 0.0f, 0.3f * (float)M_PI / 180.0f, 0.0f);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, subMove, t0, tAfter30Hz) == 0);
+
+    // 5. Antipodal quaternion (-q) represents identical orientation -> no false refresh.
+    XrPosef flippedQ = lastHead;
+    flippedQ.orientation.x = -flippedQ.orientation.x;
+    flippedQ.orientation.y = -flippedQ.orientation.y;
+    flippedQ.orientation.z = -flippedQ.orientation.z;
+    flippedQ.orientation.w = -flippedQ.orientation.w;
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, flippedQ, t0, tAfter30Hz) == 0);
+
+    // 6. Translation > 1 cm -> refreshes at/after 30 Hz cap, blocked before 30 Hz cap.
+    XrPosef posOver = makePose(0.012f, 1.50f, 0.0f, 0.0f, 0.0f);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, posOver, t0, tBefore30Hz) == 0);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, posOver, t0, tAfter30Hz) == 1);
+
+    // 7. Rotation > 0.5 deg (yaw or pitch) -> refreshes at/after 30 Hz cap, blocked before.
+    XrPosef yawOver = makePose(0.0f, 1.50f, 0.0f, 0.6f * (float)M_PI / 180.0f, 0.0f);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, yawOver, t0, tBefore30Hz) == 0);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, yawOver, t0, tAfter30Hz) == 1);
+    XrPosef pitchOver = makePose(0.0f, 1.50f, 0.0f, 0.0f, 0.6f * (float)M_PI / 180.0f);
+    CHECK(ptWinRoomNeedsParallaxRefresh(0, 1, lastHead, 1, pitchOver, t0, tAfter30Hz) == 1);
+}
+
+static void test_stage_preserved_when_stage_unavailable_l1(void) {
+    XrPosef stageInLocal = makePose(-0.40f, -1.18f, 0.60f, -0.35f, 0.0f);
+    XrPosef head = makePose(0.0f, 1.0f, 0.0f, 0.2f, 0.0f);
+
+    // Saved persisted STAGE rect from a prior session.
+    PtWinRect savedStage;
+    ptWinInitDefault(&savedStage);
+    savedStage.enabled = 1;
+    savedStage.hasRegion = 1;
+    savedStage.frameKind = PT_WIN_FRAME_STAGE;
+    savedStage.center = (Vec3){ 0.42f, 0.74f, -0.88f };
+    savedStage.width = 0.68f;
+    savedStage.depth = 0.34f;
+    savedStage.yaw = 0.55f;
+
+    // Session starts with STAGE unavailable: canonical holds savedStage, liveLocal has no region.
+    PtWinRect canonical = savedStage;
+    PtWinRect liveLocal = savedStage;
+    liveLocal.frameKind = PT_WIN_FRAME_LOCAL;
+    liveLocal.hasRegion = 0;
+
+    // 1. User taps 「重新划定」 while STAGE is unavailable -> seeds temporary LOCAL rect.
+    PtWinEditState edit;
+    ptWinEditInit(&edit);
+    ptWinEditBegin(&edit, &liveLocal, 1, head);
+    CHECK(liveLocal.hasRegion == 1);
+
+    int shouldPersist = -1;
+    int tempLocal = ptWinSyncCanonicalAfterLocalChange(&canonical, &liveLocal,
+                                                       0, stageInLocal, &shouldPersist);
+    CHECK(tempLocal == 1);
+    CHECK(shouldPersist == 0);
+    // Saved STAGE canonical rect MUST remain byte-for-byte intact!
+    CHECK(canonical.frameKind == PT_WIN_FRAME_STAGE);
+    CHECK(ptWinRectPoseDiffers(&canonical, &savedStage, 1e-6f, 1e-6f) == 0);
+
+    // 2. User cancels edit -> restores liveLocal.hasRegion == 0, saved STAGE STILL intact!
+    ptWinEditStop(&edit, &liveLocal, 0);
+    CHECK(liveLocal.hasRegion == 0);
+    shouldPersist = -1;
+    tempLocal = ptWinSyncCanonicalAfterLocalChange(&canonical, &liveLocal,
+                                                   0, stageInLocal, &shouldPersist);
+    CHECK(tempLocal == 0);
+    CHECK(shouldPersist == 0);
+    CHECK(canonical.frameKind == PT_WIN_FRAME_STAGE);
+    CHECK(ptWinRectPoseDiffers(&canonical, &savedStage, 1e-6f, 1e-6f) == 0);
+
+    // 3. User re-delineates and commits a temporary LOCAL rect -> active for this session only,
+    //    never persists over saved STAGE!
+    ptWinEditBegin(&edit, &liveLocal, 1, head);
+    liveLocal.center = (Vec3){ 0.05f, -0.35f, -0.50f };
+    liveLocal.width = 0.52f;
+    liveLocal.depth = 0.26f;
+    ptWinEditStop(&edit, &liveLocal, 1);
+    shouldPersist = -1;
+    tempLocal = ptWinSyncCanonicalAfterLocalChange(&canonical, &liveLocal,
+                                                   0, stageInLocal, &shouldPersist);
+    CHECK(tempLocal == 1);
+    CHECK(shouldPersist == 0);
+    CHECK(canonical.frameKind == PT_WIN_FRAME_STAGE);
+    CHECK(ptWinRectPoseDiffers(&canonical, &savedStage, 1e-6f, 1e-6f) == 0);
+
+    // 4. When STAGE IS available, edits DO update canonical STAGE and set shouldPersist == 1.
+    shouldPersist = -1;
+    tempLocal = ptWinSyncCanonicalAfterLocalChange(&canonical, &liveLocal,
+                                                   1, stageInLocal, &shouldPersist);
+    CHECK(tempLocal == 0);
+    CHECK(shouldPersist == 1);
+    CHECK(canonical.frameKind == PT_WIN_FRAME_STAGE);
+    CHECK(ptWinRectPoseDiffers(&canonical, &savedStage, 1e-3f, 1e-3f) == 1);
+
+    // 5. When canonical was LOCAL (not STAGE) and STAGE is unavailable, edits persist in LOCAL.
+    PtWinRect localCanon;
+    ptWinInitDefault(&localCanon);
+    localCanon.frameKind = PT_WIN_FRAME_LOCAL;
+    shouldPersist = -1;
+    tempLocal = ptWinSyncCanonicalAfterLocalChange(&localCanon, &liveLocal,
+                                                   0, stageInLocal, &shouldPersist);
+    CHECK(tempLocal == 0);
+    CHECK(shouldPersist == 1);
+    CHECK(localCanon.frameKind == PT_WIN_FRAME_LOCAL);
+    CHECK(ptWinRectPoseDiffers(&localCanon, &liveLocal, 1e-6f, 1e-6f) == 0);
+}
+
+static void test_stage_in_local_jitter_threshold_l2(void) {
+    PtWinRect base;
+    ptWinInitDefault(&base);
+    base.enabled = 1;
+    base.hasRegion = 1;
+    base.center = (Vec3){ 0.10f, -0.35f, -0.45f };
+    base.width = 0.60f;
+    base.depth = 0.30f;
+    base.yaw = 0.25f;
+
+    // Sub-1 mm position jitter and sub-0.1 deg yaw jitter MUST NOT count as changed.
+    PtWinRect jitter = base;
+    jitter.center.x += 0.0007f; // 0.7 mm < 1 mm
+    jitter.center.y -= 0.0005f;
+    jitter.center.z += 0.0008f;
+    jitter.yaw += 0.06f * (float)M_PI / 180.0f; // 0.06 deg < 0.1 deg
+    CHECK(ptWinRectPoseDiffers(&jitter, &base,
+                               PT_WIN_STAGE_CHANGE_POS_M,
+                               PT_WIN_STAGE_CHANGE_YAW_RAD) == 0);
+
+    // Exceeding 1 mm position change MUST trigger update.
+    PtWinRect posMove = base;
+    posMove.center.x += 0.0015f; // 1.5 mm > 1 mm
+    CHECK(ptWinRectPoseDiffers(&posMove, &base,
+                               PT_WIN_STAGE_CHANGE_POS_M,
+                               PT_WIN_STAGE_CHANGE_YAW_RAD) == 1);
+
+    // Exceeding 0.1 deg yaw change MUST trigger update.
+    PtWinRect yawMove = base;
+    yawMove.yaw += 0.15f * (float)M_PI / 180.0f; // 0.15 deg > 0.1 deg
+    CHECK(ptWinRectPoseDiffers(&yawMove, &base,
+                               PT_WIN_STAGE_CHANGE_POS_M,
+                               PT_WIN_STAGE_CHANGE_YAW_RAD) == 1);
 }
 
 static void test_edit_cancel_restores_start_rect_l3(void) {
@@ -739,7 +945,10 @@ int main(void) {
     test_stage_canonical_storage_and_reboot_persistence();
     test_alpha_blend_decision_b2();
     test_linear_light_srgb_feather_l1();
-    test_post_commit_swallow_and_screen_ctrl_b3();
+    test_post_commit_swallow_and_screen_ctrl_b3_l5();
+    test_room_parallax_refresh_m_a();
+    test_stage_preserved_when_stage_unavailable_l1();
+    test_stage_in_local_jitter_threshold_l2();
     test_edit_cancel_restores_start_rect_l3();
     return checksDone("passthrough_window");
 }

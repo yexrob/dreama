@@ -260,6 +260,73 @@ void ptWinLocalToStage(const PtWinRect* localRect, XrPosef stageInLocal, PtWinRe
     *outStage = res;
 }
 
+int ptWinSyncCanonicalAfterLocalChange(PtWinRect* canonical,
+                                       const PtWinRect* liveLocal,
+                                       int stageValid,
+                                       XrPosef stageInLocal,
+                                       int* outShouldPersist) {
+    if (outShouldPersist != NULL) {
+        *outShouldPersist = 0;
+    }
+    if (canonical == NULL || liveLocal == NULL) {
+        return 0;
+    }
+    // L1: When a saved STAGE region exists but STAGE is unavailable in this
+    // session, never overwrite or lose canonical STAGE. Keep working in a
+    // session-only temporary LOCAL rect without persisting over saved STAGE.
+    if (!stageValid && canonical->hasRegion && canonical->frameKind == PT_WIN_FRAME_STAGE) {
+        if (outShouldPersist != NULL) {
+            *outShouldPersist = 0;
+        }
+        return liveLocal->hasRegion ? 1 : 0;
+    }
+    if (stageValid && liveLocal->hasRegion) {
+        ptWinLocalToStage(liveLocal, stageInLocal, canonical);
+    } else {
+        *canonical = *liveLocal;
+        canonical->frameKind = PT_WIN_FRAME_LOCAL;
+    }
+    if (outShouldPersist != NULL) {
+        *outShouldPersist = 1;
+    }
+    return 0;
+}
+
+int ptWinRoomNeedsParallaxRefresh(int roomRenderedThisFrame,
+                                  int hasLastHead, XrPosef lastHead,
+                                  int curHeadValid, XrPosef curHead,
+                                  int64_t lastRenderNs, int64_t nowNs) {
+    if (roomRenderedThisFrame || !curHeadValid) {
+        return 0;
+    }
+    if (lastRenderNs > 0 && nowNs >= lastRenderNs
+            && (nowNs - lastRenderNs) < PT_WIN_ROOM_PARALLAX_MIN_INTERVAL_NS) {
+        return 0;
+    }
+    if (!hasLastHead) {
+        return 1;
+    }
+    float dx = curHead.position.x - lastHead.position.x;
+    float dy = curHead.position.y - lastHead.position.y;
+    float dz = curHead.position.z - lastHead.position.z;
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (isfinite(dist) && dist > PT_WIN_ROOM_PARALLAX_POS_M) {
+        return 1;
+    }
+    XrQuaternionf qLast = quatNorm(lastHead.orientation);
+    XrQuaternionf qCur = quatNorm(curHead.orientation);
+    float dot = fabsf(qLast.x * qCur.x + qLast.y * qCur.y
+                      + qLast.z * qCur.z + qLast.w * qCur.w);
+    if (dot > 1.0f) {
+        dot = 1.0f;
+    }
+    float angle = 2.0f * acosf(dot);
+    if (isfinite(angle) && angle > PT_WIN_ROOM_PARALLAX_ANGLE_RAD) {
+        return 1;
+    }
+    return 0;
+}
+
 int ptWinRectPoseDiffers(const PtWinRect* a, const PtWinRect* b, float posEpsM, float yawEpsRad) {
     if (a == NULL || b == NULL) {
         return a != b ? 1 : 0;
@@ -301,21 +368,23 @@ void ptWinSwallowReset(PtWinSwallowState* sw) {
     memset(sw, 0, sizeof(*sw));
 }
 
-void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB) {
+void ptWinSwallowLatch(PtWinSwallowState* sw, int rawTrigger, int rawGrip, int rawB, int rawY) {
     if (sw == NULL) {
         return;
     }
     if (rawTrigger) sw->swallowTrigger = 1;
     if (rawGrip) sw->swallowGrip = 1;
     if (rawB) sw->swallowB = 1;
+    if (rawY) sw->swallowY = 1;
 }
 
 int ptWinSwallowStep(PtWinSwallowState* sw,
-                     int rawTrigger, int rawGrip, int rawB,
-                     int* outTrigger, int* outGrip, int* outB) {
+                     int rawTrigger, int rawGrip, int rawB, int rawY,
+                     int* outTrigger, int* outGrip, int* outB, int* outY) {
     int t = rawTrigger ? 1 : 0;
     int g = rawGrip ? 1 : 0;
     int b = rawB ? 1 : 0;
+    int y = rawY ? 1 : 0;
     int active = 0;
     if (sw != NULL) {
         if (sw->swallowTrigger) {
@@ -342,10 +411,19 @@ int ptWinSwallowStep(PtWinSwallowState* sw,
             }
             b = 0;
         }
+        if (sw->swallowY) {
+            if (!y) {
+                sw->swallowY = 0;
+            } else {
+                active = 1;
+            }
+            y = 0;
+        }
     }
     if (outTrigger != NULL) *outTrigger = t;
     if (outGrip != NULL) *outGrip = g;
     if (outB != NULL) *outB = b;
+    if (outY != NULL) *outY = y;
     return active;
 }
 
