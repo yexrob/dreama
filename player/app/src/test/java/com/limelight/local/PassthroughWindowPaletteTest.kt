@@ -147,6 +147,34 @@ class PassthroughWindowPaletteTest {
     }
 
     @Test
+    fun toggleOffMidEditRequestsCommitAndCancelSyncRestoresPreEditState() {
+        val c = PaletteController(alphaBlendSupported = true)
+        c.selectTab(screen)
+        frame(c, ptLinkX, footerY, click = 1)
+
+        // Start editing from empty region
+        val onRes = frame(c, onChipX, row0Y, click = 1)
+        assertEquals(XrShared.PT_WIN_EDIT_CMD_BEGIN, onRes.ptWindowEditCommand)
+        assertTrue(c.ptWindowEnabled)
+        assertTrue(c.ptWindowEditing)
+
+        // Turning toggle OFF mid-edit must emit BOTH ptWindowToggleChanged AND
+        // PT_WIN_EDIT_CMD_COMMIT so the activity commits live native geometry (L3).
+        val offMidEdit = frame(c, offChipX, row0Y, click = 1)
+        assertTrue(offMidEdit.changed)
+        assertTrue(offMidEdit.ptWindowToggleChanged)
+        assertEquals(XrShared.PT_WIN_EDIT_CMD_COMMIT, offMidEdit.ptWindowEditCommand)
+        assertFalse(c.ptWindowEnabled)
+        assertFalse(c.ptWindowEditing)
+
+        // Simulate native cancel sync restoring pre-edit empty state cleanly
+        c.syncPassthroughWindow(enabled = false, hasRegion = false, editing = false)
+        assertFalse(c.ptWindowEnabled)
+        assertFalse(c.ptWindowHasRegion)
+        assertFalse(c.ptWindowEditing)
+    }
+
+    @Test
     fun stringsMatchShippedResources() {
         val d = PaletteStrings()
         assertEquals(d.rowPtWindow, XmlStringLookup.get(R.string.vr_palette_row_pt_window))

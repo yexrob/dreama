@@ -150,4 +150,47 @@ class PassthroughWindowStoreTest {
         assertEquals((-0.5 * PI).toFloat(), out.yawRad, 1e-3f)
         assertEquals(PassthroughWindowConfig.FRAME_LOCAL, out.referenceFrame)
     }
+
+    @Test
+    fun stageReferenceFramePersistsAndUpgradesLegacyLocalForAllSessionKinds() {
+        val store = MapPrefsStore()
+        for (kind in intArrayOf(
+            XrShared.SESSION_KIND_LOCAL_FILE,
+            XrShared.SESSION_KIND_DREAMA_HOST,
+            XrShared.SESSION_KIND_MOONLIGHT,
+        )) {
+            // Legacy LOCAL save
+            val legacy = PassthroughWindowConfig(
+                enabled = true,
+                hasRegion = true,
+                centerX = 0.05f,
+                centerY = -0.35f,
+                centerZ = -0.45f,
+                width = 0.60f,
+                depth = 0.30f,
+                yawRad = 0.10f,
+                referenceFrame = PassthroughWindowConfig.FRAME_LOCAL,
+            )
+            PassthroughWindowStore.save(store, kind, legacy)
+            assertEquals(PassthroughWindowConfig.FRAME_LOCAL, PassthroughWindowStore.read(store, kind).referenceFrame)
+
+            // Promoted STAGE save survives reload across recentres & reboots
+            val promoted = legacy.copy(
+                centerX = -0.35f,
+                centerY = 0.72f,
+                centerZ = 0.28f,
+                yawRad = -0.45f,
+                referenceFrame = PassthroughWindowConfig.FRAME_STAGE,
+            )
+            PassthroughWindowStore.save(store, kind, promoted)
+            val reloaded = PassthroughWindowStore.read(store, kind)
+            assertTrue(reloaded.enabled)
+            assertTrue(reloaded.hasRegion)
+            assertEquals(PassthroughWindowConfig.FRAME_STAGE, reloaded.referenceFrame)
+            assertEquals(-0.35f, reloaded.centerX, 2e-4f)
+            assertEquals(0.72f, reloaded.centerY, 2e-4f)
+            assertEquals(0.28f, reloaded.centerZ, 2e-4f)
+            assertEquals(-0.45f, reloaded.yawRad, 5e-4f)
+        }
+    }
 }

@@ -946,10 +946,16 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             ptWindowConfigOnWorker = ptCfg
             ctrl.syncPassthroughWindow(ptCfg.enabled, ptCfg.hasRegion, false)
             if (r.isAlphaBlendSupported) {
+                val frameKind = if (ptCfg.referenceFrame == PassthroughWindowConfig.FRAME_STAGE) {
+                    XrShared.PT_WIN_FRAME_STAGE
+                } else {
+                    XrShared.PT_WIN_FRAME_LOCAL
+                }
                 r.setPassthroughWindow(
                     ptCfg.enabled, ptCfg.hasRegion,
                     ptCfg.centerX, ptCfg.centerY, ptCfg.centerZ,
                     ptCfg.width, ptCfg.depth, ptCfg.yawRad,
+                    frameKind,
                 )
             }
             if (depthModelUnavailableUi) {
@@ -1027,20 +1033,29 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             r.setLocalEnvironment(snap.envCell(), snap.passthroughDim)
         }
         if (res.ptWindowToggleChanged || res.ptWindowEditCommand != XrShared.PT_WIN_EDIT_CMD_NONE) {
-            val next = ptWindowConfigOnWorker.copy(enabled = p.ptWindowEnabled)
-            ptWindowConfigOnWorker = next
-            if (res.ptWindowToggleChanged) {
-                r.setPassthroughWindow(
-                    next.enabled, next.hasRegion,
-                    next.centerX, next.centerY, next.centerZ,
-                    next.width, next.depth, next.yawRad,
-                )
-                DreamaHostPaletteStore.savePassthroughWindow(prefsStore, next)
-            }
-            when (res.ptWindowEditCommand) {
-                XrShared.PT_WIN_EDIT_CMD_BEGIN -> r.beginPassthroughWindowEdit()
-                XrShared.PT_WIN_EDIT_CMD_COMMIT -> r.commitPassthroughWindowEdit()
-                XrShared.PT_WIN_EDIT_CMD_CANCEL -> r.cancelPassthroughWindowEdit()
+            val editCmd = res.ptWindowEditCommand
+            val wantOn = p.ptWindowEnabled
+            if (editCmd == XrShared.PT_WIN_EDIT_CMD_BEGIN) {
+                // First enable or 「重新划定」: let native snapshot pre-edit startRect before
+                // enabling/seeding so cancel restores the exact starting state (L3).
+                r.beginPassthroughWindowEdit()
+            } else if (res.ptWindowToggleChanged && !wantOn
+                && editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT
+            ) {
+                // L3: Toggle OFF mid-edit commits the live native edited rect without
+                // overwriting it with stale ptWindowConfigOnWorker; native sends dirty=true.
+                r.setPassthroughWindowEnabled(false)
+            } else {
+                if (res.ptWindowToggleChanged) {
+                    r.setPassthroughWindowEnabled(wantOn)
+                    val next = ptWindowConfigOnWorker.copy(enabled = wantOn)
+                    ptWindowConfigOnWorker = next
+                    DreamaHostPaletteStore.savePassthroughWindow(prefsStore, next)
+                }
+                when (editCmd) {
+                    XrShared.PT_WIN_EDIT_CMD_COMMIT -> r.commitPassthroughWindowEdit()
+                    XrShared.PT_WIN_EDIT_CMD_CANCEL -> r.cancelPassthroughWindowEdit()
+                }
             }
         }
         if (res.pictureChanged) {
@@ -1404,11 +1419,17 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         width: Float,
         depth: Float,
         yawRad: Float,
+        frameKind: Int,
         dirty: Boolean,
         commitToast: Boolean,
     ) {
         if (commitToast) {
             renderer?.showNotice(getString(R.string.vr_palette_pt_window_committed_toast), null)
+        }
+        val refFrame = if (frameKind == XrShared.PT_WIN_FRAME_STAGE) {
+            PassthroughWindowConfig.FRAME_STAGE
+        } else {
+            PassthroughWindowConfig.FRAME_LOCAL
         }
         postToPaletteWorker {
             val cfg = PassthroughWindowConfig(
@@ -1420,7 +1441,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 width = width,
                 depth = depth,
                 yawRad = yawRad,
-                referenceFrame = PassthroughWindowConfig.FRAME_LOCAL,
+                referenceFrame = refFrame,
             )
             ptWindowConfigOnWorker = cfg
             if (dirty) {

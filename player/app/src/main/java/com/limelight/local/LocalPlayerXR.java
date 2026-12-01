@@ -946,9 +946,13 @@ public class LocalPlayerXR extends Activity
                     palette.syncPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(), false);
                 }
                 if (alphaBlendOk) {
+                    int frameKind = PassthroughWindowConfig.FRAME_STAGE
+                            .equals(ptCfg.getReferenceFrame())
+                            ? XrShared.PT_WIN_FRAME_STAGE : XrShared.PT_WIN_FRAME_LOCAL;
                     r.setPassthroughWindow(ptCfg.getEnabled(), ptCfg.getHasRegion(),
                             ptCfg.getCenterX(), ptCfg.getCenterY(), ptCfg.getCenterZ(),
-                            ptCfg.getWidth(), ptCfg.getDepth(), ptCfg.getYawRad());
+                            ptCfg.getWidth(), ptCfg.getDepth(), ptCfg.getYawRad(),
+                            frameKind);
                 }
             }
             lastPaletteRowMask = -1;
@@ -3152,15 +3156,16 @@ public class LocalPlayerXR extends Activity
     public void onVrPassthroughWindowChanged(boolean enabled, boolean hasRegion, boolean editing,
                                              float cx, float cy, float cz,
                                              float width, float depth, float yawRad,
-                                             boolean dirty, boolean commitToast) {
+                                             int frameKind, boolean dirty, boolean commitToast) {
         final XrRenderer r = renderer;
         if (commitToast && r != null) {
             r.showNotice(getString(R.string.vr_palette_pt_window_committed_toast), null);
         }
+        final String refFrame = (frameKind == XrShared.PT_WIN_FRAME_STAGE)
+                ? PassthroughWindowConfig.FRAME_STAGE : PassthroughWindowConfig.FRAME_LOCAL;
         postToPaletteWorker(() -> {
             PassthroughWindowConfig cfg = new PassthroughWindowConfig(
-                    enabled, hasRegion, cx, cy, cz, width, depth, yawRad,
-                    PassthroughWindowConfig.FRAME_LOCAL);
+                    enabled, hasRegion, cx, cy, cz, width, depth, yawRad, refFrame);
             ptWindowConfigOnWorker = cfg;
             if (dirty && globalPaletteStore != null) {
                 PaletteStore.savePassthroughWindow(globalPaletteStore, cfg);
@@ -3307,28 +3312,37 @@ public class LocalPlayerXR extends Activity
         }
         if (res.getPtWindowToggleChanged()
                 || res.getPtWindowEditCommand() != XrShared.PT_WIN_EDIT_CMD_NONE) {
-            PassthroughWindowConfig prev = ptWindowConfigOnWorker;
-            PassthroughWindowConfig next = new PassthroughWindowConfig(
-                    palette.getPtWindowEnabled(), prev.getHasRegion(),
-                    prev.getCenterX(), prev.getCenterY(), prev.getCenterZ(),
-                    prev.getWidth(), prev.getDepth(), prev.getYawRad(),
-                    prev.getReferenceFrame());
-            ptWindowConfigOnWorker = next;
-            if (res.getPtWindowToggleChanged()) {
-                r.setPassthroughWindow(next.getEnabled(), next.getHasRegion(),
-                        next.getCenterX(), next.getCenterY(), next.getCenterZ(),
-                        next.getWidth(), next.getDepth(), next.getYawRad());
-                if (globalPaletteStore != null) {
-                    PaletteStore.savePassthroughWindow(globalPaletteStore, next);
-                }
-            }
             int editCmd = res.getPtWindowEditCommand();
+            boolean wantOn = palette.getPtWindowEnabled();
             if (editCmd == XrShared.PT_WIN_EDIT_CMD_BEGIN) {
+                // First enable or 「重新划定」: let native snapshot pre-edit startRect before
+                // enabling/seeding so cancel restores the exact starting state (L3).
                 r.beginPassthroughWindowEdit();
-            } else if (editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT) {
-                r.commitPassthroughWindowEdit();
-            } else if (editCmd == XrShared.PT_WIN_EDIT_CMD_CANCEL) {
-                r.cancelPassthroughWindowEdit();
+            } else if (res.getPtWindowToggleChanged() && !wantOn
+                    && editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT) {
+                // L3: Turning the toggle OFF mid-edit commits the live native edited rect
+                // (never clobbers with stale ptWindowConfigOnWorker); native responds with
+                // dirty=true so onVrPassthroughWindowChanged persists the live rect.
+                r.setPassthroughWindowEnabled(false);
+            } else {
+                if (res.getPtWindowToggleChanged()) {
+                    r.setPassthroughWindowEnabled(wantOn);
+                    PassthroughWindowConfig prev = ptWindowConfigOnWorker;
+                    PassthroughWindowConfig next = new PassthroughWindowConfig(
+                            wantOn, prev.getHasRegion(),
+                            prev.getCenterX(), prev.getCenterY(), prev.getCenterZ(),
+                            prev.getWidth(), prev.getDepth(), prev.getYawRad(),
+                            prev.getReferenceFrame());
+                    ptWindowConfigOnWorker = next;
+                    if (globalPaletteStore != null) {
+                        PaletteStore.savePassthroughWindow(globalPaletteStore, next);
+                    }
+                }
+                if (editCmd == XrShared.PT_WIN_EDIT_CMD_COMMIT) {
+                    r.commitPassthroughWindowEdit();
+                } else if (editCmd == XrShared.PT_WIN_EDIT_CMD_CANCEL) {
+                    r.cancelPassthroughWindowEdit();
+                }
             }
         }
         if (res.getDanmakuRetryRequested()) {
