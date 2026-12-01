@@ -3007,6 +3007,168 @@ int overlayBuildSurroundFlatSegments(const OverlaySurfaceGeom* cylSurf,
     return n;
 }
 
+int overlayBuildSurroundProjVertices(const OverlaySurroundSegment* segs, int segCount,
+                                     int drawTexW, int drawTexH, int projSrcW, int projSrcH,
+                                     float* outVerts, int maxVertFloats) {
+    if (segs == NULL || outVerts == NULL || segCount <= 0
+            || segCount * 4 * 6 > maxVertFloats) {
+        return 0;
+    }
+    float uScale = projSrcW > 0 ? ((float)drawTexW / (float)projSrcW) : 1.0f;
+    float vScale = projSrcH > 0 ? ((float)drawTexH / (float)projSrcH) : 1.0f;
+    for (int i = 0; i < segCount; i++) {
+        const OverlaySurroundSegment* s = &segs[i];
+        float topW = s->topWidth > 1e-4f ? s->topWidth : s->width;
+        float botW = s->botWidth > 1e-4f ? s->botWidth : s->width;
+        float hwt = topW * 0.5f;
+        float hwb = botW * 0.5f;
+        float hh = s->height * 0.5f;
+        Vec3 localCorners[4] = {
+            { -hwt,  hh, 0.0f }, // top-left
+            {  hwt,  hh, 0.0f }, // top-right
+            { -hwb, -hh, 0.0f }, // bottom-left
+            {  hwb, -hh, 0.0f }  // bottom-right
+        };
+        float uvqCorners[4][3] = {
+            { s->u0 * uScale * topW, vScale * topW, topW },
+            { s->u1 * uScale * topW, vScale * topW, topW },
+            { s->u0 * uScale * botW, 0.0f,          botW },
+            { s->u1 * uScale * botW, 0.0f,          botW }
+        };
+        float* vDst = outVerts + i * 4 * 6;
+        for (int c = 0; c < 4; c++) {
+            Vec3 rot = quatRotate(s->pose.orientation, localCorners[c]);
+            vDst[c * 6 + 0] = s->pose.position.x + rot.x;
+            vDst[c * 6 + 1] = s->pose.position.y + rot.y;
+            vDst[c * 6 + 2] = s->pose.position.z + rot.z;
+            vDst[c * 6 + 3] = uvqCorners[c][0];
+            vDst[c * 6 + 4] = uvqCorners[c][1];
+            vDst[c * 6 + 5] = uvqCorners[c][2];
+        }
+    }
+    return segCount;
+}
+
+static inline uint64_t overlayFnvMixU32(uint64_t h, uint32_t v) {
+    h ^= (uint64_t)v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static inline uint32_t overlayFloatBitsU32(float f) {
+    uint32_t b = 0;
+    memcpy(&b, &f, sizeof(b));
+    return b;
+}
+
+uint64_t overlayDanmakuContentHash(const OverlayDanmakuContentHashIn* in) {
+    if (in == NULL || in->renderLayout == NULL) {
+        return 0ULL;
+    }
+    const OverlayDanmakuZoneLayout* renderLayout = in->renderLayout;
+    uint64_t h = 14695981039346656037ULL;
+    h = overlayFnvMixU32(h, (uint32_t)in->texW);
+    h = overlayFnvMixU32(h, (uint32_t)in->texH);
+    h = overlayFnvMixU32(h, (uint32_t)in->eyeCount);
+    h = overlayFnvMixU32(h, (uint32_t)in->visible);
+    h = overlayFnvMixU32(h, (uint32_t)in->showOutline);
+    h = overlayFnvMixU32(h, (uint32_t)in->outlineMode);
+    h = overlayFnvMixU32(h, (uint32_t)in->dragging);
+    h = overlayFnvMixU32(h, (uint32_t)(in->atlasRevision & 0xFFFFFFFFu));
+    h = overlayFnvMixU32(h, (uint32_t)(in->atlasRevision >> 32));
+    h = overlayFnvMixU32(h, (uint32_t)renderLayout->effectivePos);
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->widthDeg * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->heightDeg * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->featherDeg * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->texMarginV * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->picU0 * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->picV0 * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->picU1 * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(renderLayout->picV1 * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->midPhiDeg * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->farRelPhi * 100.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->backingAlphaCurrent * 1000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->posFadeAlpha * 1000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->effOpacity * 1000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->backingFeatherU * 10000.0f));
+    h = overlayFnvMixU32(h, (uint32_t)lrintf(in->backingFeatherV * 10000.0f));
+    float fw = (float)in->texW;
+    float fh = (float)in->texH;
+    for (int i = 0; i < in->visible && in->gpuInst != NULL; i++) {
+        const DanmakuGpuInstance* inst = &in->gpuInst[i];
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->rect[0] * fw));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->rect[1] * fh));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->rect[2] * fw));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->rect[3] * fh));
+        h = overlayFnvMixU32(h, overlayFloatBitsU32(inst->uv[0]));
+        h = overlayFnvMixU32(h, overlayFloatBitsU32(inst->uv[1]));
+        h = overlayFnvMixU32(h, overlayFloatBitsU32(inst->uv[2]));
+        h = overlayFnvMixU32(h, overlayFloatBitsU32(inst->uv[3]));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[0] * 255.0f));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[1] * 255.0f));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[2] * 255.0f));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->colorAlpha[3] * 255.0f));
+        h = overlayFnvMixU32(h, (uint32_t)lrintf(inst->phiDeg * 100.0f));
+    }
+    return h;
+}
+
+static int overlayPoseNearEqual(XrPosef a, XrPosef b, float posEps) {
+    if (fabsf(a.position.x - b.position.x) > posEps
+            || fabsf(a.position.y - b.position.y) > posEps
+            || fabsf(a.position.z - b.position.z) > posEps) {
+        return 0;
+    }
+    float dot = a.orientation.x * b.orientation.x
+            + a.orientation.y * b.orientation.y
+            + a.orientation.z * b.orientation.z
+            + a.orientation.w * b.orientation.w;
+    return fabsf(dot) > 0.9999998f;
+}
+
+int overlayDanmakuProjSwapUnchanged(const OverlayDanmakuProjSwapCheck* chk) {
+    if (chk == NULL || !chk->cacheValid || chk->surface == NULL || chk->cacheSurface == NULL
+            || chk->allocW != chk->cacheAllocW || chk->allocH != chk->cacheAllocH) {
+        return 0;
+    }
+    const OverlaySurfaceGeom* a = chk->surface;
+    const OverlaySurfaceGeom* b = chk->cacheSurface;
+    if (a->useCylinder != b->useCylinder
+            || a->useConicalProjection != b->useConicalProjection
+            || !overlayPoseNearEqual(a->axisPose, b->axisPose, 1e-4f)
+            || !overlayPoseNearEqual(a->quadPose, b->quadPose, 1e-4f)
+            || fabsf(a->radius - b->radius) > 1e-4f
+            || fabsf(a->centralAngle - b->centralAngle) > 1e-4f
+            || fabsf(a->aspectRatio - b->aspectRatio) > 1e-4f
+            || fabsf(a->quadWidth - b->quadWidth) > 1e-4f
+            || fabsf(a->quadHeight - b->quadHeight) > 1e-4f
+            || fabsf(a->conicalTiltRad - b->conicalTiltRad) > 1e-4f
+            || fabsf(a->conicalBaseRadius - b->conicalBaseRadius) > 1e-4f
+            || fabsf(a->conicalHingeOffsetY - b->conicalHingeOffsetY) > 1e-4f
+            || fabsf(a->conicalHingeOffsetS - b->conicalHingeOffsetS) > 1e-4f
+            || fabsf(a->conicalBandHeight - b->conicalBandHeight) > 1e-4f
+            || fabsf(a->conicalChordTolM - b->conicalChordTolM) > 1e-5f) {
+        return 0;
+    }
+    for (int e = 0; e < 2; e++) {
+        if (chk->pv[e].visible != chk->cachePvVis[e]
+                || chk->pv[e].width != chk->cachePvW[e]
+                || chk->pv[e].height != chk->cachePvH[e]) {
+            return 0;
+        }
+        if (!overlayPoseNearEqual(chk->eyePoses[e], chk->cacheEyePoses[e], 1e-4f)) {
+            return 0;
+        }
+        if (fabsf(chk->eyeFullFovs[e].angleLeft - chk->cacheEyeFullFovs[e].angleLeft) > 1e-4f
+                || fabsf(chk->eyeFullFovs[e].angleRight - chk->cacheEyeFullFovs[e].angleRight) > 1e-4f
+                || fabsf(chk->eyeFullFovs[e].angleUp - chk->cacheEyeFullFovs[e].angleUp) > 1e-4f
+                || fabsf(chk->eyeFullFovs[e].angleDown - chk->cacheEyeFullFovs[e].angleDown) > 1e-4f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static float evalFrustumPlane(Vec3 p, int planeIdx, float param) {
     switch (planeIdx) {
         case 0: return -p.z - param;         // near plane: z <= -nearZ

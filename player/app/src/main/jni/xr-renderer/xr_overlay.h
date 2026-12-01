@@ -1355,6 +1355,57 @@ float overlaySurroundStepTexYaw(float levelYawRad, float centerElevDeg, float pr
 void overlaySurroundApplyLevelResidual(OverlaySurfaceGeom* s, Vec3 anchorPos,
                                        float centerElevDeg, float texYawRad, float levelYawRad);
 
+// Builds N watertight flat trapezoid vertices (4 verts x 6 floats: x,y,z, u*q,v*q,q) with sub-rect
+// UV scale inside projSrcTex, matching DANMAKU_SURROUND_FALLBACK_{VERTEX,FRAGMENT}_SRC.
+int overlayBuildSurroundProjVertices(const OverlaySurroundSegment* segs, int segCount,
+                                     int drawTexW, int drawTexH, int projSrcW, int projSrcH,
+                                     float* outVerts, int maxVertFloats);
+
+// Pure-C content/layout fingerprint for redundant-render reuse (xr_danmaku.c).
+typedef struct {
+    const OverlayDanmakuZoneLayout* renderLayout;
+    const DanmakuGpuInstance* gpuInst;
+    uint64_t atlasRevision;
+    float backingAlphaCurrent;
+    float midPhiDeg;
+    float farRelPhi;
+    int visible;
+    int showOutline;
+    int outlineMode;
+    int texW;
+    int texH;
+    int eyeCount;
+    int dragging;
+    float backingFeatherU;
+    float backingFeatherV;
+    float posFadeAlpha;
+    float effOpacity;
+} OverlayDanmakuContentHashIn;
+
+uint64_t overlayDanmakuContentHash(const OverlayDanmakuContentHashIn* in);
+
+// Pure-C projection swapchain cache reuse predicate (xr_danmaku.c).
+typedef struct {
+    int cacheValid;
+    int allocW;
+    int allocH;
+    int cacheAllocW;
+    int cacheAllocH;
+    const OverlaySurfaceGeom* surface;
+    const OverlaySurfaceGeom* cacheSurface;
+    XrPosef eyePoses[2];
+    XrFovf eyeFullFovs[2];
+    XrPosef cacheEyePoses[2];
+    XrFovf cacheEyeFullFovs[2];
+    XrFovf cacheNarrowFovs[2];
+    OverlayDanmakuProjView pv[2];
+    int cachePvVis[2];
+    int cachePvW[2];
+    int cachePvH[2];
+} OverlayDanmakuProjSwapCheck;
+
+int overlayDanmakuProjSwapUnchanged(const OverlayDanmakuProjSwapCheck* chk);
+
 void danmakuPipelineInit(DanmakuFramePipeline* pipe);
 int danmakuPipelineStepFrame(DanmakuFramePipeline* pipe,
                              const DanmakuUploadSlotEvent* uploads, int uploadCount,
