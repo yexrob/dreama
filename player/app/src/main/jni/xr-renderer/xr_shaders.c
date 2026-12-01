@@ -1342,10 +1342,11 @@ const char* const DANMAKU_SURROUND_FALLBACK_FRAGMENT_SRC =
     "    fragColor = c;\n"
     "}\n";
 
-// World-locked passthrough window ("透视键盘区") quad in LOCAL desk plane:
+// World-locked passthrough window ("透视键盘区") horizontal quad in LOCAL space:
 // reads normalized unit-quad vertices [-1, 1] from a static VBO and scales by
 // u_quadHalfExt, sharing the exact horizontal rotation convention as
-// ptWinLocalXZToWorld in xr_passthrough_window.c.
+// ptWinLocalXZToWorld in xr_passthrough_window.c. Used for the edit-mode desk
+// and faint top-rectangle outlines.
 const char* const PT_WINDOW_VERTEX_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -1366,30 +1367,145 @@ const char* const PT_WINDOW_VERTEX_SRC =
     "    v_localXZ = localXZ;\n"
     "}\n";
 
-// Cutout pass: rendered with glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA)
-// over the already-drawn environment (3D room, dimmed backdrop, or void black).
-// Because room colours are stored gamma-encoded (~2.2) without GL_FRAMEBUFFER_SRGB_EXT,
-// scaling RGB by pow(keepAlpha, 1/2.2) multiplies linear light by keepAlpha while setting
-// alpha to keepAlpha (0 inside, 1.5 cm Hermite feather, 1 outside), preventing an sRGB dark fringe.
+// 3D passthrough box cutout vertex shader:
+// - u_fullScreen == 0 (normal viewing, eye > 16 cm from box & headFade == 0):
+//   draws the front-face-culled outer bounding box [-1, 1]^3 scaled by
+//   u_outerHalfExt so every covered pixel runs once with zero face overlap and
+//   ~80-90% of screen pixels outside the box are skipped.
+// - u_fullScreen != 0 (eye near/inside box or during 150 ms head-inside fade):
+//   draws a 2-triangle fullscreen NDC quad reconstructing the exact asymmetric
+//   OpenXR eye ray in box-local space so near-plane clipping can never happen.
+const char* const PT_WINDOW_BOX_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec3 a_pos;\n"
+    "uniform int u_fullScreen;\n"
+    "uniform mat4 u_boxViewProj;\n"
+    "uniform vec3 u_outerHalfExt;\n"
+    "uniform vec3 u_rayOriginLocal;\n"
+    "uniform mat3 u_eyeToBoxRot;\n"
+    "uniform vec4 u_fovTangents;\n"
+    "out vec3 v_rayDirLocal;\n"
+    "void main() {\n"
+    "    if (u_fullScreen != 0) {\n"
+    "        vec2 uv = a_pos.xy * 0.5 + 0.5;\n"
+    "        vec3 viewDir = vec3(\n"
+    "            mix(u_fovTangents.x, u_fovTangents.y, uv.x),\n"
+    "            mix(u_fovTangents.z, u_fovTangents.w, uv.y),\n"
+    "            -1.0\n"
+    "        );\n"
+    "        v_rayDirLocal = u_eyeToBoxRot * viewDir;\n"
+    "        gl_Position = vec4(a_pos.xy, 0.0, 1.0);\n"
+    "    } else {\n"
+    "        vec3 localPos = a_pos * u_outerHalfExt;\n"
+    "        v_rayDirLocal = localPos - u_rayOriginLocal;\n"
+    "        gl_Position = u_boxViewProj * vec4(localPos, 1.0);\n"
+    "    }\n"
+    "}\n";
+
+// 3D rounded-box analytic cutout pass: rendered once per covered pixel with
+// glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA) over the
+// already-drawn environment (3D room, dimmed backdrop, or void black).
+// Computes the exact minimum Euclidean distance from the eye ray to the 3D
+// extruded rounded rectangle (with zero overlapping faces / zero double-darkening),
+// feathers smoothly across u_feather (1.5 cm) along the 3D silhouette, multiplies
+// by (1 - u_headFade) for smooth 150 ms head-inside full-passthrough fade, and
+// outputs pow(keepAlpha, 1/2.2) in RGB for linear-light blending on sRGB rooms.
 const char* const PT_WINDOW_CUT_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
-    "in vec2 v_localXZ;\n"
-    "uniform vec4 u_rectParams;\n"
+    "in vec3 v_rayDirLocal;\n"
+    "uniform vec3 u_rayOriginLocal;\n"
+    "uniform vec4 u_boxHalfExtRad;\n"
+    "uniform float u_feather;\n"
+    "uniform float u_headFade;\n"
     "out vec4 fragColor;\n"
+    "float ptBoxSdf(vec3 p, vec3 he, float rad) {\n"
+    "    vec2 q = abs(p.xz) - (he.xz - vec2(rad));\n"
+    "    float dXZ = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
+    "    float dY = abs(p.y) - he.y;\n"
+    "    return length(max(vec2(dXZ, dY), 0.0)) + min(max(dXZ, dY), 0.0);\n"
+    "}\n"
+    "vec2 ptSlabHit(vec3 ro, vec3 invD, vec3 he) {\n"
+    "    vec3 tA = (-he - ro) * invD;\n"
+    "    vec3 tB = ( he - ro) * invD;\n"
+    "    vec3 tMinV = min(tA, tB);\n"
+    "    vec3 tMaxV = max(tA, tB);\n"
+    "    float tNear = max(max(tMinV.x, tMinV.y), tMinV.z);\n"
+    "    float tFar = min(min(tMaxV.x, tMaxV.y), tMaxV.z);\n"
+    "    return vec2(max(tNear, 0.0), tFar);\n"
+    "}\n"
     "void main() {\n"
-    "    vec2 halfExt = u_rectParams.xy;\n"
-    "    float rad = u_rectParams.z;\n"
-    "    float feather = max(u_rectParams.w, 1e-5);\n"
-    "    vec2 q = abs(v_localXZ) - (halfExt - vec2(rad));\n"
-    "    float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
-    "    float keepAlpha = smoothstep(0.0, feather, sdf);\n"
+    "    float headKeep = clamp(1.0 - u_headFade, 0.0, 1.0);\n"
+    "    if (headKeep <= 0.0001) {\n"
+    "        fragColor = vec4(0.0, 0.0, 0.0, 0.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec3 rd = normalize(v_rayDirLocal);\n"
+    "    vec3 safeRd = vec3(\n"
+    "        abs(rd.x) > 1e-6 ? rd.x : (rd.x >= 0.0 ? 1e-6 : -1e-6),\n"
+    "        abs(rd.y) > 1e-6 ? rd.y : (rd.y >= 0.0 ? 1e-6 : -1e-6),\n"
+    "        abs(rd.z) > 1e-6 ? rd.z : (rd.z >= 0.0 ? 1e-6 : -1e-6)\n"
+    "    );\n"
+    "    vec3 invD = 1.0 / safeRd;\n"
+    "    vec3 he = u_boxHalfExtRad.xyz;\n"
+    "    float rad = u_boxHalfExtRad.w;\n"
+    "    float feather = max(u_feather, 1e-5);\n"
+    "    vec2 outerT = ptSlabHit(u_rayOriginLocal, invD, he + vec3(feather));\n"
+    "    float boxKeep = 1.0;\n"
+    "    if (outerT.y >= outerT.x) {\n"
+    "        vec2 innerT = ptSlabHit(u_rayOriginLocal, invD, he);\n"
+    "        bool hitInside = false;\n"
+    "        if (innerT.y >= innerT.x) {\n"
+    "            float tMid = 0.5 * (innerT.x + innerT.y);\n"
+    "            if (ptBoxSdf(u_rayOriginLocal + rd * tMid, he, rad) <= 0.0) {\n"
+    "                hitInside = true;\n"
+    "            }\n"
+    "        }\n"
+    "        if (hitInside) {\n"
+    "            boxKeep = 0.0;\n"
+    "        } else {\n"
+    "            float lo = outerT.x;\n"
+    "            float hi = outerT.y;\n"
+    "            float phi = 0.61803398875;\n"
+    "            float cT = hi - phi * (hi - lo);\n"
+    "            float dT = lo + phi * (hi - lo);\n"
+    "            float fc = ptBoxSdf(u_rayOriginLocal + rd * cT, he, rad);\n"
+    "            float fd = ptBoxSdf(u_rayOriginLocal + rd * dT, he, rad);\n"
+    "            for (int i = 0; i < 12; i++) {\n"
+    "                if (fc < fd) {\n"
+    "                    hi = dT;\n"
+    "                    dT = cT;\n"
+    "                    fd = fc;\n"
+    "                    cT = hi - phi * (hi - lo);\n"
+    "                    fc = ptBoxSdf(u_rayOriginLocal + rd * cT, he, rad);\n"
+    "                } else {\n"
+    "                    lo = cT;\n"
+    "                    cT = dT;\n"
+    "                    fc = fd;\n"
+    "                    dT = lo + phi * (hi - lo);\n"
+    "                    fd = ptBoxSdf(u_rayOriginLocal + rd * dT, he, rad);\n"
+    "                }\n"
+    "            }\n"
+    "            float mT = 0.5 * (lo + hi);\n"
+    "            float f0 = ptBoxSdf(u_rayOriginLocal + rd * outerT.x, he, rad);\n"
+    "            float f1 = ptBoxSdf(u_rayOriginLocal + rd * outerT.y, he, rad);\n"
+    "            float fm = ptBoxSdf(u_rayOriginLocal + rd * mT, he, rad);\n"
+    "            float dMin = max(min(min(f0, f1), min(fc, min(fd, fm))), 0.0);\n"
+    "            boxKeep = smoothstep(0.0, feather, dMin);\n"
+    "        }\n"
+    "    }\n"
+    "    float keepAlpha = boxKeep * headKeep;\n"
+    "    if (keepAlpha >= 0.9999) {\n"
+    "        discard;\n"
+    "    }\n"
     "    float srgbFactor = keepAlpha > 0.0 ? pow(keepAlpha, 1.0 / 2.2) : 0.0;\n"
     "    fragColor = vec4(srgbFactor, srgbFactor, srgbFactor, keepAlpha);\n"
     "}\n";
 
-// Edit-mode glowing outline + four corner resize handles, rendered with
-// premultiplied GL_ONE, GL_ONE_MINUS_SRC_ALPHA only while editing.
+// Edit-mode glowing horizontal outline (+ optional four corner resize handles on
+// the desk plane), rendered with premultiplied GL_ONE, GL_ONE_MINUS_SRC_ALPHA.
+// Reused at low u_outlineAlpha with u_showCorners == 0 for the faint top rectangle.
 const char* const PT_WINDOW_OUTLINE_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -1398,6 +1514,8 @@ const char* const PT_WINDOW_OUTLINE_FRAGMENT_SRC =
     "uniform int u_hoverCorner;\n"
     "uniform int u_activeCorner;\n"
     "uniform float u_pulse;\n"
+    "uniform float u_outlineAlpha;\n"
+    "uniform int u_showCorners;\n"
     "out vec4 fragColor;\n"
     "void main() {\n"
     "    vec2 halfExt = u_rectParams.xy;\n"
@@ -1411,25 +1529,85 @@ const char* const PT_WINDOW_OUTLINE_FRAGMENT_SRC =
     "    vec3 coreCol = vec3(1.00, 0.93, 0.78);\n"
     "    float alpha = clamp(core * 0.95 + halo, 0.0, 1.0);\n"
     "    vec3 col = mix(amber, coreCol, core);\n"
-    "    vec2 corners[4];\n"
-    "    corners[0] = vec2(-halfExt.x, -halfExt.y);\n"
-    "    corners[1] = vec2( halfExt.x, -halfExt.y);\n"
-    "    corners[2] = vec2( halfExt.x,  halfExt.y);\n"
-    "    corners[3] = vec2(-halfExt.x,  halfExt.y);\n"
-    "    for (int i = 0; i < 4; i++) {\n"
-    "        float cd = length(v_localXZ - corners[i]);\n"
-    "        bool isActive = (i == u_activeCorner);\n"
-    "        bool hovered = (i == u_hoverCorner);\n"
-    "        float rDot = isActive ? 0.017 : (hovered ? 0.015 : 0.011);\n"
-    "        float dotCore = 1.0 - smoothstep(rDot * 0.65, rDot, cd);\n"
-    "        float dotHalo = exp(-cd / (rDot * 1.4)) * (isActive || hovered ? 0.75 : 0.42);\n"
-    "        float dotA = clamp(dotCore + dotHalo, 0.0, 1.0);\n"
-    "        if (dotA > 0.005) {\n"
-    "            vec3 dotCol = (isActive || hovered) ? vec3(1.0, 0.96, 0.85) : coreCol;\n"
-    "            col = mix(col, dotCol, dotA);\n"
-    "            alpha = max(alpha, dotA);\n"
+    "    if (u_showCorners != 0) {\n"
+    "        vec2 corners[4];\n"
+    "        corners[0] = vec2(-halfExt.x, -halfExt.y);\n"
+    "        corners[1] = vec2( halfExt.x, -halfExt.y);\n"
+    "        corners[2] = vec2( halfExt.x,  halfExt.y);\n"
+    "        corners[3] = vec2(-halfExt.x,  halfExt.y);\n"
+    "        for (int i = 0; i < 4; i++) {\n"
+    "            float cd = length(v_localXZ - corners[i]);\n"
+    "            bool isActive = (i == u_activeCorner);\n"
+    "            bool hovered = (i == u_hoverCorner);\n"
+    "            float rDot = isActive ? 0.017 : (hovered ? 0.015 : 0.011);\n"
+    "            float dotCore = 1.0 - smoothstep(rDot * 0.65, rDot, cd);\n"
+    "            float dotHalo = exp(-cd / (rDot * 1.4)) * (isActive || hovered ? 0.75 : 0.42);\n"
+    "            float dotA = clamp(dotCore + dotHalo, 0.0, 1.0);\n"
+    "            if (dotA > 0.005) {\n"
+    "                vec3 dotCol = (isActive || hovered) ? vec3(1.0, 0.96, 0.85) : coreCol;\n"
+    "                col = mix(col, dotCol, dotA);\n"
+    "                alpha = max(alpha, dotA);\n"
+    "            }\n"
     "        }\n"
     "    }\n"
+    "    alpha *= clamp(u_outlineAlpha, 0.0, 1.0);\n"
     "    if (alpha <= 0.004) discard;\n"
+    "    fragColor = vec4(col * alpha, alpha);\n"
+    "}\n";
+
+// Edit-mode faint vertical corner edges of the 3D volume: four Y-axis billboarded
+// anti-aliased ribbons rising from the desk rounded corners to the top rectangle.
+const char* const PT_WINDOW_EDGE_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec3 a_edge;\n"
+    "uniform mat4 u_viewProj;\n"
+    "uniform vec3 u_eyePos;\n"
+    "uniform vec3 u_center;\n"
+    "uniform vec2 u_cosSin;\n"
+    "uniform vec4 u_rectParams;\n"
+    "uniform float u_halfRibbonW;\n"
+    "out float v_across;\n"
+    "out float v_fracY;\n"
+    "void main() {\n"
+    "    int idx = int(a_edge.x + 0.5);\n"
+    "    float sx = (idx == 1 || idx == 2) ? 1.0 : -1.0;\n"
+    "    float sz = (idx >= 2) ? 1.0 : -1.0;\n"
+    "    float rad = u_rectParams.z;\n"
+    "    float lx = sx * (u_rectParams.x - rad + rad * 0.70710678);\n"
+    "    float lz = sz * (u_rectParams.y - rad + rad * 0.70710678);\n"
+    "    vec3 anchor = vec3(\n"
+    "        u_center.x + lx * u_cosSin.x + lz * u_cosSin.y,\n"
+    "        u_center.y + a_edge.z * u_rectParams.w,\n"
+    "        u_center.z - lx * u_cosSin.y + lz * u_cosSin.x\n"
+    "    );\n"
+    "    vec2 toEyeXZ = vec2(u_eyePos.x - anchor.x, u_eyePos.z - anchor.z);\n"
+    "    float lenXZ = length(toEyeXZ);\n"
+    "    vec2 perpXZ = lenXZ > 1e-4 ? vec2(-toEyeXZ.y, toEyeXZ.x) / lenXZ : vec2(1.0, 0.0);\n"
+    "    float across = a_edge.y * u_halfRibbonW;\n"
+    "    vec3 worldPos = anchor + vec3(perpXZ.x * across, 0.0, perpXZ.y * across);\n"
+    "    gl_Position = u_viewProj * vec4(worldPos, 1.0);\n"
+    "    v_across = across;\n"
+    "    v_fracY = a_edge.z;\n"
+    "}\n";
+
+const char* const PT_WINDOW_EDGE_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in float v_across;\n"
+    "in float v_fracY;\n"
+    "uniform float u_edgeAlpha;\n"
+    "uniform float u_pulse;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    float d = abs(v_across);\n"
+    "    float core = 1.0 - smoothstep(0.0018, 0.0040, d);\n"
+    "    float halo = exp(-d / 0.010) * 0.45 * u_pulse;\n"
+    "    float endFade = smoothstep(0.0, 0.04, v_fracY) * smoothstep(0.0, 0.04, 1.0 - v_fracY);\n"
+    "    vec3 amber = vec3(0.94, 0.66, 0.34);\n"
+    "    vec3 coreCol = vec3(1.00, 0.93, 0.78);\n"
+    "    float alpha = clamp(core * 0.90 + halo, 0.0, 1.0) * clamp(u_edgeAlpha, 0.0, 1.0) * (0.35 + 0.65 * endFade);\n"
+    "    if (alpha <= 0.004) discard;\n"
+    "    vec3 col = mix(amber, coreCol, core);\n"
     "    fragColor = vec4(col * alpha, alpha);\n"
     "}\n";

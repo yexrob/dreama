@@ -2341,6 +2341,11 @@ typedef struct XrCtx {
     uint32_t ptBackdropGen;
     int ptWinRoomHasCut;
     int roomRenderedThisFrame;
+    // Smooth 150 ms head-inside-box full-passthrough fade state.
+    float ptWinHeadFadeProg;
+    float ptWinHeadFade;
+    float ptWinRoomHeadFade;
+    int64_t ptWinHeadFadeLastNs;
     // Dedicated half-res RGBA8 no-depth backdrop swapchain for Void / Dim / Full-PT edit
     XrSwapchain ptBackdropSwapchain;
     uint32_t ptBackdropImageCount;
@@ -2353,14 +2358,22 @@ typedef struct XrCtx {
     int ptBackdropEnvKind;
     XrView ptBackdropViews[ROOM_EYES];
     int ptBackdropViewsValid;
-    // Shared unit-quad VBO & shaders for cutout/outline passes
+    // Shared VBOs/IBOs & shaders for 3D box cutout + edit wireframe passes
     GLuint ptWinQuadVbo;
+    GLuint ptWinBoxVbo;
+    GLuint ptWinBoxIbo;
+    GLuint ptWinEdgeVbo;
+    GLuint ptWinEdgeIbo;
     GLuint ptWinCutProgram;
-    GLint ptWinCutViewProjUniform;
-    GLint ptWinCutCenterUniform;
-    GLint ptWinCutCosSinUniform;
-    GLint ptWinCutQuadHalfUniform;
-    GLint ptWinCutRectUniform;
+    GLint ptWinCutFullScreenUniform;
+    GLint ptWinCutBoxViewProjUniform;
+    GLint ptWinCutOuterHalfExtUniform;
+    GLint ptWinCutRayOriginUniform;
+    GLint ptWinCutEyeToBoxRotUniform;
+    GLint ptWinCutFovTangentsUniform;
+    GLint ptWinCutBoxHalfExtRadUniform;
+    GLint ptWinCutFeatherUniform;
+    GLint ptWinCutHeadFadeUniform;
     GLuint ptWinOutlineProgram;
     GLint ptWinOutlineViewProjUniform;
     GLint ptWinOutlineCenterUniform;
@@ -2370,6 +2383,17 @@ typedef struct XrCtx {
     GLint ptWinOutlineHoverCornerUniform;
     GLint ptWinOutlineActiveCornerUniform;
     GLint ptWinOutlinePulseUniform;
+    GLint ptWinOutlineAlphaUniform;
+    GLint ptWinOutlineShowCornersUniform;
+    GLuint ptWinEdgeProgram;
+    GLint ptWinEdgeViewProjUniform;
+    GLint ptWinEdgeEyePosUniform;
+    GLint ptWinEdgeCenterUniform;
+    GLint ptWinEdgeCosSinUniform;
+    GLint ptWinEdgeRectUniform;
+    GLint ptWinEdgeHalfWidthUniform;
+    GLint ptWinEdgeAlphaUniform;
+    GLint ptWinEdgePulseUniform;
     int ptWinGlFailed;
 
     // Hover state, read by the frame loop to decide which handle to draw
@@ -2784,6 +2808,7 @@ int ptWinShowsOutline(const XrCtx* ctx);
 int ptWinNeedsAlphaBlend(const XrCtx* ctx);
 int ptWinUsesBackdropSwapchain(XrCtx* ctx);
 void releasePtBackdropSwapchain(XrCtx* ctx);
+void updatePassthroughWindowHeadFade(XrCtx* ctx);
 void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx);
 void destroyPassthroughWindowGl(XrCtx* ctx);
 

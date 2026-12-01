@@ -1035,8 +1035,9 @@ int ptWinUsesBackdropSwapchain(XrCtx* ctx) {
     return 0;
 }
 
-static GLuint linkPtWinProgram(const char* fragSrc, const char* what) {
-    GLuint vs = compileShader(GL_VERTEX_SHADER, PT_WINDOW_VERTEX_SRC);
+static GLuint linkPtWinProgram(const char* vertSrc, const char* fragSrc,
+                               const char* attrib0Name, const char* what) {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, vertSrc);
     GLuint fs = compileShader(GL_FRAGMENT_SHADER, fragSrc);
     if (vs == 0 || fs == 0) {
         if (vs != 0) glDeleteShader(vs);
@@ -1046,7 +1047,7 @@ static GLuint linkPtWinProgram(const char* fragSrc, const char* what) {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
-    glBindAttribLocation(prog, 0, "a_localXZ");
+    glBindAttribLocation(prog, 0, attrib0Name);
     glLinkProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -1063,24 +1064,36 @@ static GLuint linkPtWinProgram(const char* fragSrc, const char* what) {
 }
 
 static int ensurePtWinPrograms(XrCtx* ctx) {
-    if (ctx->ptWinCutProgram != 0 && ctx->ptWinOutlineProgram != 0 && ctx->ptWinQuadVbo != 0) {
+    if (ctx->ptWinCutProgram != 0 && ctx->ptWinOutlineProgram != 0
+            && ctx->ptWinEdgeProgram != 0 && ctx->ptWinQuadVbo != 0
+            && ctx->ptWinBoxVbo != 0 && ctx->ptWinBoxIbo != 0
+            && ctx->ptWinEdgeVbo != 0 && ctx->ptWinEdgeIbo != 0) {
         return 1;
     }
     if (ctx->ptWinGlFailed) {
         return 0;
     }
-    ctx->ptWinCutProgram = linkPtWinProgram(PT_WINDOW_CUT_FRAGMENT_SRC, "cut");
-    ctx->ptWinOutlineProgram = linkPtWinProgram(PT_WINDOW_OUTLINE_FRAGMENT_SRC, "outline");
-    if (ctx->ptWinCutProgram == 0 || ctx->ptWinOutlineProgram == 0) {
+    ctx->ptWinCutProgram = linkPtWinProgram(PT_WINDOW_BOX_VERTEX_SRC, PT_WINDOW_CUT_FRAGMENT_SRC,
+                                            "a_pos", "cut");
+    ctx->ptWinOutlineProgram = linkPtWinProgram(PT_WINDOW_VERTEX_SRC, PT_WINDOW_OUTLINE_FRAGMENT_SRC,
+                                                "a_localXZ", "outline");
+    ctx->ptWinEdgeProgram = linkPtWinProgram(PT_WINDOW_EDGE_VERTEX_SRC, PT_WINDOW_EDGE_FRAGMENT_SRC,
+                                             "a_edge", "edge");
+    if (ctx->ptWinCutProgram == 0 || ctx->ptWinOutlineProgram == 0
+            || ctx->ptWinEdgeProgram == 0) {
         destroyPassthroughWindowGl(ctx);
         ctx->ptWinGlFailed = 1;
         return 0;
     }
-    ctx->ptWinCutViewProjUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_viewProj");
-    ctx->ptWinCutCenterUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_center");
-    ctx->ptWinCutCosSinUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_cosSin");
-    ctx->ptWinCutQuadHalfUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_quadHalfExt");
-    ctx->ptWinCutRectUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_rectParams");
+    ctx->ptWinCutFullScreenUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_fullScreen");
+    ctx->ptWinCutBoxViewProjUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_boxViewProj");
+    ctx->ptWinCutOuterHalfExtUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_outerHalfExt");
+    ctx->ptWinCutRayOriginUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_rayOriginLocal");
+    ctx->ptWinCutEyeToBoxRotUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_eyeToBoxRot");
+    ctx->ptWinCutFovTangentsUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_fovTangents");
+    ctx->ptWinCutBoxHalfExtRadUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_boxHalfExtRad");
+    ctx->ptWinCutFeatherUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_feather");
+    ctx->ptWinCutHeadFadeUniform = glGetUniformLocation(ctx->ptWinCutProgram, "u_headFade");
 
     ctx->ptWinOutlineViewProjUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_viewProj");
     ctx->ptWinOutlineCenterUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_center");
@@ -1090,6 +1103,17 @@ static int ensurePtWinPrograms(XrCtx* ctx) {
     ctx->ptWinOutlineHoverCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_hoverCorner");
     ctx->ptWinOutlineActiveCornerUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_activeCorner");
     ctx->ptWinOutlinePulseUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_pulse");
+    ctx->ptWinOutlineAlphaUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_outlineAlpha");
+    ctx->ptWinOutlineShowCornersUniform = glGetUniformLocation(ctx->ptWinOutlineProgram, "u_showCorners");
+
+    ctx->ptWinEdgeViewProjUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_viewProj");
+    ctx->ptWinEdgeEyePosUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_eyePos");
+    ctx->ptWinEdgeCenterUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_center");
+    ctx->ptWinEdgeCosSinUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_cosSin");
+    ctx->ptWinEdgeRectUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_rectParams");
+    ctx->ptWinEdgeHalfWidthUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_halfRibbonW");
+    ctx->ptWinEdgeAlphaUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_edgeAlpha");
+    ctx->ptWinEdgePulseUniform = glGetUniformLocation(ctx->ptWinEdgeProgram, "u_pulse");
 
     static const float unitQuad[8] = {
         -1.0f, -1.0f,
@@ -1100,7 +1124,60 @@ static int ensurePtWinPrograms(XrCtx* ctx) {
     glGenBuffers(1, &ctx->ptWinQuadVbo);
     glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(unitQuad), unitQuad, GL_STATIC_DRAW);
+
+    // Outward CCW unit cube [-1, +1]^3 for front-face-culled bounding-box cutout.
+    static const float unitBoxVerts[8 * 3] = {
+        -1.0f, -1.0f, -1.0f,
+         1.0f, -1.0f, -1.0f,
+         1.0f,  1.0f, -1.0f,
+        -1.0f,  1.0f, -1.0f,
+        -1.0f, -1.0f,  1.0f,
+         1.0f, -1.0f,  1.0f,
+         1.0f,  1.0f,  1.0f,
+        -1.0f,  1.0f,  1.0f
+    };
+    static const uint16_t unitBoxIndices[36] = {
+        0, 3, 2,  0, 2, 1, // -Z
+        4, 5, 6,  4, 6, 7, // +Z
+        0, 4, 7,  0, 7, 3, // -X
+        1, 2, 6,  1, 6, 5, // +X
+        0, 1, 5,  0, 5, 4, // -Y
+        3, 7, 6,  3, 6, 2  // +Y
+    };
+    glGenBuffers(1, &ctx->ptWinBoxVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinBoxVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(unitBoxVerts), unitBoxVerts, GL_STATIC_DRAW);
+    glGenBuffers(1, &ctx->ptWinBoxIbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->ptWinBoxIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(unitBoxIndices), unitBoxIndices, GL_STATIC_DRAW);
+
+    // Four vertical corner ribbons (cornerIdx, sideSign, yFrac).
+    float edgeVerts[4 * 4 * 3];
+    uint16_t edgeIndices[4 * 6];
+    for (int c = 0; c < 4; c++) {
+        int vb = c * 4;
+        float cf = (float)c;
+        edgeVerts[(vb + 0) * 3 + 0] = cf; edgeVerts[(vb + 0) * 3 + 1] = -1.0f; edgeVerts[(vb + 0) * 3 + 2] = 0.0f;
+        edgeVerts[(vb + 1) * 3 + 0] = cf; edgeVerts[(vb + 1) * 3 + 1] =  1.0f; edgeVerts[(vb + 1) * 3 + 2] = 0.0f;
+        edgeVerts[(vb + 2) * 3 + 0] = cf; edgeVerts[(vb + 2) * 3 + 1] =  1.0f; edgeVerts[(vb + 2) * 3 + 2] = 1.0f;
+        edgeVerts[(vb + 3) * 3 + 0] = cf; edgeVerts[(vb + 3) * 3 + 1] = -1.0f; edgeVerts[(vb + 3) * 3 + 2] = 1.0f;
+        int ib = c * 6;
+        edgeIndices[ib + 0] = (uint16_t)(vb + 0);
+        edgeIndices[ib + 1] = (uint16_t)(vb + 1);
+        edgeIndices[ib + 2] = (uint16_t)(vb + 2);
+        edgeIndices[ib + 3] = (uint16_t)(vb + 0);
+        edgeIndices[ib + 4] = (uint16_t)(vb + 2);
+        edgeIndices[ib + 5] = (uint16_t)(vb + 3);
+    }
+    glGenBuffers(1, &ctx->ptWinEdgeVbo);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinEdgeVbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(edgeVerts), edgeVerts, GL_STATIC_DRAW);
+    glGenBuffers(1, &ctx->ptWinEdgeIbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->ptWinEdgeIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(edgeIndices), edgeIndices, GL_STATIC_DRAW);
+
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     return 1;
 }
 
@@ -1169,6 +1246,22 @@ void destroyPassthroughWindowGl(XrCtx* ctx) {
         glDeleteBuffers(1, &ctx->ptWinQuadVbo);
         ctx->ptWinQuadVbo = 0;
     }
+    if (ctx->ptWinBoxVbo != 0) {
+        glDeleteBuffers(1, &ctx->ptWinBoxVbo);
+        ctx->ptWinBoxVbo = 0;
+    }
+    if (ctx->ptWinBoxIbo != 0) {
+        glDeleteBuffers(1, &ctx->ptWinBoxIbo);
+        ctx->ptWinBoxIbo = 0;
+    }
+    if (ctx->ptWinEdgeVbo != 0) {
+        glDeleteBuffers(1, &ctx->ptWinEdgeVbo);
+        ctx->ptWinEdgeVbo = 0;
+    }
+    if (ctx->ptWinEdgeIbo != 0) {
+        glDeleteBuffers(1, &ctx->ptWinEdgeIbo);
+        ctx->ptWinEdgeIbo = 0;
+    }
     if (ctx->ptWinCutProgram != 0) {
         glDeleteProgram(ctx->ptWinCutProgram);
         ctx->ptWinCutProgram = 0;
@@ -1177,82 +1270,263 @@ void destroyPassthroughWindowGl(XrCtx* ctx) {
         glDeleteProgram(ctx->ptWinOutlineProgram);
         ctx->ptWinOutlineProgram = 0;
     }
+    if (ctx->ptWinEdgeProgram != 0) {
+        glDeleteProgram(ctx->ptWinEdgeProgram);
+        ctx->ptWinEdgeProgram = 0;
+    }
     if (ctx->ptBackdropFbo != 0) {
         glDeleteFramebuffers(1, &ctx->ptBackdropFbo);
         ctx->ptBackdropFbo = 0;
     }
 }
 
-// Renders either the linear-light world-space alpha cutout (isOutline == 0,
-// multiplying gamma-encoded RGB by pow(k, 1/2.2) and alpha by k via
-// glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA)) or the
-// edit-mode glowing outline + corner handles (isOutline == 1, premultiplied
-// GL_ONE/GL_ONE_MINUS_SRC_ALPHA) from the persistent unit-quad VBO into the
-// currently bound FBO, then restores all modified GL state cleanly (L1, L2).
-static int drawPtWinQuadEyes(XrCtx* ctx, int isOutline,
-                             int eyeW, int eyeH, const XrView views[ROOM_EYES],
-                             float farZ, int restoreDepthTest) {
+// Steps the smooth ~150 ms head-inside-box full-passthrough fade once per
+// display frame (called before room and backdrop rendering so both see the
+// exact same fade value). Triggers when the head or either stereo eye is
+// inside the 3D volume or within ROOM_NEAR_M (5 cm) of its boundary.
+void updatePassthroughWindowHeadFade(XrCtx* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (!ctx->shouldRender || ctx->sessionState != XR_SESSION_STATE_FOCUSED
+            || ctx->splash.phase != SPLASH_GONE || !ptWinShowsCutout(ctx)) {
+        ctx->ptWinHeadFadeProg = 0.0f;
+        ctx->ptWinHeadFade = 0.0f;
+        ctx->ptWinHeadFadeLastNs = 0;
+        return;
+    }
+    int64_t tNow = ctx->predictedDisplayTime;
+    float dt = 0.0f;
+    if (ctx->ptWinHeadFadeLastNs != 0 && tNow > ctx->ptWinHeadFadeLastNs) {
+        dt = (float)((double)(tNow - ctx->ptWinHeadFadeLastNs) * 1e-9);
+    }
+    ctx->ptWinHeadFadeLastNs = tNow;
+
+    XrPosef headPose;
+    int targetInside = 0;
+    if (locateHeadInLocal(ctx, &headPose)) {
+        float halfIpd = ctx->eyeSeparationValid ? (ctx->eyeSeparationM * 0.5f) : 0.032f;
+        targetInside = ptWinHeadPoseInBox(&ctx->ptWin, headPose, halfIpd, ROOM_NEAR_M);
+    }
+    ctx->ptWinHeadFade = ptWinStepFade(&ctx->ptWinHeadFadeProg, targetInside, dt,
+                                       PT_WIN_HEAD_FADE_S);
+}
+
+// Renders the analytic 3D rounded-box passthrough cutout into the currently
+// bound FBO (room or half-res backdrop) with zero face overlap / double-darkening
+// and linear-light sRGB blending. Uses a front-face-culled bounding box during
+// normal viewing (skipping ~80-90% of pixels) and switches seamlessly to a
+// fullscreen NDC pass whenever an eye is within 16 cm of the box or during the
+// 150 ms head-inside fade so near-plane clipping can never happen.
+static int drawPtWinCutEyes(XrCtx* ctx, int eyeW, int eyeH,
+                            const XrView views[ROOM_EYES],
+                            float farZ, int restoreDepthTest) {
+    if (!ensurePtWinPrograms(ctx) || !ctx->ptWin.hasRegion) {
+        return 0;
+    }
+    Vec3 midCenter, halfExt;
+    ptWinBoxLocalCenterAndHalfExtents(&ctx->ptWin, &midCenter, &halfExt);
+    float cosY = cosf(ctx->ptWin.yaw);
+    float sinY = sinf(ctx->ptWin.yaw);
+    float feather = ctx->ptWin.feather > 1e-5f ? ctx->ptWin.feather : PT_WIN_FEATHER_M;
+    float clipFar = farZ > 1.0f ? farZ : ROOM_FAR_MIN_M;
+
+    float boxModel[16] = {
+        cosY,  0.0f, -sinY, 0.0f,
+        0.0f,  1.0f,  0.0f, 0.0f,
+        sinY,  0.0f,  cosY, 0.0f,
+        midCenter.x, midCenter.y, midCenter.z, 1.0f
+    };
+
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glEnableVertexAttribArray(0);
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA);
+
+    glUseProgram(ctx->ptWinCutProgram);
+    glUniform3f(ctx->ptWinCutOuterHalfExtUniform,
+                halfExt.x + feather, halfExt.y + feather, halfExt.z + feather);
+    glUniform4f(ctx->ptWinCutBoxHalfExtRadUniform,
+                halfExt.x, halfExt.y, halfExt.z, ctx->ptWin.cornerRadius);
+    glUniform1f(ctx->ptWinCutFeatherUniform, feather);
+    glUniform1f(ctx->ptWinCutHeadFadeUniform, ctx->ptWinHeadFade);
+
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
+        Vec3 eyePos = {
+            views[eye].pose.position.x,
+            views[eye].pose.position.y,
+            views[eye].pose.position.z
+        };
+        Vec3 rayOriginLocal = ptWinWorldToBoxLocal(&ctx->ptWin, eyePos);
+        glUniform3f(ctx->ptWinCutRayOriginUniform,
+                    rayOriginLocal.x, rayOriginLocal.y, rayOriginLocal.z);
+
+        float eyeSdf = ptWinBoxPointSdf(&ctx->ptWin, eyePos);
+        int useFullScreen = (ctx->ptWinHeadFade > 1e-4f || eyeSdf <= 0.16f) ? 1 : 0;
+        glUniform1i(ctx->ptWinCutFullScreenUniform, useFullScreen);
+
+        if (useFullScreen) {
+            XrQuaternionf qEye = quatNorm(views[eye].pose.orientation);
+            Vec3 ex = ptWinWorldDirToBoxLocal(&ctx->ptWin, quatRotate(qEye, (Vec3){ 1.0f, 0.0f, 0.0f }));
+            Vec3 ey = ptWinWorldDirToBoxLocal(&ctx->ptWin, quatRotate(qEye, (Vec3){ 0.0f, 1.0f, 0.0f }));
+            Vec3 ez = ptWinWorldDirToBoxLocal(&ctx->ptWin, quatRotate(qEye, (Vec3){ 0.0f, 0.0f, 1.0f }));
+            float rot9[9] = {
+                ex.x, ex.y, ex.z,
+                ey.x, ey.y, ey.z,
+                ez.x, ez.y, ez.z
+            };
+            glUniformMatrix3fv(ctx->ptWinCutEyeToBoxRotUniform, 1, GL_FALSE, rot9);
+            glUniform4f(ctx->ptWinCutFovTangentsUniform,
+                        tanf(views[eye].fov.angleLeft), tanf(views[eye].fov.angleRight),
+                        tanf(views[eye].fov.angleDown), tanf(views[eye].fov.angleUp));
+            glDisable(GL_CULL_FACE);
+            glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        } else {
+            float proj[16];
+            float view[16];
+            float viewProj[16];
+            float boxViewProj[16];
+            projectionFromFov(proj, views[eye].fov, ROOM_NEAR_M, clipFar);
+            viewFromPose(view, views[eye].pose);
+            matMul(viewProj, proj, view);
+            matMul(boxViewProj, viewProj, boxModel);
+            glUniformMatrix4fv(ctx->ptWinCutBoxViewProjUniform, 1, GL_FALSE, boxViewProj);
+            glFrontFace(GL_CCW);
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_FRONT);
+            glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinBoxVbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->ptWinBoxIbo);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (const void*)0);
+            glDrawElements(GL_TRIANGLES, 36, GL_UNSIGNED_SHORT, (const void*)0);
+        }
+    }
+
+    glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+    glDisable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+    if (restoreDepthTest) {
+        glEnable(GL_DEPTH_TEST);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(2);
+    glDisableVertexAttribArray(3);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glUseProgram(0);
+    return 1;
+}
+
+// Renders the edit-mode glowing desk outline + four corner handles AND a faint
+// 3D volume wireframe (4 vertical corner ribbons + top rounded rectangle at low
+// alpha, gently brightened while adjusting box height).
+static int drawPtWinOutlineEyes(XrCtx* ctx, int eyeW, int eyeH,
+                                const XrView views[ROOM_EYES],
+                                float farZ, int restoreDepthTest) {
     if (!ensurePtWinPrograms(ctx) || !ctx->ptWin.hasRegion) {
         return 0;
     }
     float halfW = ctx->ptWin.width * 0.5f;
     float halfD = ctx->ptWin.depth * 0.5f;
+    float boxH = ptWinClampHeight(ctx->ptWin.boxHeight);
     float qx = halfW + PT_WIN_QUAD_MARGIN_M;
     float qz = halfD + PT_WIN_QUAD_MARGIN_M;
     float cosY = cosf(ctx->ptWin.yaw);
     float sinY = sinf(ctx->ptWin.yaw);
     float clipFar = farZ > 1.0f ? farZ : ROOM_FAR_MIN_M;
+    double sec = (double)(nowNs() % 10000000000LL) * 1e-9;
+    float pulse = 0.88f + 0.12f * sinf((float)(sec * 4.5));
+    float volumeAlpha = ctx->ptWinEdit.heightAdjusting ? 0.55f : 0.28f;
+    float edgeAlpha = ctx->ptWinEdit.heightAdjusting ? 0.50f : 0.25f;
 
-    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)0);
 
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    GLint uViewProj;
-    if (!isOutline) {
-        glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA);
-        glUseProgram(ctx->ptWinCutProgram);
-        glUniform3f(ctx->ptWinCutCenterUniform,
-                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
-        glUniform2f(ctx->ptWinCutCosSinUniform, cosY, sinY);
-        glUniform2f(ctx->ptWinCutQuadHalfUniform, qx, qz);
-        glUniform4f(ctx->ptWinCutRectUniform,
-                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
-        uViewProj = ctx->ptWinCutViewProjUniform;
-    } else {
-        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glUseProgram(ctx->ptWinOutlineProgram);
-        glUniform3f(ctx->ptWinOutlineCenterUniform,
-                    ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
-        glUniform2f(ctx->ptWinOutlineCosSinUniform, cosY, sinY);
-        glUniform2f(ctx->ptWinOutlineQuadHalfUniform, qx, qz);
-        glUniform4f(ctx->ptWinOutlineRectUniform,
-                    halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
-        glUniform1i(ctx->ptWinOutlineHoverCornerUniform, ctx->ptWinEdit.hoverCorner);
-        glUniform1i(ctx->ptWinOutlineActiveCornerUniform, ctx->ptWinEdit.activeCorner);
-        double sec = (double)(nowNs() % 10000000000LL) * 1e-9;
-        float pulse = 0.88f + 0.12f * sinf((float)(sec * 4.5));
-        glUniform1f(ctx->ptWinOutlinePulseUniform, pulse);
-        uViewProj = ctx->ptWinOutlineViewProjUniform;
-    }
-
+    float viewProjEyes[ROOM_EYES][16];
     for (int eye = 0; eye < ROOM_EYES; eye++) {
-        glViewport(eye * eyeW, 0, eyeW, eyeH);
         float proj[16];
         float view[16];
-        float viewProj[16];
         projectionFromFov(proj, views[eye].fov, ROOM_NEAR_M, clipFar);
         viewFromPose(view, views[eye].pose);
-        matMul(viewProj, proj, view);
-        glUniformMatrix4fv(uViewProj, 1, GL_FALSE, viewProj);
+        matMul(viewProjEyes[eye], proj, view);
+    }
+
+    // 1. Faint vertical corner edges (behind horizontal outlines).
+    glUseProgram(ctx->ptWinEdgeProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinEdgeVbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->ptWinEdgeIbo);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (const void*)0);
+    glUniform3f(ctx->ptWinEdgeCenterUniform,
+                ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+    glUniform2f(ctx->ptWinEdgeCosSinUniform, cosY, sinY);
+    glUniform4f(ctx->ptWinEdgeRectUniform, halfW, halfD, ctx->ptWin.cornerRadius, boxH);
+    glUniform1f(ctx->ptWinEdgeHalfWidthUniform, 0.012f);
+    glUniform1f(ctx->ptWinEdgeAlphaUniform, edgeAlpha);
+    glUniform1f(ctx->ptWinEdgePulseUniform, pulse);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
+        glUniformMatrix4fv(ctx->ptWinEdgeViewProjUniform, 1, GL_FALSE, viewProjEyes[eye]);
+        glUniform3f(ctx->ptWinEdgeEyePosUniform,
+                    views[eye].pose.position.x,
+                    views[eye].pose.position.y,
+                    views[eye].pose.position.z);
+        glDrawElements(GL_TRIANGLES, 24, GL_UNSIGNED_SHORT, (const void*)0);
+    }
+
+    // 2. Faint top rounded rectangle + full-brightness desk outline with corner handles.
+    glUseProgram(ctx->ptWinOutlineProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->ptWinQuadVbo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)0);
+    glUniform2f(ctx->ptWinOutlineCosSinUniform, cosY, sinY);
+    glUniform2f(ctx->ptWinOutlineQuadHalfUniform, qx, qz);
+    glUniform4f(ctx->ptWinOutlineRectUniform,
+                halfW, halfD, ctx->ptWin.cornerRadius, ctx->ptWin.feather);
+    glUniform1i(ctx->ptWinOutlineHoverCornerUniform, ctx->ptWinEdit.hoverCorner);
+    glUniform1i(ctx->ptWinOutlineActiveCornerUniform, ctx->ptWinEdit.activeCorner);
+    glUniform1f(ctx->ptWinOutlinePulseUniform, pulse);
+
+    // Top rectangle (faint, no corner handles)
+    glUniform3f(ctx->ptWinOutlineCenterUniform,
+                ctx->ptWin.center.x, ctx->ptWin.center.y + boxH, ctx->ptWin.center.z);
+    glUniform1f(ctx->ptWinOutlineAlphaUniform, volumeAlpha);
+    glUniform1i(ctx->ptWinOutlineShowCornersUniform, 0);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
+        glUniformMatrix4fv(ctx->ptWinOutlineViewProjUniform, 1, GL_FALSE, viewProjEyes[eye]);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    // Desk plane rectangle (crisp amber + four corner resize handles)
+    glUniform3f(ctx->ptWinOutlineCenterUniform,
+                ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z);
+    glUniform1f(ctx->ptWinOutlineAlphaUniform, 1.0f);
+    glUniform1i(ctx->ptWinOutlineShowCornersUniform, 1);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
+        glUniformMatrix4fv(ctx->ptWinOutlineViewProjUniform, 1, GL_FALSE, viewProjEyes[eye]);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
 
@@ -1325,29 +1599,37 @@ void renderRoom(XrCtx* ctx) {
         glDisable(GL_FRAMEBUFFER_SRGB_EXT);
     }
 
-    glClearColor(ctx->roomClear[0], ctx->roomClear[1], ctx->roomClear[2], 1.0f);
-    glClearDepthf(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glEnable(GL_DEPTH_TEST);
+    int fullHeadPassthrough = ptWinShowsCutout(ctx) && ctx->ptWinHeadFade >= 0.9999f;
+    if (fullHeadPassthrough) {
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    } else {
+        glClearColor(ctx->roomClear[0], ctx->roomClear[1], ctx->roomClear[2], 1.0f);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
 
-    // Nothing until the room's model and atlas have both landed: the clear
-    // above is the whole pass until they do
-    if (ctx->roomIndexCount > 0) {
-        drawRoomEyes(ctx);
+        // Nothing until the room's model and atlas have both landed: the clear
+        // above is the whole pass until they do
+        if (ctx->roomIndexCount > 0) {
+            drawRoomEyes(ctx);
+        }
     }
 
-    int cutDrawn = 0;
+    int cutDrawn = fullHeadPassthrough ? 1 : 0;
     int outlineDrawn = 0;
-    if (ptWinShowsCutout(ctx)) {
-        cutDrawn = drawPtWinQuadEyes(ctx, 0, ctx->roomEyeWidth, ctx->roomEyeHeight,
-                                     ctx->roomViews, ctx->roomFarZ, 1);
+    if (ptWinShowsCutout(ctx) && !fullHeadPassthrough) {
+        cutDrawn = drawPtWinCutEyes(ctx, ctx->roomEyeWidth, ctx->roomEyeHeight,
+                                    ctx->roomViews, ctx->roomFarZ, 1);
     }
     if (ptWinShowsOutline(ctx)) {
-        outlineDrawn = drawPtWinQuadEyes(ctx, 1, ctx->roomEyeWidth, ctx->roomEyeHeight,
-                                         ctx->roomViews, ctx->roomFarZ, 1);
+        outlineDrawn = drawPtWinOutlineEyes(ctx, ctx->roomEyeWidth, ctx->roomEyeHeight,
+                                            ctx->roomViews, ctx->roomFarZ, 1);
     }
     ctx->ptWinRoomHasCut = (cutDrawn || outlineDrawn) ? 1 : 0;
     ctx->ptWinRoomGen = ctx->ptWinStateGen;
+    ctx->ptWinRoomHeadFade = ptWinShowsCutout(ctx) ? ctx->ptWinHeadFade : 0.0f;
 
     if (roomTiming) {
         pfnEndQuery(GL_TIME_ELAPSED_EXT);
@@ -1417,7 +1699,8 @@ static void renderPtBackdrop(XrCtx* ctx, int envKind) {
 
     int inFullPt = (envKind == 3);
     int inDim = (envKind == 2);
-    if (inFullPt) {
+    int fullHeadPassthrough = ptWinShowsCutout(ctx) && !inFullPt && ctx->ptWinHeadFade >= 0.9999f;
+    if (inFullPt || fullHeadPassthrough) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     } else if (inDim) {
         glClearColor(0.0f, 0.0f, 0.0f, (float)DIMMER_ALPHA_BYTE / 255.0f);
@@ -1426,13 +1709,13 @@ static void renderPtBackdrop(XrCtx* ctx, int envKind) {
     }
     glClear(GL_COLOR_BUFFER_BIT);
 
-    if (ptWinShowsCutout(ctx) && !inFullPt) {
-        drawPtWinQuadEyes(ctx, 0, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
-                          ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
+    if (ptWinShowsCutout(ctx) && !inFullPt && !fullHeadPassthrough) {
+        drawPtWinCutEyes(ctx, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
+                         ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
     }
     if (ptWinShowsOutline(ctx)) {
-        drawPtWinQuadEyes(ctx, 1, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
-                          ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
+        drawPtWinOutlineEyes(ctx, ctx->ptBackdropEyeW, ctx->ptBackdropEyeH,
+                             ctx->ptBackdropViews, ROOM_FAR_MIN_M, 0);
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1461,12 +1744,16 @@ void updatePassthroughWindowLayersIfNeeded(XrCtx* ctx) {
     int inRoom = roomEffective(ctx) > 0 && !ctx->passthrough;
     if (inRoom) {
         int wantRoomCut = (ptWinShowsCutout(ctx) || ptWinShowsOutline(ctx)) ? 1 : 0;
+        float curFade = ptWinShowsCutout(ctx) ? ctx->ptWinHeadFade : 0.0f;
+        int fadeChanged = fabsf(curFade - ctx->ptWinRoomHeadFade) > 1e-4f ? 1 : 0;
         int needsExtraRoomPass = !ctx->roomRenderedThisFrame
                 && (ctx->ptWinRoomHasCut != wantRoomCut
+                    || fadeChanged
                     || (wantRoomCut && (ctx->ptWinRoomGen != ctx->ptWinStateGen
                                         || !ctx->roomRendered
                                         || ptWinShowsOutline(ctx))));
-        if (!needsExtraRoomPass && wantRoomCut && !ctx->roomRenderedThisFrame) {
+        if (!needsExtraRoomPass && wantRoomCut && !ctx->roomRenderedThisFrame
+                && curFade < 0.9999f) {
             XrPosef curHead;
             int curHeadValid = locateHeadInLocal(ctx, &curHead);
             if (ptWinRoomNeedsParallaxRefresh(ctx->roomRenderedThisFrame,
