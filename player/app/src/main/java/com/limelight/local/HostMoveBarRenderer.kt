@@ -140,9 +140,9 @@ class HostMoveBarRenderer {
     private fun drawGripDots(canvas: Canvas, x0: Float, cy: Float, color: Int) {
         paint.style = Paint.Style.FILL
         paint.color = color
-        val r = 3.2f
-        val colStep = 10.5f
-        val rowStep = 11.0f
+        val r = 3.8f
+        val colStep = 12.0f
+        val rowStep = 13.0f
         val startX = x0 + r + 1f
         val topY = cy - rowStep * 0.5f
         val botY = cy + rowStep * 0.5f
@@ -178,13 +178,13 @@ class HostMoveBarRenderer {
         const val TEX_W = XrShared.HOST_BAR_TEX_W
         const val TEX_H = XrShared.HOST_BAR_TEX_H
 
-        private const val LABEL_TEXT_PX = 31f
-        private const val PILL_OUTER_PAD_X = 20f
-        private const val PILL_OUTER_PAD_Y = 12f
-        private const val PILL_INNER_PAD_X = 34f
-        private const val PILL_MIN_W = 248f
-        private const val GRIP_W = 30f
-        private const val GRIP_GAP = 16f
+        private const val LABEL_TEXT_PX = 38f
+        private const val PILL_OUTER_PAD_X = 16f
+        private const val PILL_OUTER_PAD_Y = 8f
+        private const val PILL_INNER_PAD_X = 38f
+        private const val PILL_MIN_W = 310f
+        private const val GRIP_W = 34f
+        private const val GRIP_GAP = 18f
 
         private const val COLOR_BG_REST = 0xCC14171E.toInt()
         private const val COLOR_BG_HOVER = 0xE61D222D.toInt()

@@ -88,11 +88,11 @@
 #define HOST_ATLAS_W       (HOST_OUTLINE_TEX_W + HOST_BAR_TEX_W)
 #define HOST_ATLAS_H       HOST_OUTLINE_TEX_H
 // Visible Dreama Host move-bar capsule proportions (as fractions of screen width)
-#define HOST_BAR_WIDTH_FRAC  0.24f
+#define HOST_BAR_WIDTH_FRAC  0.30f
 #define HOST_BAR_VIS_H_FRAC  (HOST_BAR_WIDTH_FRAC * (float)HOST_BAR_TEX_H / (float)HOST_BAR_TEX_W)
 #define HOST_BAR_QUAD_H_FRAC (HOST_BAR_WIDTH_FRAC * (float)HOST_ATLAS_H / (float)HOST_BAR_TEX_W)
-#define HOST_BAR_DROP_FRAC   0.048f
-#define HOST_BAR_HOVER_X     1.30f
+#define HOST_BAR_DROP_FRAC   0.054f
+#define HOST_BAR_HOVER_X     1.25f
 
 // The buttons in the bar's row, numbered for the placement below
 #define BAR_SLOT_ENV    0

@@ -977,17 +977,18 @@ void xrMultiScreenBuildHoverOutlineRGBA(unsigned char* outRgba, int width, int h
     memset(outRgba, 0, (size_t)width * (size_t)height * 4);
 
     // Thin, quiet cool-white hairline border matching the primary screen's restrained
-    // visual language: ~2 px crisp stroke + faint 2 px soft outer sheen at low alpha
-    // (~34% peak), inset by 4 px so edges stay crisp and never clip or dominate the view.
-    const float margin = 4.0f;
-    const float radius = 10.0f;
+    // visual language: ~1.8 px crisp inner hairline (~38% alpha) with a delicate dark
+    // outer contrast rim (~26% alpha) so it stays subtle on dark desktops and cleanly
+    // legible on bright white pages without dominating the view.
+    const float margin = 2.5f;
+    const float radius = 4.0f;
     const float halfW = (float)width * 0.5f - margin;
     const float halfH = (float)height * 0.5f - margin;
     const float cx = (float)width * 0.5f;
     const float cy = (float)height * 0.5f;
-    const float strokeHalf = 0.95f; // ~2 px crisp hairline
-    const float feather = 1.0f;
-    const float peakAlpha = 0.34f;  // Subtle, never bright opaque white
+    const float strokeHalf = 0.9f;  // ~1.8 px crisp hairline
+    const float feather = 0.9f;
+    const float peakAlpha = 0.38f;  // Subtle, never bright opaque white
 
     for (int y = 0; y < height; y++) {
         float py = (float)y + 0.5f;
@@ -1003,23 +1004,27 @@ void xrMultiScreenBuildHoverOutlineRGBA(unsigned char* outRgba, int width, int h
             float sdf = outside + inside - radius; // 0 right on rounded rect perimeter
             float dist = fabsf(sdf);
 
-            // Crisp hairline core
+            // Crisp cool-white hairline core centered at sdf == 0
             float core = clamp01f((strokeHalf - dist) / feather + 0.5f);
-            // Very soft dark-room / light-room contrast halo right outside core
-            float halo = 0.0f;
-            if (dist < 3.5f) {
-                float t = 1.0f - dist / 3.5f;
-                halo = t * t * 0.09f;
-            }
-            float a = core * peakAlpha + (1.0f - core) * halo;
-            a = clamp01f(a);
+            float whiteA = core * peakAlpha;
 
-            // Cool off-white (#ECF0F6), premultiplied RGBA8
+            // Whisper-subtle dark outer contrast rim (centered ~1.4 px outside core)
+            float darkDist = fabsf(sdf - 1.4f);
+            float darkCov = clamp01f((0.75f - darkDist) / 0.85f + 0.5f);
+            float darkA = darkCov * 0.26f * (1.0f - core);
+
+            // Porter-Duff composite white core over dark contrast rim (premultiplied RGBA8)
+            float outA = whiteA + darkA * (1.0f - whiteA);
+            outA = clamp01f(outA);
+            float pr = 236.0f * whiteA + 10.0f * darkA * (1.0f - whiteA);
+            float pg = 240.0f * whiteA + 13.0f * darkA * (1.0f - whiteA);
+            float pb = 246.0f * whiteA + 20.0f * darkA * (1.0f - whiteA);
+
             unsigned char* p = outRgba + ((size_t)y * (size_t)width + (size_t)x) * 4;
-            p[0] = (unsigned char)roundf(236.0f * a);
-            p[1] = (unsigned char)roundf(240.0f * a);
-            p[2] = (unsigned char)roundf(246.0f * a);
-            p[3] = (unsigned char)roundf(255.0f * a);
+            p[0] = (unsigned char)roundf(pr < 0.0f ? 0.0f : (pr > 255.0f ? 255.0f : pr));
+            p[1] = (unsigned char)roundf(pg < 0.0f ? 0.0f : (pg > 255.0f ? 255.0f : pg));
+            p[2] = (unsigned char)roundf(pb < 0.0f ? 0.0f : (pb > 255.0f ? 255.0f : pb));
+            p[3] = (unsigned char)roundf(255.0f * outA);
         }
     }
 }
