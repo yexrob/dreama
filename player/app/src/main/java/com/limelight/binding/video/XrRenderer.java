@@ -2069,7 +2069,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     nativeSetStreamOptions(nativeCtx, streamCells[0], streamCells[1], streamCells[2]);
                     if (alphaBlendSupported && prefsContext != null) {
                         com.limelight.local.PassthroughWindowConfig ptCfg =
-                                com.limelight.local.PassthroughWindowStore.read(
+                                com.limelight.local.PassthroughWindowStore.readFromPrefs(
                                         PreferenceManager.getDefaultSharedPreferences(prefsContext),
                                         SESSION_KIND_MOONLIGHT);
                         ptWinEnabled = ptCfg.getEnabled();
@@ -4488,7 +4488,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             }
 
             if (dirty && prefsContext != null) {
-                com.limelight.local.PassthroughWindowStore.save(
+                com.limelight.local.PassthroughWindowStore.saveToPrefs(
                         PreferenceManager.getDefaultSharedPreferences(prefsContext),
                         SESSION_KIND_MOONLIGHT,
                         new com.limelight.local.PassthroughWindowConfig(

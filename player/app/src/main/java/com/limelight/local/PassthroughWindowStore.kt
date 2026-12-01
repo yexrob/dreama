@@ -138,7 +138,7 @@ object PassthroughWindowStore {
     }
 
     @JvmStatic
-    fun read(prefs: SharedPreferences, sessionKind: Int): PassthroughWindowConfig =
+    fun readFromPrefs(prefs: SharedPreferences, sessionKind: Int): PassthroughWindowConfig =
         read(AndroidPrefsStore(prefs), sessionKind)
 
     @JvmStatic
@@ -161,7 +161,7 @@ object PassthroughWindowStore {
     }
 
     @JvmStatic
-    fun save(prefs: SharedPreferences, sessionKind: Int, config: PassthroughWindowConfig) {
+    fun saveToPrefs(prefs: SharedPreferences, sessionKind: Int, config: PassthroughWindowConfig) {
         save(AndroidPrefsStore(prefs), sessionKind, config)
     }
 
