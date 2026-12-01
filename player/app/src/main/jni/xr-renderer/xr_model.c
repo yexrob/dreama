@@ -104,6 +104,7 @@ static int initModelPass(XrCtx* ctx) {
     ctx->modelProgram = program;
     ctx->modelViewProjUniform = glGetUniformLocation(program, "u_viewproj");
     ctx->modelMatrixUniform = glGetUniformLocation(program, "u_model");
+    ctx->modelAlphaUniform = glGetUniformLocation(program, "u_alpha");
 
     if (!ensureModelSwapchain(ctx)) {
         return 0;
@@ -459,16 +460,36 @@ void updateControllerModels(XrCtx* ctx) {
         }
     }
 
-    // The hands' poses, smoothed over the time between the frames shown. A
-    // hand that goes lands on its pose and fades in again when it is back.
+    // The hands' poses and per-model passthrough-volume fade (~150 ms), smoothed
+    // over the time between display frames. Only fades while the cutout is active
+    // and NOT in edit mode (where the ray & hand are needed for placement).
     float dt = 0.0f;
     if (live && ctx->handLastTime != 0 && ctx->predictedDisplayTime > ctx->handLastTime) {
         dt = (float)((double)(ctx->predictedDisplayTime - ctx->handLastTime) * 1e-9);
     }
     ctx->handLastTime = live ? ctx->predictedDisplayTime : 0;
+    int ptCutoutActive = ptWinShowsCutout(ctx) ? 1 : 0;
+    int ptEditing = (ctx->ptWinEdit.mode != PT_EDIT_OFF) ? 1 : 0;
     for (int h = 0; h < HAND_COUNT; h++) {
+        if (shown[h]) {
+            Vec3 modelPos = {
+                ctx->modelGrip[h].position.x,
+                ctx->modelGrip[h].position.y,
+                ctx->modelGrip[h].position.z
+            };
+            int hideInBox = ptCutoutActive
+                    && ptWinModelShouldFade(&ctx->ptWin, ptEditing, modelPos);
+            float hideFade = ptWinStepFade(&ctx->modelPtFadeProg[h], hideInBox, dt,
+                                           PT_WIN_MODEL_FADE_S);
+            ctx->modelPtAlpha[h] = 1.0f - hideFade;
+        }
+        else {
+            ctx->modelPtFadeProg[h] = 0.0f;
+            ctx->modelPtAlpha[h] = 1.0f;
+        }
         if (useHands && shown[h]) {
             poseHand(ctx, h, dt);
+            ctx->handAlpha[h] *= ctx->modelPtAlpha[h];
         }
         else {
             ctx->handFilter[h].valid = 0;
@@ -512,7 +533,7 @@ static void drawHandsForEye(XrCtx* ctx, const float* models) {
         glDepthFunc(pass == 0 ? GL_LESS : GL_LEQUAL);
         glUniform1f(ctx->handAlphaCutUniform, pass == 0 ? HAND_DEPTH_ALPHA_CUT : 0.0f);
         for (int h = 0; h < HAND_COUNT; h++) {
-            if (!ctx->modelShown[h] || ctx->handAlpha[h] <= 0.0f) {
+            if (!ctx->modelShown[h] || ctx->handAlpha[h] <= 0.005f) {
                 continue;
             }
             // The left hand is the right one mirrored, which turns its
@@ -607,13 +628,53 @@ static void drawControllers(XrCtx* ctx) {
         viewFromPose(view, ctx->modelViews[eye].pose);
         matMul(viewProj, proj, view);
         glUniformMatrix4fv(ctx->modelViewProjUniform, 1, GL_FALSE, viewProj);
+        // Draw fully opaque controllers first in a single pass.
+        glDisable(GL_BLEND);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LESS);
+        glUniform1f(ctx->modelAlphaUniform, 1.0f);
+        int anyFading = 0;
         for (int h = 0; h < HAND_COUNT; h++) {
-            if (!ctx->modelShown[h]) {
+            if (!ctx->modelShown[h] || ctx->modelPtAlpha[h] <= 0.005f) {
+                continue;
+            }
+            if (ctx->modelPtAlpha[h] < 0.999f) {
+                anyFading = 1;
                 continue;
             }
             glUniformMatrix4fv(ctx->modelMatrixUniform, 1, GL_FALSE, models[h]);
             glDrawElements(GL_TRIANGLES, (GLsizei)ctx->modelIndexCount, GL_UNSIGNED_INT,
                            (const void*)0);
+        }
+        // Any controller mid-fade (150 ms in/out of passthrough volume) draws
+        // depth-prepass then premultiplied color so back faces never bleed through.
+        if (anyFading) {
+            for (int h = 0; h < HAND_COUNT; h++) {
+                if (!ctx->modelShown[h] || ctx->modelPtAlpha[h] <= 0.005f
+                        || ctx->modelPtAlpha[h] >= 0.999f) {
+                    continue;
+                }
+                glUniformMatrix4fv(ctx->modelMatrixUniform, 1, GL_FALSE, models[h]);
+                glDisable(GL_BLEND);
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                glDepthMask(GL_TRUE);
+                glDepthFunc(GL_LESS);
+                glDrawElements(GL_TRIANGLES, (GLsizei)ctx->modelIndexCount, GL_UNSIGNED_INT,
+                               (const void*)0);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glDepthMask(GL_FALSE);
+                glDepthFunc(GL_LEQUAL);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                glUniform1f(ctx->modelAlphaUniform, ctx->modelPtAlpha[h]);
+                glDrawElements(GL_TRIANGLES, (GLsizei)ctx->modelIndexCount, GL_UNSIGNED_INT,
+                               (const void*)0);
+            }
+            glDisable(GL_BLEND);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDepthMask(GL_TRUE);
+            glDepthFunc(GL_LESS);
         }
     }
 }
@@ -950,6 +1011,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadControllerModel(JNIEnv* 
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     ctx->modelIndexCount = (int)info.indexCount;
     ctx->modelReady = 1;
+    if (controllerMeshBoundsFromVertices((const float*)(data + info.vertexOffset),
+                                         (int)info.vertexCount, ROOM_MESH_VERTEX_FLOATS,
+                                         &ctx->controllerBounds)) {
+        LOGEV("controller bounds: R y=[%.4f,%.4f] L y=[%.4f,%.4f] (%d/%d support verts)",
+              ctx->controllerBounds.hand[0].minBound.y, ctx->controllerBounds.hand[0].maxBound.y,
+              ctx->controllerBounds.hand[1].minBound.y, ctx->controllerBounds.hand[1].maxBound.y,
+              ctx->controllerBounds.hand[0].extremeCount,
+              ctx->controllerBounds.hand[1].extremeCount);
+    }
     LOGEV("controller model ready: %u vertices, %u triangles, %d bytes, %s", info.vertexCount,
           info.indexCount / 3, length, ctx->modelOn ? "shown" : "off for now");
 }

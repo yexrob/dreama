@@ -999,9 +999,11 @@ const char* const MODEL_FRAGMENT_SRC =
     "#version 300 es\n"
     "precision mediump float;\n"
     "in vec3 v_color;\n"
+    "uniform float u_alpha;\n"
     "out vec4 fragColor;\n"
     "void main() {\n"
-    "    fragColor = vec4(v_color, 1.0);\n"
+    "    float a = clamp(u_alpha, 0.0, 1.0);\n"
+    "    fragColor = vec4(v_color * a, a);\n"
     "}\n";
 
 // The hands drawn in place of the controller model (xr_hand.h). Each vertex

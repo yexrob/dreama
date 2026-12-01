@@ -1867,6 +1867,7 @@ typedef struct XrCtx {
     // handed it over
     int modelOn;
     int modelReady;
+    ControllerMeshBounds controllerBounds;
     GLuint modelVertexBuffer;
     GLuint modelIndexBuffer;
     int modelIndexCount;
@@ -1877,6 +1878,7 @@ typedef struct XrCtx {
     GLuint modelProgram;
     GLint modelViewProjUniform;
     GLint modelMatrixUniform;
+    GLint modelAlphaUniform;
     XrSwapchain modelSwapchain;
     uint32_t modelImageCount;
     XrSwapchainImageOpenGLESKHR* modelImages;
@@ -1903,6 +1905,10 @@ typedef struct XrCtx {
     XrSpace gripSpaces[HAND_COUNT];
     int modelShown[HAND_COUNT];
     XrPosef modelGrip[HAND_COUNT];
+    // Per-hand 150 ms fade-out inside the passthrough volume (only while cutout
+    // is active and NOT editing, so real hands typing aren't covered).
+    float modelPtFadeProg[HAND_COUNT];
+    float modelPtAlpha[HAND_COUNT];
     int modelsShowing;
     int modelsSaid;
     // The input pass synced the actions this frame, which the grips are read

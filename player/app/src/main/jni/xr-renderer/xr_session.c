@@ -1327,6 +1327,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->localCmdLockReady = 1;
     danmakuInit(ctx);
     danmakuZoneDragInit(&ctx->dmZoneDrag);
+    controllerMeshBoundsReset(&ctx->controllerBounds);
+    ctx->modelPtAlpha[HAND_LEFT] = 1.0f;
+    ctx->modelPtAlpha[HAND_RIGHT] = 1.0f;
     ptWinInitDefault(&ctx->ptWin);
     ptWinInitDefault(&ctx->ptWinCanonical);
     ptWinEditInit(&ctx->ptWinEdit);

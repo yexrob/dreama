@@ -1140,11 +1140,12 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
             ctx->ptWinEditEndedCmd = 1;
         }
         ctx->ptWinStateGen++;
-        LOGEV("ptwin: config enabled=%d hasRegion=%d frame=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
+        LOGEV("ptwin: config enabled=%d hasRegion=%d frame=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f h=%.2f yaw=%.2f",
               ctx->ptWinCanonical.enabled, ctx->ptWinCanonical.hasRegion,
               ctx->ptWinCanonical.frameKind,
               ctx->ptWinCanonical.center.x, ctx->ptWinCanonical.center.y, ctx->ptWinCanonical.center.z,
-              ctx->ptWinCanonical.width, ctx->ptWinCanonical.depth, ctx->ptWinCanonical.yaw);
+              ctx->ptWinCanonical.width, ctx->ptWinCanonical.depth, ctx->ptWinCanonical.boxHeight,
+              ctx->ptWinCanonical.yaw);
     }
     if (cmd.hasPtWinEnabled) {
         int wantOn = cmd.ptWinEnabledVal ? 1 : 0;
@@ -3735,6 +3736,13 @@ static void updateButtons(XrCtx* ctx, InputFrame* f, int hit, int suppressLeft,
 // tab/page navigation while the palette is open, and hovering or adjusting the
 // palette suppresses host scroll altogether.
 static void updateScroll(XrCtx* ctx, InputFrame* f, int hit) {
+    // Thumbstick Y adjusts 3D box height during passthrough-window editing;
+    // never let it scroll the remote desktop behind it.
+    if (ctx->ptWinEdit.mode != PT_EDIT_OFF) {
+        ctx->scrollCarry = 0.0f;
+        f->out[IN_SCROLL] = 0.0f;
+        return;
+    }
     int paletteOpen = ctx->palette.open && ctx->palettePose.visible;
     int paletteBusy = sessionHasPalette(ctx)
             && (ctx->palette.dragging || ctx->paletteSliderDragging);
@@ -5483,6 +5491,7 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_PT_WIN_CZ] = reportRect->center.z;
         out[IN_PT_WIN_W] = reportRect->width;
         out[IN_PT_WIN_D] = reportRect->depth;
+        out[IN_PT_WIN_H] = reportRect->boxHeight;
         out[IN_PT_WIN_YAW] = reportRect->yaw;
         out[IN_PT_WIN_FRAME] = (float)reportRect->frameKind;
         out[IN_PT_WIN_APPLIED_SEQ] = (float)ctx->ptWinAppliedSeq;
@@ -5646,12 +5655,70 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
 
     PtWinEditInput in;
     memset(&in, 0, sizeof(in));
-    in.headValid = f->headValid;
-    in.headPose = f->headPose;
-    in.aimValid = f->aimValid[h];
-    in.aimPose = f->aimPoses[h];
-    in.gripValid = f->aimValid[h];
-    in.gripPose = f->aimPoses[h];
+    // Always feed LOCAL-space poses into passthrough-window editing even when
+    // the video screen is head-locked (f->xform.toHead == 1).
+    if (ctx->headWorldPoseValid) {
+        in.headValid = 1;
+        in.headPose = ctx->headWorldPose;
+    } else if (!f->xform.toHead && f->headValid) {
+        in.headValid = 1;
+        in.headPose = f->headPose;
+    }
+
+    XrPosef localAimPose = f->aimPoses[h];
+    int localAimValid = f->aimValid[h];
+    if (localAimValid && f->xform.toHead) {
+        if (ctx->headWorldPoseValid) {
+            XrQuaternionf hq = quatNorm(ctx->headWorldPose.orientation);
+            Vec3 rotPos = quatRotate(hq, (Vec3){
+                localAimPose.position.x, localAimPose.position.y, localAimPose.position.z
+            });
+            localAimPose.position.x = ctx->headWorldPose.position.x + rotPos.x;
+            localAimPose.position.y = ctx->headWorldPose.position.y + rotPos.y;
+            localAimPose.position.z = ctx->headWorldPose.position.z + rotPos.z;
+            localAimPose.orientation = quatNorm(quatMul(hq, localAimPose.orientation));
+        } else {
+            localAimValid = 0;
+        }
+    }
+    in.aimValid = localAimValid;
+    in.aimPose = localAimPose;
+
+    int isCtrl = (ctx->profileKind[h] == PROFILE_CONTROLLER) ? 1 : 0;
+    in.isController = isCtrl;
+    in.leftHand = (h == HAND_LEFT) ? 1 : 0;
+    in.controllerBounds = &ctx->controllerBounds;
+    in.stickY = (isCtrl && !ctx->padMode && !chordHasStickClick(ctx)) ? f->stick[h].y : 0.0f;
+    in.dt = f->dt;
+
+    if (isCtrl) {
+        int gripOk = 0;
+        if (ctx->gripSpaces[h] != XR_NULL_HANDLE) {
+            XrSpaceLocation gripLoc = { XR_TYPE_SPACE_LOCATION };
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT
+                    | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (XR_SUCCEEDED(xrLocateSpace(ctx->gripSpaces[h], ctx->localSpace,
+                                           ctx->predictedDisplayTime, &gripLoc))
+                    && (gripLoc.locationFlags & need) == need) {
+                in.gripValid = 1;
+                in.gripPose = gripLoc.pose;
+                gripOk = 1;
+                if (localAimValid) {
+                    ctx->lastGripInAim[h] = poseInFrame(localAimPose, gripLoc.pose);
+                    ctx->hasLastGripInAim[h] = 1;
+                }
+            }
+        }
+        if (!gripOk && localAimValid && ctx->hasLastGripInAim[h]) {
+            in.gripPose = paletteResolveGripFallbackFromAim(localAimPose,
+                                                            &ctx->lastGripInAim[h], 1);
+            in.gripValid = 1;
+        }
+    } else {
+        in.gripValid = localAimValid;
+        in.gripPose = localAimPose;
+    }
+
     // Once a trigger drag/resize has started in edit mode, track the raw trigger level
     // until release; ignore triggers swallowed by a preceding palette/picker click.
     int holdingEditTrigger = (ctx->ptWinEdit.mode == PT_EDIT_PLACE_DRAG
@@ -5665,6 +5732,7 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
     in.uiBlocked = uiBlocked;
 
     PtWinEditMode modeBefore = ctx->ptWinEdit.mode;
+    int wasHeightAdjusting = ctx->ptWinEdit.heightAdjusting;
     PtWinEditResult res;
     ptWinEditStep(&ctx->ptWinEdit, &ctx->ptWin, &in, &res);
 
@@ -5672,6 +5740,11 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
     if (res.rectChanged || res.committed || res.cancelled) {
         shouldPersist = ptWinSyncCanonicalFromLocal(ctx);
         ctx->ptWinStateGen++;
+    } else if (wasHeightAdjusting && !ctx->ptWinEdit.heightAdjusting) {
+        // Thumbstick returned to neutral after height adjustment: persist cleanly.
+        if (ptWinSyncCanonicalFromLocal(ctx)) {
+            ctx->ptWinDirtyOut = 1;
+        }
     }
 
     if (bEdge || bNow) {
@@ -5694,11 +5767,11 @@ static int updatePassthroughWindowEdit(XrCtx* ctx, InputFrame* f,
         }
         ctx->ptWinCommitToastOut = 1;
         ctx->clickPending = 1;
-        LOGEV("ptwin: committed frame=%d tempLocal=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f yaw=%.2f",
+        LOGEV("ptwin: committed frame=%d tempLocal=%d center=(%.2f,%.2f,%.2f) size=%.2fx%.2f h=%.2f yaw=%.2f",
               ctx->ptWinTempLocalActive ? PT_WIN_FRAME_LOCAL : ctx->ptWinCanonical.frameKind,
               ctx->ptWinTempLocalActive,
               ctx->ptWin.center.x, ctx->ptWin.center.y, ctx->ptWin.center.z,
-              ctx->ptWin.width, ctx->ptWin.depth, ctx->ptWin.yaw);
+              ctx->ptWin.width, ctx->ptWin.depth, ctx->ptWin.boxHeight, ctx->ptWin.yaw);
     } else if (res.cancelled) {
         if (shouldPersist) {
             ctx->ptWinDirtyOut = 1;
@@ -6150,13 +6223,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
                 && ctx->ptWinEditHandActive >= 0 && ctx->ptWinEditHandActive < HAND_COUNT
                 && f.aimValid[ctx->ptWinEditHandActive]) {
             int eh = ctx->ptWinEditHandActive;
+            Vec3 hitFrame = ctx->ptWinEdit.beamHit;
+            if (f.xform.toHead && f.xform.ok) {
+                XrPosef hp = { { 0.0f, 0.0f, 0.0f, 1.0f }, { hitFrame.x, hitFrame.y, hitFrame.z } };
+                XrPosef inView = poseInFrame(f.xform.head, hp);
+                hitFrame = (Vec3){ inView.position.x, inView.position.y, inView.position.z };
+            }
             ctx->beamStart = f.aimPoses[eh].position;
-            ctx->beamEnd.x = ctx->ptWinEdit.beamHit.x;
-            ctx->beamEnd.y = ctx->ptWinEdit.beamHit.y;
-            ctx->beamEnd.z = ctx->ptWinEdit.beamHit.z;
+            ctx->beamEnd.x = hitFrame.x;
+            ctx->beamEnd.y = hitFrame.y;
+            ctx->beamEnd.z = hitFrame.z;
             ctx->beamVisible = 1;
             ctx->beamFree = 0;
-            ctx->beamDotOnly = !beamEndAhead(f.aimPoses[eh], ctx->ptWinEdit.beamHit);
+            ctx->beamDotOnly = !beamEndAhead(f.aimPoses[eh], hitFrame);
         } else if (f.hand >= 0 && f.hover != HOVER_NONE && f.hover != HOVER_SCREEN && !rayHidden) {
             beamToFurniture(ctx, &f);
         }
@@ -6196,13 +6275,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             && ctx->ptWinEditHandActive >= 0 && ctx->ptWinEditHandActive < HAND_COUNT
             && f.aimValid[ctx->ptWinEditHandActive]) {
         int eh = ctx->ptWinEditHandActive;
+        Vec3 hitFrame = ctx->ptWinEdit.beamHit;
+        if (f.xform.toHead && f.xform.ok) {
+            XrPosef hp = { { 0.0f, 0.0f, 0.0f, 1.0f }, { hitFrame.x, hitFrame.y, hitFrame.z } };
+            XrPosef inView = poseInFrame(f.xform.head, hp);
+            hitFrame = (Vec3){ inView.position.x, inView.position.y, inView.position.z };
+        }
         ctx->beamStart = f.aimPoses[eh].position;
-        ctx->beamEnd.x = ctx->ptWinEdit.beamHit.x;
-        ctx->beamEnd.y = ctx->ptWinEdit.beamHit.y;
-        ctx->beamEnd.z = ctx->ptWinEdit.beamHit.z;
+        ctx->beamEnd.x = hitFrame.x;
+        ctx->beamEnd.y = hitFrame.y;
+        ctx->beamEnd.z = hitFrame.z;
         ctx->beamVisible = 1;
         ctx->beamFree = 0;
-        ctx->beamDotOnly = !beamEndAhead(f.aimPoses[eh], ctx->ptWinEdit.beamHit);
+        ctx->beamDotOnly = !beamEndAhead(f.aimPoses[eh], hitFrame);
     }
     // Round the viewer the picture's panel is only where the subtitles hang,
     // and not drawn: a ray ended on it ran 8 m out to a dot on nothing. Java
@@ -6430,7 +6515,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* e
                                                                        jboolean hasRegion,
                                                                        jfloat cx, jfloat cy,
                                                                        jfloat cz, jfloat width,
-                                                                       jfloat depth, jfloat yaw,
+                                                                       jfloat depth,
+                                                                       jfloat boxHeight,
+                                                                       jfloat yaw,
                                                                        jint frameKind,
                                                                        jint cmdSeq) {
     (void)env;
@@ -6449,6 +6536,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughWindow(JNIEnv* e
     cfg.center.z = cz;
     cfg.width = width;
     cfg.depth = depth;
+    cfg.boxHeight = boxHeight;
     cfg.yaw = yaw;
     ptWinClampRect(&cfg);
 
