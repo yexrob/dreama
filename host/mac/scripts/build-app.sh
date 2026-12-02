@@ -14,6 +14,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE_DIR="$(dirname "$SCRIPT_DIR")"
 configuration=release
 identity="-"
+# A stable signing identity keeps macOS privacy grants (Screen Recording, Accessibility) across
+# rebuilds; ad hoc signatures change every build. Set it once, locally, in the gitignored file
+# host/mac/.signing-identity (an identity name or SHA-1 from `security find-identity -p codesigning`)
+# or in DREAMA_HOST_SIGN_IDENTITY. --sign still wins.
+if [[ -n "${DREAMA_HOST_SIGN_IDENTITY:-}" ]]; then
+    identity="$DREAMA_HOST_SIGN_IDENTITY"
+elif [[ -s "$PACKAGE_DIR/.signing-identity" ]]; then
+    identity="$(head -n1 "$PACKAGE_DIR/.signing-identity" | tr -d '[:space:]')"
+fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --debug) configuration=debug; shift ;;
