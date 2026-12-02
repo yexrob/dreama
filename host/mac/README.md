@@ -50,7 +50,7 @@ scripts/build-app.sh                   # 打包 build/Dreama Host Streaming Prev
 open "build/Dreama Host Streaming Preview.app"
 ```
 
-`build-app.sh --sign "<证书名>"` 可以用自己的开发者证书签名。注意：权限跟着签名走，ad hoc 签名的应用每次重新打包都算新应用，需要重新授权。
+`build-app.sh --sign "<证书名>"` 可以用自己的开发者证书签名。注意：权限跟着签名走，ad hoc 签名的应用每次重新打包都算新应用，需要重新授权。想固定签名，就把证书名或 SHA-1（`security find-identity -v -p codesigning` 可以查到）写进 `host/mac/.signing-identity`，这个文件不会提交到仓库；也可以设置环境变量 `DREAMA_HOST_SIGN_IDENTITY`。之后每次打包都用这个证书签名，授权一次就一直有效。
 
 命令行选项（调试用）：
 
