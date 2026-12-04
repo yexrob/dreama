@@ -26,6 +26,7 @@ import com.limelight.local.library.LibraryTab
 import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.MatchSource
 import com.limelight.local.library.MatchState
+import com.limelight.local.library.NfoProvider
 import com.limelight.local.library.PluginShelfDescriptor
 import com.limelight.local.library.ScanProgress
 import com.limelight.local.library.TitleEntity
@@ -586,5 +587,31 @@ class HomeAndSettingsHomeComposeTest {
             val moviesAbsIndex = listState.layoutInfo.visibleItemsInfo.first { it.key == HomeRowIds.MOVIES }.index
             assertTrue("Expected Jellyfin ($jfAbsoluteIndex) BEFORE Movies ($moviesAbsIndex)", jfAbsoluteIndex < moviesAbsIndex)
         }
+    }
+
+    @Test
+    fun homeHero_fromLibraryCard_hidesNullVoteTmdbRatingAndShowsNfo() {
+        var provider by mutableStateOf(TmdbProvider.PROVIDER_TMDB)
+        composeRule.setContent {
+            DesignCanvas {
+                val card = LibraryTitleCardRow("m1", TitleKind.MOVIE.name, "测试影片", 2024, 9.0f, null, null, 100L, provider)
+                HomeScreenContent(
+                    homeRows = HomeRowIds.defaultBuiltInRows(),
+                    libraryState = HomeLibrarySnapshot(loadedOnce = true, recent = listOf(card), nonEmptyRowIds = setOf(HomeRowIds.RECENT)),
+                    pluginShelves = emptyList(), uncachedFailedPluginSources = emptyList(), pluginSourcesSettled = true,
+                    activeScanSourceName = null, activeScanProgress = null, homeComputers = emptyList(),
+                    discoveredWebDav = null, tmdbClient = null, sourceById = { null }, sourceNameFor = { "本机" },
+                    onPlayUpNext = {}, onOpenUpNextDetail = {}, onOpenLibraryTitle = {}, onPlayOtherVideo = {},
+                    onOpenLibraryTab = {}, onOpenPluginItem = { _, _ -> }, onOpenPluginShelfCategory = {},
+                    onConnectComputer = {}, onOpenCastTab = {}, onOpenEditHome = {}, onEditWebDav = {},
+                    onRequestStorage = {}, navBar = {},
+                )
+            }
+        }
+        assertTrue(composeRule.onAllNodesWithText("测试影片").fetchSemanticsNodes().isNotEmpty())
+        assertEquals(0, composeRule.onAllNodesWithText("9.0", substring = true).fetchSemanticsNodes().size)
+        provider = NfoProvider.PROVIDER_NFO
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("9.0", substring = true).assertIsDisplayed()
     }
 }

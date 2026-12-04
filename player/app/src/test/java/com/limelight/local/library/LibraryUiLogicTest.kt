@@ -340,7 +340,55 @@ class LibraryUiLogicTest {
         assertNull(LibraryRating.displayRating(8.5f, voteCount = 19, provider = "tmdb"))
         assertEquals(8.5f, LibraryRating.displayRating(8.5f, voteCount = 20, provider = "tmdb"))
         assertNull(LibraryRating.displayRating(8.5f, voteCount = null, provider = "tmdb"))
+        assertNull(LibraryRating.displayRating(8.5f, voteCount = 19, provider = TmdbProvider.PROVIDER_TMDB))
+        assertEquals(8.5f, LibraryRating.displayRating(8.5f, voteCount = 20, provider = TmdbProvider.PROVIDER_TMDB))
+        assertNull(LibraryRating.displayRating(8.5f, voteCount = null, provider = TmdbProvider.PROVIDER_TMDB))
+        assertEquals(7.8f, LibraryRating.displayRating(7.8f, voteCount = null, provider = NfoProvider.PROVIDER_NFO))
         assertEquals(7.8f, LibraryRating.displayRating(7.8f, voteCount = null, provider = "nfo"))
+        assertEquals(7.8f, LibraryRating.displayRating(7.8f, voteCount = null, provider = null))
+    }
+
+    @Test
+    fun ratingSort_hidesNullVoteTmdbRegardlessOfProviderCaseAndProjectsProvider() = runBlocking {
+        fun titleRow(key: String, rating: Float, votes: Int?, provider: String, added: Long) = TitleEntity(
+            titleKey = key, kind = TitleKind.MOVIE.name, title = key, year = 2024,
+            rating = rating, voteCount = votes, language = "zh-CN", provider = provider,
+            fetchedAt = 100L, addedAt = 100L, lastAddedAt = added,
+        )
+        db.titles().upsertAll(
+            listOf(
+                titleRow("tmdb:movie:null-upper", 9.0f, null, TmdbProvider.PROVIDER_TMDB, 500L),
+                titleRow("tmdb:movie:null-lower", 8.9f, null, "tmdb", 400L),
+                titleRow("tmdb:movie:low-votes", 9.4f, 5, TmdbProvider.PROVIDER_TMDB, 300L),
+                titleRow("tmdb:movie:supported", 7.5f, 50, TmdbProvider.PROVIDER_TMDB, 200L),
+                titleRow("nfo:movie:null-votes", 8.0f, null, NfoProvider.PROVIDER_NFO, 100L),
+                titleRow("tmdb:movie:hidden", 9.9f, 5000, TmdbProvider.PROVIDER_TMDB, 600L),
+            ),
+        )
+        db.libraryFiles().upsertAll(
+            listOf(
+                sampleMovieFile(LocalVideoSource.ID, "v:10", titleKey = "tmdb:movie:null-upper"),
+                sampleMovieFile(LocalVideoSource.ID, "v:11", titleKey = "tmdb:movie:null-lower"),
+                sampleMovieFile(LocalVideoSource.ID, "v:12", titleKey = "tmdb:movie:low-votes"),
+                sampleMovieFile(LocalVideoSource.ID, "v:13", titleKey = "tmdb:movie:supported"),
+                sampleMovieFile(LocalVideoSource.ID, "v:14", titleKey = "nfo:movie:null-votes"),
+                sampleMovieFile("smb:hidden", "v:15", titleKey = "tmdb:movie:hidden"),
+            ),
+        )
+        db.privacy().replaceExcluded(listOf("smb:hidden"))
+
+        val rows = db.titles().queryActiveTitlePageByRating(TitleKind.MOVIE.name, null, 10, 0)
+        assertEquals(
+            listOf("nfo:movie:null-votes", "tmdb:movie:supported", "tmdb:movie:low-votes", "tmdb:movie:null-upper", "tmdb:movie:null-lower"),
+            rows.map { it.titleKey },
+        )
+        val byKey = rows.associateBy { it.titleKey }
+        assertEquals(TmdbProvider.PROVIDER_TMDB, byKey["tmdb:movie:null-upper"]?.provider)
+        assertNull(LibraryRating.displayRating(byKey.getValue("tmdb:movie:null-upper")))
+        assertNull(LibraryRating.displayRating(byKey.getValue("tmdb:movie:null-lower")))
+        assertEquals(7.5f, LibraryRating.displayRating(byKey.getValue("tmdb:movie:supported")))
+        assertEquals(8.0f, LibraryRating.displayRating(byKey.getValue("nfo:movie:null-votes")))
+        assertEquals(TmdbProvider.PROVIDER_TMDB, db.titles().queryHomeRecentTitles(10).first().provider)
     }
 
     // ---- Room DAO Pagination, Multi-Source Filter, Sorting, Playback Facts & Scale ----

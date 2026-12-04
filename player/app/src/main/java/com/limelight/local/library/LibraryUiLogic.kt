@@ -639,10 +639,13 @@ object LibraryRating {
     fun displayRating(title: TitleEntity): Float? =
         displayRating(title.rating, title.voteCount, title.provider)
 
+    fun displayRating(card: LibraryTitleCardRow): Float? =
+        displayRating(card.rating, card.voteCount, card.provider)
+
     fun displayRating(rating: Float?, voteCount: Int?, provider: String? = null): Float? {
         val r = rating?.takeIf { it > 0f } ?: return null
         if (voteCount != null && voteCount < MIN_VOTE_COUNT) return null
-        if (provider == "tmdb" && voteCount == null) return null
+        if (provider.equals(TmdbProvider.PROVIDER_TMDB, ignoreCase = true) && voteCount == null) return null
         return r
     }
 }

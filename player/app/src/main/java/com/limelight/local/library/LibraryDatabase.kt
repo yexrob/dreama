@@ -308,6 +308,7 @@ data class LibraryTitleCardRow(
     val voteCount: Int?,
     val posterUrl: String?,
     val lastAddedAt: Long,
+    val provider: String = "",
 )
 
 /** Per-source active title or other-video count for the 媒体库 source filter modal. */
@@ -580,7 +581,7 @@ interface TitleDao {
     fun observeActiveWorkTotalCount(): Flow<Int>
 
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
@@ -611,7 +612,7 @@ interface TitleDao {
             "THEN 1 ELSE 0 END" +
             ")) % 2) = 1" +
             ") " +
-            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t " +
             "LEFT JOIN watched_movies wm ON wm.titleKey = t.titleKey " +
             "WHERE t.kind = 'MOVIE' " +
@@ -688,7 +689,7 @@ interface TitleDao {
             "GROUP BY e.titleKey " +
             "HAVING COUNT(*) > COUNT(w.titleKey)" +
             ") " +
-            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+            "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t " +
             "INNER JOIN unwatched_series u ON u.titleKey = t.titleKey " +
             "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
@@ -802,7 +803,7 @@ interface TitleDao {
     fun observeActiveWorkCountBySource(sourceId: String): Flow<Int>
 
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
@@ -816,7 +817,7 @@ interface TitleDao {
     ): List<LibraryTitleCardRow>
 
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
@@ -830,7 +831,7 @@ interface TitleDao {
     ): List<LibraryTitleCardRow>
 
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
@@ -845,13 +846,13 @@ interface TitleDao {
     ): List<LibraryTitleCardRow>
 
     @Query(
-        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
+        "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt, t.provider " +
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY CASE WHEN t.rating IS NULL OR t.rating <= 0 " +
             "OR (t.voteCount IS NOT NULL AND t.voteCount < 20) " +
-            "OR (t.provider = 'tmdb' AND t.voteCount IS NULL) THEN 1 ELSE 0 END ASC, " +
+            "OR (LOWER(COALESCE(t.provider, '')) = 'tmdb' AND t.voteCount IS NULL) THEN 1 ELSE 0 END ASC, " +
             "t.rating DESC, COALESCE(t.voteCount, 0) DESC, t.lastAddedAt DESC, t.titleKey ASC " +
             "LIMIT :limit OFFSET :offset",
     )

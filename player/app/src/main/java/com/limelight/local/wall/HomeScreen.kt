@@ -1008,7 +1008,7 @@ private fun heroMetaLine(hero: HomeHero): String = when (hero) {
     is HomeHero.FromLibraryCard -> {
         val parts = ArrayList<String>(3)
         hero.card.year?.takeIf { it > 0 }?.let { parts += it.toString() }
-        LibraryRating.displayRating(hero.card.rating, hero.card.voteCount)?.let { r ->
+        LibraryRating.displayRating(hero.card)?.let { r ->
             parts += stringResource(R.string.lib_detail_tmdb_rating, r)
         }
         parts.joinToString(" · ")
