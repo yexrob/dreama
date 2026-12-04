@@ -3,11 +3,12 @@
 #include "check.h"
 #include "xr_gate.h"
 
+#include <stdint.h>
 #include <string.h>
 
-#define MS 1000000L
+#define MS INT64_C(1000000)
 // One frame at 90 Hz
-#define FRAME_NS 11111111L
+#define FRAME_NS INT64_C(11111111)
 #define FRAME_S 0.0111111f
 
 static void testWhoCounts(void) {

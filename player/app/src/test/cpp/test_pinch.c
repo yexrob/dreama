@@ -3,9 +3,11 @@
 #include "check.h"
 #include "xr_pinch.h"
 
-#define MS 1000000L
+#include <stdint.h>
+
+#define MS INT64_C(1000000)
 // One frame at 90 Hz
-#define FRAME_NS 11111111L
+#define FRAME_NS INT64_C(11111111)
 
 static void testPinchSource(void) {
     // The runtime's value wherever a hand profile has it bound, then the aim
