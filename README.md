@@ -196,6 +196,7 @@ Dreama 以 [GNU General Public License v3.0](LICENSE) 发布。
 - [UxPlay](https://github.com/FDH2/UxPlay)（GPLv3）：AirPlay 接收；接入方式参考 [android-airplay-server](https://github.com/jqssun/android-airplay-server)。
 - [Media3 / ExoPlayer](https://github.com/androidx/media)、[FFmpeg](https://ffmpeg.org/)、[smbj](https://github.com/hierynomus/smbj)、[QuickJS](https://bellard.org/quickjs/) 等开源项目。
 - 灵感来自 B 站 UP 主 Ao_Lei 的 VR 实时 3D 视频。
+- 感谢 [LINUX DO](https://linux.do/) 社区的交流与支持。
 
 ## 免责声明
 

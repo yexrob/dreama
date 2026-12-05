@@ -119,6 +119,7 @@ docs/     product plan, module specs, plugin docs, technical notes
 - [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Small model, Apache-2.0) for the depth model Dreama Host Streaming Preview runs on the Mac. The weights are not distributed with the repository; a script downloads them.
 - [UxPlay](https://github.com/FDH2/UxPlay) for AirPlay.
 - [Media3](https://github.com/androidx/media), [FFmpeg](https://ffmpeg.org/), [smbj](https://github.com/hierynomus/smbj) and [QuickJS](https://bellard.org/quickjs/).
+- [LINUX DO](https://linux.do/) community.
 
 ## Disclaimer
 
